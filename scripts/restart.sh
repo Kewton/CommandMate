@@ -17,9 +17,12 @@ if command -v pm2 &> /dev/null; then
     ./scripts/start.sh
   fi
 else
+  # Issue #4919: the scripts next to this one, not those of the current directory,
+  # and no start after a stop that failed.
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   echo "Stopping..."
-  ./scripts/stop.sh
+  "$SCRIPT_DIR/stop.sh" || exit 1
   sleep 2
   echo "Starting..."
-  ./scripts/start.sh
+  "$SCRIPT_DIR/start.sh"
 fi

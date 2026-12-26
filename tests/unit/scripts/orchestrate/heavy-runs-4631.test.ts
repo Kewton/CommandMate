@@ -21,13 +21,15 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { NO_WAIT_ENV, toolChildEnv } from '@tests/helpers/orchestrate-tool-child';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
-import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
+import { main as waitVerifyMain, parseArgs as waitVerifyArgs } from '../../../../scripts/orchestrate/wait-verify.mjs';
+import { parseArgs as launchWorkerArgs } from '../../../../scripts/orchestrate/launch-worker.mjs';
 import { HEAVY_TEST_FILES, main as precheckMain } from '../../../../scripts/orchestrate/precheck.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergePrMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as mergeTrainMain } from '../../../../scripts/orchestrate/merge-train.mjs';
@@ -270,12 +272,27 @@ describe('表 C: the count / wait entry', () => {
 // 表 B: each tool waits before the heavy run it starts
 // ---------------------------------------------------------------------------
 
+/** merge-pr, merge-train and wait-verify take all their waits from resource-budget.mjs entryWaits, once, in their entry (#4934 S1b). */
+function expectEntryWaits(file: string) {
+  const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
+  const at = text.lastIndexOf('\nif (isMain)');
+  expect(at).toBeGreaterThan(0);
+  expect(text.slice(0, at)).not.toMatch(/\b(?:entryWaits|budgetedOuterWait|heavyWaiter)\(/);
+  const entry = text.slice(at);
+  expect(entry.match(/\bentryWaits\([^)]*\)/g)).toEqual([`entryWaits('${file.replace('.mjs', '')}')`]);
+  // Its answer is spread into the one call of `main`, last: neither dropped nor overwritten behind it.
+  expect(entry.match(/\bmain\(/g)).toHaveLength(1);
+  expect(entry).toMatch(/\bmain\(process\.argv\.slice\(2\), \{ (?:[^{}]*, )?\.\.\.entryWaits\('[\w-]+'\) \}\)/);
+  expect(entry).not.toContain('heavyWaiter(');
+}
+
 describe('表 B: the real wait is given only by each entry (I6)', () => {
   it.each(['wait-verify.mjs', 'precheck.mjs', 'merge-pr.mjs', 'merge-train.mjs'])('%s passes heavyWaiter only inside `if (isMain)`', (file) => {
+    if (file !== 'precheck.mjs') return expectEntryWaits(file);
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.lastIndexOf('\nif (isMain)');
     expect(entry).toBeGreaterThan(0);
-    const calls = [...text.matchAll(/heavyWaiter\(/g)].map((m) => m.index ?? -1);
+    const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(/g)].map((m) => m.index ?? -1);
     expect(calls.length).toBeGreaterThan(0);
     for (const at of calls) expect(at).toBeGreaterThan(entry);
   });
@@ -292,14 +309,22 @@ describe("表 B: only precheck's entry leaves the other prechecks out of its wai
     { file: 'merge-train.mjs', peersOff: false },
   ];
   it.each(ENTRY_PEERS)('$file: precheckPeers: false given by its entry = $peersOff', ({ file, peersOff }) => {
+    if (!peersOff) return expectEntryWaits(file);
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.slice(text.lastIndexOf('\nif (isMain)'));
-    const waiters = [...entry.matchAll(/heavyWaiter\(\{([^}]*)\}\)/g)].map((m) => m[1]);
+    const waiters = [...entry.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(\{([^}]*)\}\)/g)].map((m) => m[1]);
     expect(waiters.length).toBeGreaterThan(0);
     for (const options of waiters) {
       expect(/\bprecheckPeers:\s*false\b/.test(options)).toBe(peersOff);
       if (!peersOff) expect(options).not.toContain('precheckPeers');
     }
+  });
+
+  // #4934: the precheck merge-pr / merge-train run inside waits as precheck does (its peers by their vitest
+  // child only), and to a deadline; what that wait counts is W9 and W10 of resource-budget-4934.test.ts. The wait each of
+  // the two makes itself, before that precheck, is the row above.
+  it.each(['merge-pr', 'merge-train'])("%s.mjs: its entry gives the inner precheck precheck's own step wait", (tool) => {
+    expectEntryWaits(`${tool}.mjs`);
   });
 });
 
@@ -576,7 +601,8 @@ describe('表 B: precheck waits before each vitest / next build step it starts (
     const waits = h.events.filter((e) => e.startsWith('heavy'));
     // Before related: B is only a precheck (not counted); before tests: B's vitest, two sleeps, then none.
     expect(waits).toEqual(['heavy sleeps=0 unreadable=null', 'heavy sleeps=2 unreadable=null']);
-    expect(h.events[h.events.indexOf('run npx vitest run') - 1]).toBe('heavy sleeps=2 unreadable=null');
+    // The wait, then the lock `tests` always takes (#4934), then the step.
+    expect(h.events[h.events.indexOf('run npx vitest run') - 2]).toBe('heavy sleeps=2 unreadable=null');
   });
 
   it('negative control: a run of light steps only (heavy steps left to CI) does not wait', () => {
@@ -670,6 +696,45 @@ describe('表 B: merge-pr waits before its inner precheck (重なり: develop �
     const r = runMerge(fakeGit({ prs: [openPr()], behind: true }), { withWait: false });
     expect(r.code).toBe(1);
     expect(r.events).toEqual(['precheck']);
+  });
+
+  it('R1 (#4934): the inner precheck waits again right before each vitest step it runs, after the light ones', () => {
+    const runDir = path.join(tmp, 'runs', '2026-11-27');
+    const worktree = path.join(tmp, 'wt');
+    fs.mkdirSync(path.join(worktree, 'dev-reports', 'module-reference'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
+    recordWork(runDir, HEAD_A);
+    // The refresh, as in the overlap of #4571; the changelog step fails so that nothing is pushed.
+    const fake = fakeGit({ prs: [openPr()], behind: true, failCommands: ['changelog-fragments'] });
+    const events: string[] = [];
+    let clock = T0;
+    // No `runPrecheck`: the real one runs, with what merge-pr gives it.
+    const code = mergePrMain(['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree], {
+      run: (command: string, args: string[], opts?: Parameters<typeof fake.run>[2]) => {
+        if (command !== 'git' && command !== 'gh') events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);
+        return fake.run(command, args, opts);
+      },
+      sleep: (ms: number) => {
+        clock += ms;
+      },
+      now: () => new Date(clock),
+      findTestsNaming: () => [],
+      estimateRelatedTests: () => 0,
+      acquireHeavyLock: () => {
+        events.push('lock');
+        return { acquired: true, waitedMs: 0, heldBy: null, release: () => {} };
+      },
+      home: tmp,
+      lockRoot: path.join(tmp, 'locks'),
+      log: () => {},
+      error: () => {},
+      waitHeavy: () => events.push('heavy'),
+    } as Parameters<typeof mergePrMain>[1]);
+    expect(code).toBe(1);
+    // The one wait merge-pr has always made, before the precheck; then one before each vitest step.
+    expect(events[0]).toBe('heavy');
+    expect(events.slice(events.indexOf('run npx tsc --noEmit') + 1)).toEqual(['heavy', 'lock', 'run npx vitest related', 'heavy', 'lock', 'run npx vitest run']);
+    expect(events.filter((e) => e === 'heavy')).toHaveLength(3);
   });
 
   it('negative control: no precheck to run, no wait', () => {
@@ -767,9 +832,23 @@ function trainWorld(issues: number[]) {
   };
   let clock = Date.parse('2026-11-27T00:00:00.000Z');
   let seq = 0;
-  const go = (queue: string, { withWait = true, events = [] as string[] } = {}) => {
+  const go = (queue: string, { withWait = true, events = [] as string[], realPrecheck = false } = {}) => {
     const code = mergeTrainMain(['--run-dir', runDir, '--issues', ISSUES, '--queue', queue, '--poll', '30'], {
       run,
+      // R2 (#4934): the real precheck, its steps faked; the changelog step fails so that nothing is pushed.
+      ...(realPrecheck
+        ? {
+            run: (command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+              if (command === 'git' || command === 'gh') return run(command, args, opts);
+              events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);
+              return { status: args[0] === 'scripts/changelog-fragments.mjs' ? 1 : 0, stdout: '', stderr: '' };
+            },
+            acquireHeavyLock: () => {
+              events.push('lock');
+              return { acquired: true, waitedMs: 0, heldBy: null, release: () => {} };
+            },
+          }
+        : {}),
       sleep: (ms: number) => {
         clock += ms;
       },
@@ -784,10 +863,12 @@ function trainWorld(issues: number[]) {
       log: () => {},
       error: () => {},
       out: () => {},
-      runPrecheck: () => {
-        events.push('precheck');
-        return 1;
-      },
+      runPrecheck: realPrecheck
+        ? undefined
+        : () => {
+            events.push('precheck');
+            return 1;
+          },
       ...(withWait ? { waitHeavy: () => events.push('heavy') } : {}),
     } as Parameters<typeof mergeTrainMain>[1]);
     return { code, events };
@@ -801,6 +882,20 @@ describe('表 B: merge-train waits before each inner precheck (重なり: 列車
     const events: string[] = [];
     for (const queue of ['4401', '4402', '4403']) expect(w.go(queue, { events }).code).toBe(1);
     expect(events).toEqual(['heavy', 'precheck', 'heavy', 'precheck', 'heavy', 'precheck']);
+  });
+
+  it('R2 (#4934): the inner precheck waits again right before the vitest step it runs, after the light ones', () => {
+    const { code, events } = trainWorld([4401]).go('4401', { realPrecheck: true });
+    expect(code).toBe(1);
+    // The PR changes no source (no `related`), so one vitest step: the train's own wait, then that step's.
+    expect(events).toEqual([
+      'heavy',
+      'run node scripts/changelog-fragments.mjs check',
+      'run npx tsc --noEmit',
+      'heavy',
+      'lock',
+      'run npx vitest run',
+    ]);
   });
 
   it('negative control (I4 / I6): without waitHeavy the precheck runs as before, with the same exit', () => {
@@ -833,15 +928,33 @@ const WAITER_ROWS: RowK[] = [
   { name: 'merge-train with precheck.mjs in its args', comm: 'node', args: 'node /w/scripts/orchestrate/merge-train.mjs --queue 1 precheck.mjs', count: false },
   { name: 'heavy-runs wait', comm: 'node', args: 'node /w/scripts/orchestrate/heavy-runs.mjs wait', count: false },
   { name: 'commandmate wait with vitest in its args', comm: 'node', args: 'node /w/bin/commandmate.js wait wt-1 --instance c --timeout 60 --gates vitest', count: false },
+  { name: 'commandmate wait --verify (the gates run in the server, under cpu.heavy)', comm: 'node', args: 'node /w/bin/commandmate.js wait wt-1 --instance c --timeout 60 --verify', count: false },
 ];
 
-/** The row of the script position: A / B (the false positives) and C–G (what still counts). */
+/** The row of the script position: A (the false positive), B (the CLI's verify) and C–G (what still counts). */
 const TABLE_K: RowK[] = [
   // A: a request body carries every heavy word, and the row is `commandmate send` (not a run).
   { name: 'A: commandmate send with the v4 line in the body', comm: 'node', args: `node /w/bin/commandmate.js send wt-1 ${V4_LINE} --instance c`, count: false },
-  // B: the value of an option is not a script.
-  { name: 'B: commandmate verify --gates vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates vitest', count: false },
-  { name: 'B: commandmate verify --gates lint,vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint,vitest', count: false },
+  { name: 'A: commandmate send with `commandmate verify` as words of the body', comm: 'node', args: 'node /w/bin/commandmate.js send wt-1 run commandmate verify wt-2 --gates vitest --instance c', count: false },
+  // B: 値の語ではなく、サブコマンドの位置で数える。#4880 (the CLI's verify starts a run in the server, whatever --gates names).
+  { name: 'B: commandmate verify --gates vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates vitest', count: true },
+  { name: 'B: commandmate verify --gates lint,vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint,vitest', count: true },
+  { name: 'B: commandmate verify --gates lint (no heavy word at all)', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint', count: true },
+  { name: 'B: commandmate verify without --gates', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1', count: true },
+  { name: 'B: the published CLI (the basename is commandmate)', comm: 'node', args: 'node /usr/local/bin/commandmate verify wt-1', count: true },
+  { name: 'B: the development CLI (the symlink commandmatedev, as wait-verify starts it)', comm: 'node', args: 'node /Users/x/bin/commandmatedev verify wt-1 --instance claude', count: true },
+  { name: 'B: commandmate verify --gates lint before the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify --gates lint wt-1', count: true },
+  { name: 'B: commandmate verify with show as an option value after the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --instance show', count: true },
+  // 申告した取りこぼし。直すなら期待を変える。
+  { name: 'B: まだ落とす: commandmate verify --instance show before the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify --instance show wt-1', count: false },
+  // B: the subcommands of verify that start no run (wait-verify asks `verify show <id> --json` again and again).
+  { name: 'B: commandmate verify show', comm: 'node', args: 'node /w/bin/commandmate.js verify show 12 --json', count: false },
+  { name: 'B: commandmate verify --json show (an option before the subcommand)', comm: 'node', args: 'node /w/bin/commandmate.js verify --json show 12', count: false },
+  { name: 'B: commandmate verify history', comm: 'node', args: 'node /w/bin/commandmate.js verify history --limit 5', count: false },
+  { name: 'B: commandmate verify init', comm: 'node', args: 'node /w/bin/commandmate.js verify init --dry-run', count: false },
+  { name: 'B: the published CLI, verify show', comm: 'node', args: 'node /usr/local/bin/commandmate verify show 12 --json', count: false },
+  { name: 'B: the development CLI, verify show', comm: 'node', args: 'node /Users/x/bin/commandmatedev verify show 12 --json', count: false },
+  { name: 'B: another script with verify next', comm: 'node', args: 'node /w/scripts/other.mjs verify wt-1', count: false },
   // C–G: the real runs count as before.
   { name: 'C: the vitest main', comm: 'node', args: 'node /w/node_modules/.bin/vitest run tests/unit/a.test.ts', count: true },
   { name: 'D: the vitest worker (forks.js under /vitest/)', comm: 'node', args: 'node /w/node_modules/vitest/dist/workers/forks.js', count: true },
@@ -896,6 +1009,59 @@ describe('表 K: the role by the script position, not by a word in the args (#46
         asOther: [],
       });
     }
+  });
+
+  it('#4880: the CLI verify that is this process or an ancestor of it is not counted; another one is', async () => {
+    const { heavyRuns } = await loadHeavy();
+    const verify = (pid: number, ppid: number, wt: string) => `  ${pid}     ${ppid} node node /w/bin/commandmate.js verify ${wt}\n`;
+    const text = verify(10, 1, 'wt-1') + '  11    10 /bin/zsh zsh\n' + verify(12, 11, 'wt-1') + verify(20, 1, 'wt-2');
+    expect(heavyRuns(text, { selfPid: 12 }).map((r) => r.pid)).toEqual([20]);
+    expect(heavyRuns(text, { selfPid: 20 }).map((r) => r.pid)).toEqual([10, 12]);
+  });
+
+  it('#4880: the CLI that wait-verify and launch-worker start by default is a name that counts', async () => {
+    const { heavyRuns } = await loadHeavy();
+    // The names are read from the tools, not copied: a default heavy-runs.mjs does not know fails here.
+    const defaults = {
+      'wait-verify': waitVerifyArgs(['--auto-yes-off', '--wt', 'wt-1', '--instance', 'claude']).options?.cli,
+      'launch-worker': launchWorkerArgs(['check-model', '--wt', 'wt-1', '--model', 'opus']).options?.cli,
+    };
+    for (const [tool, cli] of Object.entries(defaults)) {
+      expect(cli, tool).toBeTruthy();
+      const runs = heavyRuns(psRow(700, 'node', `node /Users/x/bin/${cli} verify wt-1 --instance claude`));
+      expect(runs.map((r) => r.pid), `${tool}: ${cli}`).toEqual([700]);
+    }
+  });
+
+  it('#4880 control: live-checkout.cjs, which asks isHeavyRow where the script is, takes no CLI verify for a server', () => {
+    const here = '/work/checkout';
+    const rows: Record<number, string> = {
+      50: 'node --import tsx dist/server/server.js',
+      51: 'node --import tsx /w/bin/commandmate.js dist/server/server.js',
+      52: 'node --import tsx /w/bin/commandmate.js verify dist/server/server.js',
+      53: 'node --import tsx /w/bin/commandmate.js verify --json dist/server/server.js',
+      54: 'node --import tsx /w/bin/commandmate.js verify wt-1 dist/server/server.js',
+      55: 'node --import tsx /w/bin/commandmate.js verify show dist/server/server.js',
+    };
+    const io = {
+      platform: 'darwin',
+      env: {},
+      realpath: (p: string) => p,
+      kill: () => {},
+      run: (command: string, args: string[]) => ({
+        errorCode: null,
+        status: 0,
+        stderr: '',
+        stdout:
+          command === 'ps'
+            ? Object.entries(rows).map(([pid, text]) => `  ${pid} ${text}\n`).join('')
+            : args[args.indexOf('-p') + 1].split(',').map((pid) => `p${pid}\nfcwd\nn${here}\n`).join(''),
+      }),
+    };
+    const { judge } = createRequire(import.meta.url)(path.join(REPO_ROOT, 'scripts/lib/live-checkout.cjs')) as {
+      judge: (input: { checkout: string; io: object }) => { state: string; pids: number[]; confirmed: boolean };
+    };
+    expect(judge({ checkout: here, io })).toMatchObject({ state: 'refused', pids: [50], confirmed: true });
   });
 });
 

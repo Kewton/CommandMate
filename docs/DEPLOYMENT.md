@@ -234,13 +234,15 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 ./scripts/restart-nobuild.sh --help
 ```
 
-`--daemon` は `nohup npm start` をバックグラウンドで起動し、PID を `logs/server.pid`（`chmod 600`）に、ログを `logs/server.log` に書きます。停止は `./scripts/stop-server.sh` です。
+`--daemon` は `nohup npm start` をバックグラウンドで起動し、PID を `logs/server.pid`（`chmod 600`）に、ログを `logs/server.log` に書きます。停止は `./scripts/stop-server.sh` です（`CM_PORT` を付けて起動したなら、起動の表示のとおり `CM_PORT=<ポート> ./scripts/stop-server.sh`）。
+
+> **Note（止める相手、Issue #4919）**: `stop.sh` / `stop-server.sh` は、**打った作業木で動いているサーバーだけ**を止めます。ポートや `logs/server.pid` のプロセスの作業ディレクトリがこの作業木でない・確かめられない（`node` が PATH に無い場合も）ときは、1 つも止めずに相手の PID と場所を出して 0 以外で終わり、`restart-nobuild.sh` / `restart.sh` も起動へ進みません。別の作業木のサーバーは、その作業木で止めてください。この作業木のサーバーが別のポートで動いているときは、触らずにそのポートを知らせて 0 で終わります。PM2 が入っている機械の `stop.sh` / `restart.sh` は対象外で、今までどおり PM2 の `commandmate` を、どの作業木の物でも操作します。
 
 > **Note**: `./scripts/start.sh --daemon` はビルドしないため、`dist/server/server.js` が無い状態では起動せずエラーになります。初回だけ `./scripts/build-and-start.sh --daemon` を実行してください。
 
 > **Note**: 起動時に `.env` が存在するのに 1 変数も読み込めていない場合、サーバーは起動ログに `[env] ...` の警告を出します（Issue #2132）。この警告が出たら環境変数が全滅しているので、Web Push・DB パス・worktree ルートがすべて既定値になっています。
 
-> **Note（継いだ環境変数と `.env` の食い違い、Issue #4916）**: 既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` が `.env` と食い違う場合、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**鍵の名前・`.env` のパス・直し方（外す変数と `.env` を合わせる道だけ）を stderr に出して 0 以外で終わります（値は表示しません）。直し方は、継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では同じ呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。`CM_PORT` だけの食い違いは使うポートを表示してそのまま続けます（`CM_PORT=3011 ./scripts/...` や `/rebuild --port` は従来どおり）。`status.sh` / `health-check.sh` は読むだけなので警告にとどめ、stdout と終了コードは変えません。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白、行末の ` # コメント`）は食い違いとしません。`.env` が無い、またはその鍵が `.env` に無い場合は比べる相手が無いためこの守りは働かず、継いだ値をそのまま使います（無言で通します）。`npm start` / `npm run dev` / `npm run db:init` の直打ちと `restart.sh` の PM2 の道は対象外で、`MCBD_*` / `DATABASE_PATH` は比べません。
+> **Note（継いだ環境変数と `.env` の食い違い、Issue #4916）**: 既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` が `.env` と食い違う場合、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**鍵の名前・`.env` のパス・直し方（外す変数と `.env` を合わせる道だけ）を stderr に出して 0 以外で終わります（値は表示しません）。直し方は、継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では同じ呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh` が判定して止まり、起動へ進みません。`CM_PORT` だけの食い違いは使うポートを表示してそのまま続けます（`CM_PORT=3011 ./scripts/...` や `/rebuild --port` は従来どおり）。`status.sh` / `health-check.sh` は読むだけなので警告にとどめ、stdout と終了コードは変えません。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白、行末の ` # コメント`）は食い違いとしません。`.env` が無い、またはその鍵が `.env` に無い場合は比べる相手が無いためこの守りは働かず、継いだ値をそのまま使います（無言で通します）。`npm start` / `npm run dev` / `npm run db:init` の直打ちと `restart.sh` の PM2 の道は対象外で、`MCBD_*` / `DATABASE_PATH` は比べません。
 
 **ビルドの要否はビルドの入力の差分で決めます。** `src/` だけを見ないでください。`next.config.js` は `package.json` の版を `NEXT_PUBLIC_APP_VERSION` としてバンドルへ焼き込むので、版を上げただけ（`src/` の差分が 0 件）でもビルドが要ります。規則: `next build`（`npm run build`）・`build:cli`・`build:server` の入力が前のビルド（`.next/BUILD_ID`・`dist/server/`・`dist/cli/`）より新しければビルドする。入力は一覧で閉じず、各 `tsconfig*.json` の `include` が拾うファイル（`src/`、ルートの `server.ts` など）、`tsconfig*.json` 自体、`package.json` の版番号と依存、`next.config.js`、`locales/`・`public/` を含めて見る（`npm start` は `dist/server/server.js` を動かすので、`server.ts` の変更も `build:server` が要る）。画面に出る版は、バンドルを直接見て確かめます（`grep -rl '<新しい版>' .next/static/chunks/` が 1 件以上、旧版が 0 件）。`/api/app/update-check` の `currentVersion` は `package.json` を実行時に読む値なので、バンドルの中身の証拠になりません。ビルドの後は `BUILD_ID` が変わるので、開いているタブはハードリロードしてもらいます。
 
@@ -391,13 +393,15 @@ WebSocket 接続がアクティブな場合、グレースフルシャットダ�
 **解決策**:
 - 1回目の Ctrl+C でシャットダウン開始（3秒以内に完了）
 - 2回目の Ctrl+C で強制終了
-- または、以下のコマンドで強制終了：
+- または、そのサーバーを起動した作業木で次を実行（別の作業木のサーバーなら、止めずに場所を表示して終わります）：
 
 ```bash
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+CM_PORT=3000 ./scripts/stop-server.sh
 ```
 
-> **注意**: `-sTCP:LISTEN` で待ち受け中のサーバーだけに絞っています。外すと 3000 番に接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで対象になり、CommandMate 以外のタブの通信も一斉に切れます。
+`stop-server.sh` が使えないときの手順は、下の「ポートが使用中」にあります。
+
+> **注意**: 手で PID を調べるときは、`-sTCP:LISTEN` で待ち受け中のサーバーだけに絞ります。外すと 3000 番に接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで対象になり、CommandMate 以外のタブの通信も一斉に切れます。
 
 ### ポートが使用中
 
@@ -405,8 +409,20 @@ lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 # ポート使用状況の確認（待ち受け中のプロセスだけを表示）
 lsof -nP -iTCP:3000 -sTCP:LISTEN
 
-# プロセスの終了
-kill -9 $(lsof -nP -iTCP:3000 -sTCP:LISTEN -t)
+# 自分の作業木のサーバーなら止める（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+`stop-server.sh` が使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の作業木の物が混ざっていたら `yes` と答えず、その作業木で止めるか別のポートを使ってください。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### データベースエラー

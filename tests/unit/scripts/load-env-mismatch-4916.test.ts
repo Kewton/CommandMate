@@ -132,6 +132,10 @@ exit 0
 
 const FAKE_LSOF = `#!/bin/bash
 printf 'lsof %s\\n' "$*" >> "$FAKE_LOG"
+case " $* " in
+  # Issue #4919: where an idle child of this test runs is the truth.
+  *" -d cwd "*) PATH=/usr/sbin:/usr/bin:/sbin:/bin exec lsof "$@" ;;
+esac
 if [ -n "\${FAKE_LSOF_ENV_LOG:-}" ]; then
   printf 'lsof CM_DB_PATH=%s|CM_ROOT_DIR=%s\\n' "\${CM_DB_PATH-}" "\${CM_ROOT_DIR-}" >> "$FAKE_LSOF_ENV_LOG"
 fi
@@ -188,6 +192,10 @@ exit 0
 `;
 
 const FAKE_PS = `#!/bin/bash
+case " $* " in
+  # Issue #4919: and so is when it began.
+  *"lstart="*) PATH=/usr/bin:/bin exec ps "$@" ;;
+esac
 _cm_pid=""
 _cm_prev=""
 for _cm_arg in "$@"; do
@@ -327,8 +335,9 @@ function allocateFreePorts(home: string, tmp: string): [number, number] {
  * A real child process of this test whose PID the fake lsof/kill talk about.
  * It exits on its own after 60s; afterEach kills only these own children.
  */
-function spawnIdleChild(sandbox: { home: string; tmp: string }): ChildProcess {
+function spawnIdleChild(sandbox: { home: string; tmp: string; project: string }): ChildProcess {
   const child = spawn('/bin/sleep', ['60'], {
+    cwd: sandbox.project, // Issue #4919: a stop script stops only its own checkout's
     stdio: 'ignore',
     env: { NODE_ENV: 'test', PATH: MINIMAL_PATH, HOME: sandbox.home, TMPDIR: sandbox.tmp },
   });
@@ -354,8 +363,8 @@ function createSandbox(options: { withPidFile?: boolean; projectName?: string } 
   }
 
   const [envPort, otherPort] = allocateFreePorts(home, tmp);
-  const serverChild = spawnIdleChild({ home, tmp });
-  const otherServerChild = spawnIdleChild({ home, tmp });
+  const serverChild = spawnIdleChild({ home, tmp, project });
+  const otherServerChild = spawnIdleChild({ home, tmp, project });
   const serverPid = serverChild.pid;
   const otherServerPid = otherServerChild.pid;
   if (serverPid === undefined || otherServerPid === undefined) {
@@ -387,6 +396,9 @@ function createSandbox(options: { withPidFile?: boolean; projectName?: string } 
   const portPidsDst = path.join(project, 'scripts/lib/port-pids.sh');
   fs.copyFileSync(portPidsSrc, portPidsDst);
   fs.chmodSync(portPidsDst, 0o755);
+  // Issue #4919: the stop scripts ask node whose process it is.
+  fs.copyFileSync(path.join(REPO_ROOT, 'scripts/lib/live-checkout.cjs'), path.join(project, 'scripts/lib/live-checkout.cjs'));
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
 
   fs.mkdirSync(path.join(project, 'dist', 'server'), { recursive: true });
   fs.writeFileSync(path.join(project, 'dist/server/server.js'), '// stub\n');
@@ -807,7 +819,17 @@ const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {
 };
 
 function lsofLine(port: number): string {
-  return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t`;
+  return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t +w`;
+}
+
+/** Issue #4919: one look at whose process it is. Linux reads /proc, without a program. */
+function ownerLook(pid: number): string[] {
+  return process.platform === 'linux' ? [] : [`lsof -w -a -d cwd -p ${pid} -Fpn`];
+}
+
+/** The calls of a stop: who listens, whose it is (deciding, and right before the signal), the stop, the last look. */
+function expectedStopCalls(pid: number, lsof: string): string[] {
+  return [lsof, ...ownerLook(pid), ...ownerLook(pid), `kill ${pid}`, `kill -0 ${pid}`, lsof];
 }
 
 function expectedSuccessCalls(spec: ScriptSpec, sandbox: Sandbox, port: number, startedPid?: number): string[] {
@@ -815,9 +837,8 @@ function expectedSuccessCalls(spec: ScriptSpec, sandbox: Sandbox, port: number, 
   const tail = (pid: number): string[] => ['nohup npm start', 'npm start', 'sleep 1', 'sleep 3', `kill -0 ${pid}`];
   switch (spec.id) {
     case 'stop.sh':
-      return [lsof, `kill ${sandbox.serverPid}`, `kill -0 ${sandbox.serverPid}`];
     case 'stop-server.sh':
-      return [lsof, `kill ${sandbox.serverPid}`, `kill -0 ${sandbox.serverPid}`, lsof];
+      return expectedStopCalls(sandbox.serverPid, lsof);
     case 'start.sh foreground':
       return ['npm start'];
     case 'start.sh --daemon':
@@ -828,10 +849,7 @@ function expectedSuccessCalls(spec: ScriptSpec, sandbox: Sandbox, port: number, 
       return ['npm run db:init', lsof, 'npm run build:all', ...tail(startedPidSet(startedPid))];
     case 'restart-nobuild.sh':
       return [
-        lsof,
-        `kill ${sandbox.serverPid}`,
-        `kill -0 ${sandbox.serverPid}`,
-        lsof,
+        ...expectedStopCalls(sandbox.serverPid, lsof),
         'sleep 1',
         lsof,
         ...tail(startedPidSet(startedPid)),
@@ -886,7 +904,7 @@ function expectedSuccessStdout(
           `  PID file: ${pidFile}`,
           '',
           `To view logs:  tail -f ${logFile}`,
-          'To stop:       ./scripts/stop-server.sh',
+          `To stop:       CM_PORT=${port} ./scripts/stop-server.sh`,
           '',
         ].join('\n')
       );
@@ -917,7 +935,7 @@ function expectedSuccessStdout(
           `  PID file: ${pidFile}`,
           '',
           `To view logs:  tail -f ${logFile}`,
-          'To stop:       ./scripts/stop-server.sh',
+          `To stop:       CM_PORT=${port} ./scripts/stop-server.sh`,
           '',
         ].join('\n')
       );
@@ -2383,7 +2401,7 @@ function expectedStatusStdout(
   if (options.pidFilePid !== undefined) {
     lines.push(
       `PID file (logs/server.pid): ${options.pidFilePid}`,
-      '  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process, whatever the port.',
+      '  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process if it runs from this checkout and serves no other port.',
       '',
     );
   }
@@ -2674,12 +2692,10 @@ describe('Issue #4916 I1: indirect stop paths and the /rebuild chain do not stop
       extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
     });
     expect(run.result.status).not.toBe(0);
-    expect(run.result.stdout).toBe('Restarting CommandMate...\nStopping...\nStarting...\n');
-    expect(run.result.stderr).toBe(
-      expectedErrorStderr(sandbox.project, ['CM_DB_PATH']) +
-        expectedErrorStderr(sandbox.project, ['CM_DB_PATH']),
-    );
-    expect(readCalls(sandbox)).toEqual(['sleep 2']);
+    // Issue #4919: no start after a stop that failed.
+    expect(run.result.stdout).toBe('Restarting CommandMate...\nStopping...\n');
+    expect(run.result.stderr).toBe(expectedErrorStderr(sandbox.project, ['CM_DB_PATH']));
+    expect(readCalls(sandbox)).toEqual([]);
     expect(workspaceSnapshot(sandbox)).toEqual(before);
   });
 

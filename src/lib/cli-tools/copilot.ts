@@ -17,6 +17,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { enterSendLayer, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -451,9 +452,13 @@ export class CopilotTool extends BaseCLITool {
    * downloaded for itself: it is not on PATH by design, and gh prefers PATH, so
    * gh runs exactly the file that was probed. Because the probe already proved
    * that file exists, this branch cannot trigger gh's download either.
+   *
+   * Under UAT isolation a copilot on `PATH` is named by the path that was probed
+   * (Issue #4939); the `gh copilot` branch is the same in every mode.
    */
   private launchExecutable(resolved: CopilotExecutable): string {
-    return resolved.source === 'path' ? this.command : COPILOT_LAUNCH_COMMAND;
+    if (resolved.source !== 'path') return COPILOT_LAUNCH_COMMAND;
+    return confirmedLaunchExecutable(this.id, this.command, resolved.path);
   }
 
   /**
@@ -479,6 +484,9 @@ export class CopilotTool extends BaseCLITool {
       relaunchAction: 'copilot-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: outside the try, so a refusal is thrown as the refusal it is.
+    const executablePath = this.launchExecutable(resolved);
 
     // Issue #1761: fence this session off from the previous copilot process's
     // events. The state is keyed by (worktree, tool, instance), a key the new
@@ -516,7 +524,7 @@ export class CopilotTool extends BaseCLITool {
       // `isRunning()` reports as a started copilot.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: COPILOT_CLI_TOOL_ID, instanceId },
-        executablePath: this.launchExecutable(resolved),
+        executablePath,
         worktreePath,
       });
 

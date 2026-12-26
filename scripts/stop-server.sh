@@ -1,7 +1,8 @@
 #!/bin/bash
 #
 # Stop Server Script
-# Stops the production server
+# Stops this checkout's production server on the port, and no other process
+# (Issue #4919)
 #
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -11,7 +12,8 @@ PID_FILE="$LOG_DIR/server.pid"
 
 # Load .env file (for CM_PORT etc.)
 source "$SCRIPT_DIR/load-env.sh" || exit 1
-# find_listen_pids_by_port / print_port_targets (Issue #2473)
+# find_listen_pids_by_port / print_port_targets (Issue #2473),
+# decide_stop / confirm_targets (Issue #4919)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 
 # Support both CM_PORT and legacy MCBD_PORT
@@ -89,69 +91,112 @@ echo "=== Stopping server ==="
 
 stopped=false
 
-# Step 1: Port-based stop - kill the process(es) LISTENING on the port (most reliable)
+# Decide everything before the first signal (Issue #4919): who listens on the
+# port, and what the process in the PID file is, must be this checkout's own.
+# If one is not, or cannot be told, nothing is signalled and the file stays.
+# shellcheck disable=SC2034  # read by find_listen_pids_by_port
+LISTEN_LOOKUP_STRICT=1
+if ! PIDS=$(find_listen_pids_by_port "$PORT"); then
+    echo "ERROR: Nothing was stopped: who listens on port $PORT could not be read." >&2
+    exit 1
+fi
+decide_stop "$PORT" "$PROJECT_DIR" "$PID_FILE" $PIDS || exit 1
+
+# Step 1: the process(es) LISTENING on the port.
 # Listeners only (Issue #2473): a process merely CONNECTED to the port (the
-# browser showing CommandMate, another session's CLI) is not the server. The
-# cross-platform lookup and the numeric/dedup validation [D1-002] live in
-# lib/port-pids.sh.
-PIDS=$(find_listen_pids_by_port "$PORT")
+# browser showing CommandMate, another session's CLI) is not the server, and
+# the SIGKILL below leaves it no grace period. The cross-platform lookup and
+# the numeric/dedup validation [D1-002] live in lib/port-pids.sh.
+PIDS=$STOP_LISTENERS
 
 if [ -n "$PIDS" ]; then
     echo "Stopping process(es) listening on port $PORT:"
     # Name each target before signalling it; a bare PID identifies nothing
-    # once the process is gone.
+    # once the process is gone. signal_targets then looks at each once more.
     print_port_targets "Stopping" $PIDS
-    echo "$PIDS" | xargs kill 2>/dev/null  # SIGTERM first
+    signal_targets "$PROJECT_DIR" TERM $PIDS || exit 1
+    PIDS=$STOP_SENT
+    [ -z "$PIDS" ] || stopped=true
 
-    # SIGKILL fallback [D1-002: || true for REMAINING]
+    # SIGTERM -> SIGKILL fallback [D1-002]
     # Issue #2488: the survivors of the grace period, by PID, not by port.
     REMAINING=$(wait_for_exit "$STOP_GRACE_SECONDS" $PIDS)
+    # Issue #4919: that number may be another process's by now.
+    REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING $STOP_UNSENT) || exit 1
     if [ -n "$REMAINING" ]; then
         echo "Force killing remaining:"
         print_port_targets "Force killing" $REMAINING
-        echo "$REMAINING" | xargs kill -9 2>/dev/null
-        REMAINING=$(wait_for_exit 2 $REMAINING)
+        signal_targets "$PROJECT_DIR" KILL $REMAINING || exit 1
+        wait_for_exit 2 $REMAINING > /dev/null
+        REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING) || exit 1
         if [ -n "$REMAINING" ]; then
-            echo "WARNING: still running after SIGKILL: $(echo $REMAINING | tr '\n' ' ')" >&2
+            echo "ERROR: still running after SIGKILL: $(echo $REMAINING | tr '\n' ' ')" >&2
+            exit 1
         fi
+    fi
+fi
+
+# Step 2 (Issue #2488): the PID file's `npm start`, the parent of the node the
+# port lookup found. It is not a listener, so Step 1 never saw it, and it is
+# exactly the PID that build-and-start.sh / start.sh read back as "Server is
+# already running". Left alone when its server is on another port (Issue #4919).
+# With it goes what else of that server is ours, also when the parent itself
+# went together with the listener.
+if [ -n "$STOP_GROUP" ]; then
+    GROUP=$(confirm_targets "$PROJECT_DIR" $STOP_GROUP) || exit 1
+    if [ -n "$GROUP" ]; then
+        print_port_targets "Stopping npm process" $GROUP
+        signal_targets "$PROJECT_DIR" TERM $GROUP || exit 1
+        GROUP=$STOP_SENT
+        [ -z "$GROUP" ] || stopped=true
+
+        # Issue #2488: wait for the PIDs themselves, not a fixed time.
+        GROUP=$(wait_for_exit "$STOP_GRACE_SECONDS" $GROUP)
+        GROUP=$(confirm_targets "$PROJECT_DIR" $GROUP $STOP_UNSENT) || exit 1
+        if [ -n "$GROUP" ]; then
+            # SIGKILL fallback [D1-006]
+            print_port_targets "Force killing" $GROUP
+            signal_targets "$PROJECT_DIR" KILL $GROUP || exit 1
+            wait_for_exit 2 $GROUP > /dev/null
+            GROUP=$(confirm_targets "$PROJECT_DIR" $GROUP) || exit 1
+            if [ -n "$GROUP" ]; then
+                # EPERM [S4-004]
+                echo 'ERROR: Process could not be stopped (permission denied or other error)' >&2
+                exit 1
+            fi
+        fi
+    fi
+fi
+
+# Step 3: Final check - make sure port is free [C2-003]
+# Steps 1 and 2 returned only once the processes they signalled were gone, so
+# anything still listening here is a server nobody asked us to stop. One of this
+# checkout is a stale orphan and gets SIGKILL as a last resort. Anybody else's
+# has just taken the port and is left alone (Issue #4919).
+if ! LEFTOVER=$(find_listen_pids_by_port "$PORT"); then
+    echo "ERROR: Who listens on port $PORT now could not be read, so the stop is not known to be complete." >&2
+    exit 1
+fi
+decide_stop "$PORT" "$PROJECT_DIR" "" $LEFTOVER || exit 1
+LEFTOVER=$STOP_LISTENERS
+if [ -n "$LEFTOVER" ]; then
+    echo "Cleaning up remaining processes:"
+    print_port_targets "Cleaning up" $LEFTOVER
+    signal_targets "$PROJECT_DIR" KILL $LEFTOVER || exit 1
+    wait_for_exit 2 $LEFTOVER > /dev/null
+    LEFTOVER=$(confirm_targets "$PROJECT_DIR" $LEFTOVER) || exit 1
+    if [ -n "$LEFTOVER" ]; then
+        echo "ERROR: still running after SIGKILL: $(echo $LEFTOVER | tr '\n' ' ')" >&2
+        exit 1
     fi
     stopped=true
 fi
 
-# Step 2: PID file-based stop - kill the npm process from PID file if it exists
-if [ -f "$PID_FILE" ]; then
-    # PID file validation: first line only, numeric only
-    PID=$(cat "$PID_FILE" 2>/dev/null | head -1 | grep -E '^[0-9]+$')
-    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-        echo "Stopping npm process (PID: $PID)"
-        # SIGTERM: send to process group for graceful shutdown [D1-006]
-        kill -- -$PID 2>/dev/null || kill $PID 2>/dev/null
-
-        # Issue #2488: wait for the PID itself, not a fixed `sleep 2`.
-        if [ -n "$(wait_for_exit "$STOP_GRACE_SECONDS" "$PID")" ]; then
-            # SIGKILL fallback (existing pattern maintained) [D1-006]
-            kill -9 -$PID 2>/dev/null || kill -9 $PID 2>/dev/null
-            # EPERM warning [S4-004]
-            if [ -n "$(wait_for_exit 2 "$PID")" ]; then
-                echo 'WARNING: Process could not be stopped (permission denied or other error)' >&2
-            fi
-        fi
-        stopped=true
-    fi
-    rm -f "$PID_FILE"
-fi
-
-# Step 3: Final check - make sure port is free [C2-003]
-# At this point SIGTERM->SIGKILL stages already attempted, SIGKILL is justified.
-# Issue #2488: this is now a genuine last resort — Steps 1 and 2 returned only
-# once the processes they signalled were gone, so anything still listening here
-# is a server nobody asked us to stop (a stale orphan from an earlier run).
-REMAINING=$(find_listen_pids_by_port "$PORT")
-if [ -n "$REMAINING" ]; then
-    echo "Cleaning up remaining processes:"
-    print_port_targets "Cleaning up" $REMAINING
-    echo "$REMAINING" | xargs kill -9 2>/dev/null  # Final check: SIGKILL as last resort
-    wait_for_exit 2 $REMAINING > /dev/null
+# Stale or honoured, the file must not outlive the process it names: a
+# leftover PID file is the other half of `Server is already running`. Last, so
+# that it is still there when any look before this could not be made.
+if [ "$STOP_PID_FILE" = remove ]; then
+    remove_pid_file "$PID_FILE"
 fi
 
 if [ "$stopped" = true ]; then

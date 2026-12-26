@@ -9,6 +9,7 @@ import {
   REAL_SHELL_TEST_TIMEOUT_MS,
   startsRealSubprocess,
 } from './helpers/real-shell-budget';
+import { repoReadBudgetMs } from './helpers/repo-read-budget';
 import { installRealServerFence, TEST_HOOK_HOST } from './helpers/real-server-fence';
 import {
   closeOpenTestDatabases,
@@ -50,6 +51,15 @@ if (currentTestPath !== undefined) {
       testTimeout: REAL_SHELL_TEST_TIMEOUT_MS,
       hookTimeout: REAL_SHELL_TEST_TIMEOUT_MS,
     });
+  } else {
+    // Issue #4874: a test that reads all of src/ or scripts/ gets 20s outside CI
+    // too. Same mechanism and same reasons as #1950 above; the marks, the value
+    // and the RCA are in tests/helpers/repo-read-budget.ts. This narrows the note
+    // at vitest.config.ts:24-28 (#3340), "outside CI the default stays 5 seconds":
+    // that still holds for every file without a mark, and under CI=true nothing
+    // changes. The real-shell budget is the larger one, so it is asked first.
+    const budget = repoReadBudgetMs(currentTestPath, source, process.env.CI === 'true');
+    if (budget !== undefined) vi.setConfig({ testTimeout: budget, hookTimeout: budget });
   }
 }
 

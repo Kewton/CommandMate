@@ -53,8 +53,27 @@ const conflict409 = () => new ApiError('prompt waiting', 409, { error: 'prompt w
 const roleRefused = () =>
   new ApiError('refused', 409, { error: 'refused', code: 'ROLE_LAUNCH_REFUSED', roleRefusal: 'not-applied', sendOutcome: 'not_sent' });
 
-function serverUserMessage(content: string, id: string, timeMs: number): ChatMessage {
-  return { id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(timeMs), messageType: 'normal', archived: false };
+function serverUserMessage(content: string, id: string, timeMs: number, operationKeys?: string[]): ChatMessage {
+  return {
+    id,
+    worktreeId: 'w1',
+    role: 'user',
+    content,
+    timestamp: new Date(timeMs),
+    messageType: 'normal',
+    archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
+  };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
 }
 
 interface HarnessProps {
@@ -179,7 +198,11 @@ describe('[#4503] U1・U2: an unknown outcome is not a failure, and is never res
     act(() => result.current.retry(result.current.pending[0].tempId, { confirmedResend: true }));
     await flush();
     expect(sendFn).toHaveBeenCalledTimes(2);
-    expect(sendFn).toHaveBeenLastCalledWith('hello', { cliToolId: 'antigravity' });
+    expect(sendFn).toHaveBeenLastCalledWith('hello', {
+      cliToolId: 'antigravity',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
+    expect(sentKeys(sendFn, 1)).not.toEqual(sentKeys(sendFn, 0));
     expect(result.current.messages[0].optimisticState).toBe('sending');
   });
 
@@ -190,27 +213,27 @@ describe('[#4503] U1・U2: an unknown outcome is not a failure, and is never res
     await flush();
     let restored: string | undefined = 'unset';
     act(() => {
-      restored = result.current.discard(result.current.pending[0].tempId);
+      restored = result.current.discard(result.current.pending[0]?.tempId ?? 'no row');
     });
     expect(restored).toBeUndefined();
     expect(result.current.messages).toHaveLength(0);
   });
 
   it('an unknown row whose echo arrives after all is reconciled (it was delivered)', async () => {
-    const sendFn = vi.fn().mockRejectedValue(unknown500());
+    const sendFn = vi.fn().mockRejectedValue(network());
     const { result, rerender } = renderPending(sendFn);
     act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
     await flush();
     expect(result.current.messages[0].optimisticState).toBe('unknown');
-    rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000)], connectivity: ONLINE });
+    rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000, sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
     expect(result.current.pending).toHaveLength(0);
     expect(result.current.messages).toHaveLength(1);
     expect(result.current.messages[0].optimisticState).toBeUndefined();
   });
 
-  it('review 1 P3-6: a later send of the same text takes the echo before an older unknown row', async () => {
-    const sendFn = vi.fn().mockRejectedValueOnce(unknown500()).mockResolvedValue({ success: true });
+  it('review 1 P3-6: the message of a later send of the same text takes that row, not the older unknown one', async () => {
+    const sendFn = vi.fn().mockRejectedValueOnce(network()).mockResolvedValue({ success: true });
     const { result, rerender } = renderPending(sendFn, {}, { timeoutMs: 60_000 });
     act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
     await flush();
@@ -219,12 +242,28 @@ describe('[#4503] U1・U2: an unknown outcome is not a failure, and is never res
     act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
     await flush();
     const [older, newer] = result.current.pending.map((p) => p.tempId);
-    rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000)], connectivity: ONLINE, timeoutMs: 60_000 });
+    rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000, sentKeys(sendFn, 1))], connectivity: ONLINE, timeoutMs: 60_000 });
     await flush();
     // One echo: the new send's. The unknown row stays unknown (it never resends itself).
     expect(result.current.pending.map((p) => p.tempId)).toEqual([older]);
     expect(result.current.pending.some((p) => p.tempId === newer)).toBe(false);
     expect(result.current.pending[0].status).toBe('unknown');
+    expect(sendFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('review 1 P3-6: the message of an earlier send of the same text takes that row, not the newer one', async () => {
+    const sendFn = vi.fn().mockRejectedValueOnce(network()).mockResolvedValue({ success: true });
+    const { result, rerender } = renderPending(sendFn, {}, { timeoutMs: 60_000 });
+    act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
+    await flush();
+    expect(result.current.messages[0]?.optimisticState).toBe('unknown');
+    act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
+    await flush();
+    const [, newer] = result.current.pending.map((p) => p.tempId);
+    rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000, sentKeys(sendFn, 0))], connectivity: ONLINE, timeoutMs: 60_000 });
+    await flush();
+    expect(result.current.pending.map((p) => p.tempId)).toEqual([newer]);
+    expect(result.current.pending[0]?.status).toBe('sending');
     expect(sendFn).toHaveBeenCalledTimes(2);
   });
 

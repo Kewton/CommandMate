@@ -114,6 +114,7 @@ import { addAgentInstance, removeAgentInstance } from '@/lib/db/agent-instances-
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { POST as sendRoute } from '@/app/api/worktrees/[id]/send/route';
 import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
+import { noteInputStart } from '@/lib/session/instance-input-lock';
 import { runSessionLaunch } from '@/lib/session/session-launch-flight';
 import { listRetainedBoundaries, type BoundaryRow } from '@/lib/db/session-brief-db';
 import { sendUserMessage } from '@/lib/session/send-user-message';
@@ -378,7 +379,11 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
       error.code = 'PASTE_NOT_STARTED';
       throw error;
     }
-    if (outcome === 'unknown') throw new Error('the pane answered something unexpected');
+    if (outcome === 'unknown') {
+      // As the real driver: the body's input starts, then fails.
+      noteInputStart();
+      throw new Error('the pane answered something unexpected');
+    }
   });
 
   const body: Record<string, unknown> = { content: BODY, cliToolId: 'codex' };

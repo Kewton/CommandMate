@@ -36,6 +36,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import type { NavigationKeySpec } from '@/types/cli-tool-contracts';
@@ -262,7 +263,7 @@ export class CommandCodeTool extends BaseCLITool {
     worktreePath: string,
     instanceId?: string
   ): Promise<void> {
-    await this.requireInstalled();
+    const checked = await this.requireInstalled();
 
     // Issue #2070's shape: a tmux session outlives the agent that was launched
     // into it, and skipping the launch for a pane holding nothing but a shell
@@ -273,6 +274,9 @@ export class CommandCodeTool extends BaseCLITool {
       relaunchAction: 'command-code-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: under UAT isolation, the path the install check found, and no other.
+    const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);
 
     // Issue #2251, seam S8: fence this instance's structured events off from the
     // process that used to hold the same (worktree, tool, instance) key. On the
@@ -298,7 +302,7 @@ export class CommandCodeTool extends BaseCLITool {
       // wait below stays outside it.
       const launchCommand = buildCommandCodeLaunchCommand({
         target: { worktreeId, cliToolId: COMMAND_CODE_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       await this.typeLaunchLines(sessionName, [withLaunchScreenCleared(launchCommand)]);

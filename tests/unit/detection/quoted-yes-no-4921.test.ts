@@ -23,8 +23,9 @@
  * Issue #4933 and #4839 PR-3. Ordinary tests hold what the product does there
  * TODAY, whole; a fix turns them red, and their expectation is then reversed.
  *
- * Comparisons are made at the product's own grain: a reading with its question,
- * options and default, a typing call with its name, arguments and order, a
+ * Comparisons are made at the product's own grain: a reading with its whole
+ * `promptData` (question, options, default, and the capture's rows it carries)
+ * whether or not it is published, a typing call with its name, arguments and order, a
  * response with its status and body. The lists the screens are built from, and
  * how many screens and captures that makes, are written out here, so a list
  * that shrinks does not shrink its own check.
@@ -115,69 +116,79 @@ import {
   bare,
   BASES,
   captureTool,
+  carried,
   DISTANCES,
   distancesOf,
   FORMS,
+  GATE_PROMPTS,
   GATE_ROWS,
   leftOut,
   liveInShell,
   liveUnderBox,
   quotedInReply,
   quotedWithoutBoxRule,
+  SET_ASIDE,
+  STATUS_READS_15_ROWS,
   TOOLS,
   typedInBox,
   UNDER_LIVE,
   visible,
+  WRITTEN_OUT,
   type Base,
   type GateOutcome,
   type GateRow,
+  type Reach,
 } from './quoted-yes-no-4921.oracle';
-import type { PromptData } from '@/types/models';
 
 const clean = (raw: string): string => stripBoxDrawing(stripAnsi(raw));
 
 const READERS = ['status', 'answer', 'history'] as const;
 type Reader = (typeof READERS)[number];
 
-/** `promptData` without the three fields that carry the capture's own rows. */
-function asked(data: PromptData | undefined): Record<string, unknown> | null {
-  if (data === undefined) return null;
-  const { instructionText: _i, approvalTarget: _t, approvalTargetCompleteness: _c, ...rest } = data;
-  return rest;
-}
-
 /** What a reader makes of a screen, whatever the type of the prompt it sees. */
 const READ: Record<Reader, (raw: string, tool: CLIToolType) => Record<string, unknown>> = {
   status: (raw, tool) => {
     const { status, hasActivePrompt, promptDetection } = detectSessionStatus(raw, tool);
-    // A prompt the tool's own chain has set aside may still ride along, unpublished.
-    return { status, active: hasActivePrompt, prompt: hasActivePrompt ? asked(promptDetection.promptData) : null };
+    // A prompt the tool's own chain has set aside may still ride along,
+    // unpublished (`SET_ASIDE` in the oracle): `detected` and `prompt` show it.
+    return { status, active: hasActivePrompt, detected: promptDetection.isPrompt, prompt: promptDetection.promptData ?? null };
   },
   answer: (raw, tool) => {
     const { promptCheck, refusal } = assessPromptAnswerability(tool, raw);
-    return { active: promptCheck.isPrompt, prompt: asked(promptCheck.promptData), refusal: refusal?.reason ?? null };
+    return { active: promptCheck.isPrompt, prompt: promptCheck.promptData ?? null, refusal: refusal?.reason ?? null };
   },
   history: (raw, tool) => {
     const { isPrompt, promptData } = detectPromptWithOptions(raw, tool);
-    return { active: isPrompt, prompt: asked(promptData) };
+    return { active: isPrompt, prompt: promptData ?? null };
   },
 };
 
 const settled = (base: Base): string => (base.state === 'idle' ? 'ready' : 'running');
 
-/** The reading of a screen that asks nothing. */
-const silent = (base: Base): Record<Reader, Record<string, unknown>> => ({
-  status: { status: settled(base), active: false, prompt: null },
+type Prompt = Record<string, unknown>;
+
+/** The whole `promptData` of `confirmation` on `raw`, with the rows the reader carries along. */
+const whole = (reader: Reader, raw: string, tool: CLIToolType, confirmation: Prompt, reach: Reach): Prompt => ({
+  ...confirmation,
+  ...carried(raw, reach, reader === 'status' && STATUS_READS_15_ROWS.includes(tool) ? 15 : undefined),
+});
+
+/** The reading of a screen that asks nothing; `aside` is what copilot's status has set aside there. */
+const silent = (base: Base, aside: Prompt | null = null): Record<Reader, Prompt> => ({
+  status: { status: settled(base), active: false, detected: aside !== null, prompt: aside },
   answer: { active: false, prompt: null, refusal: 'prompt_no_longer_active' },
   history: { active: false, prompt: null },
 });
 
-/** The reading of a screen that asks `prompt`. */
-const asking = (prompt: Record<string, unknown>): Record<Reader, Record<string, unknown>> => ({
-  status: { status: 'waiting', active: true, prompt },
-  answer: { active: true, prompt, refusal: null },
-  history: { active: true, prompt },
-});
+/** What one reader makes of a screen that asks `confirmation`. */
+function asking(reader: Reader, raw: string, tool: CLIToolType, confirmation: Prompt, reach: Reach): Prompt {
+  const prompt = whole(reader, raw, tool, confirmation, reach);
+  return {
+    status: { status: 'waiting', active: true, detected: true, prompt },
+    answer: { active: true, prompt, refusal: null },
+    history: { active: true, prompt },
+  }[reader];
+}
 
 /** The confirmation each spelling makes, written out: its question and its default. */
 const CONFIRMATION: Record<string, (subject: string) => Record<string, unknown>> = {
@@ -258,7 +269,9 @@ describe('[#4921] quoted in the reply, above the input box', () => {
   describe.each(BASES.map(b => [b.name, b] as const))('%s', (_n, base) => {
     it.each(READERS)('the %s reading takes none for a prompt of any kind', reader => {
       for (const { form, distance, raw } of rows(base)) {
-        expect(READ[reader](raw, base.tool), `${form.name} @${distance}`).toEqual(silent(base)[reader]);
+        const reach = SET_ASIDE[base.name]?.quoted[distance];
+        const aside = reach === undefined ? null : whole('status', raw, base.tool, CONFIRMATION[form.name](SUBJECT), reach);
+        expect(READ[reader](raw, base.tool), `${form.name} @${distance}`).toEqual(silent(base, aside)[reader]);
       }
     });
   });
@@ -287,9 +300,13 @@ describe('[#4921] being typed in the input box', () => {
   it.each(BASES.filter(b => b.tool !== 'antigravity').map(b => [b.name, b] as const))('%s', (_n, base) => {
     for (const form of FORMS) {
       const raw = typedInBox(base, form.row(SUBJECT).trim());
+      const kept = SET_ASIDE[base.name];
+      const aside = kept === undefined
+        ? null
+        : whole('status', raw, base.tool, CONFIRMATION[form.name](`${kept.draftGlyph}${SUBJECT}`), kept.typed);
       for (const reader of READERS) {
         expect(isCandidate(reader, raw, base.tool), `candidate ${reader} ${form.name}`).toBe(true);
-        expect(READ[reader](raw, base.tool), `${reader} ${form.name}`).toEqual(silent(base)[reader]);
+        expect(READ[reader](raw, base.tool), `${reader} ${form.name}`).toEqual(silent(base, aside)[reader]);
       }
     }
   });
@@ -298,7 +315,11 @@ describe('[#4921] being typed in the input box', () => {
     for (const form of FORMS) {
       const raw = typedInBox(base, form.row(SUBJECT).trim());
       const prompt = CONFIRMATION[form.name](`> ${SUBJECT}`);
-      for (const reader of READERS) expect(READ[reader](raw, base.tool), `${reader} ${form.name}`).toEqual(asking(prompt)[reader]);
+      for (const reader of READERS) {
+        // Up to the tool call above the box: `Command`, and that it was declined.
+        expect(READ[reader](raw, base.tool), `${reader} ${form.name}`)
+          .toEqual(asking(reader, raw, base.tool, prompt, ['Command']));
+      }
     }
   });
 });
@@ -309,7 +330,7 @@ describe('[#4921] a draft that holds a rule of its own (the 限界 of the closin
     const raw = typedInBox(base, `notes\n  ${'━'.repeat(40)}\n${FORMS[0].row(LIVE)}`);
     expect(normalizeFrame(raw, 'claude').liveRegion.composerAtBottom).toBe(true);
     for (const reader of READERS) {
-      expect(READ[reader](raw, 'claude'), reader).toEqual(asking(CONFIRMATION['(y/n)'](LIVE))[reader]);
+      expect(READ[reader](raw, 'claude'), reader).toEqual(asking(reader, raw, 'claude', CONFIRMATION['(y/n)'](LIVE), ['━━━━']));
     }
   });
 });
@@ -318,8 +339,15 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
   // Known hole, Issue #4933: codex's own `isStalePrompt` drops any prompt on a
   // frame with its composer at the bottom, so its STATUS misses these. That is
   // held as it is today; when #4933 closes it, reverse this: drop the exception.
-  const expected = (base: Base, reader: Reader, prompt: Record<string, unknown>) =>
-    (base.tool === 'codex' && reader === 'status' ? silent(base) : asking(prompt))[reader];
+  const expected = (base: Base, reader: Reader, raw: string, prompt: Prompt, reach: Reach) =>
+    (base.tool === 'codex' && reader === 'status' ? silent(base)[reader] : asking(reader, raw, base.tool, prompt, reach));
+
+  /** Where the question's target begins, by reader, quotation above and rows below. */
+  const reachOf = (base: Base, reader: Reader, quoted: boolean, under: number): Reach => {
+    const own = reader === 'status' ? base.statusAsks : undefined;
+    if (!quoted) return (own ?? base.asks).alone;
+    return own !== undefined && under > 0 ? own.underQuoteAndRow : (own ?? base.asks).underQuote;
+  };
 
   /** Every row that asks one of the two questions, by its place: `raw` ends in the box, one live row and `under` more. */
   const questionsDrawn = (base: Base, raw: string, under: number): string[][] => {
@@ -344,7 +372,8 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
           for (const reader of READERS) {
             const at = `${reader} ${form.name} quote=${quote !== undefined}`;
             expect(isCandidate(reader, raw, base.tool), `candidate ${at}`).toBe(true);
-            expect(READ[reader](raw, base.tool), at).toEqual(expected(base, reader, CONFIRMATION[form.name](LIVE)));
+            expect(READ[reader](raw, base.tool), at).toEqual(
+              expected(base, reader, raw, CONFIRMATION[form.name](LIVE), reachOf(base, reader, quote !== undefined, under.rows.length)));
           }
         }
       }
@@ -355,10 +384,23 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
         const raw = liveUnderBox(base, liveRows, []);
         for (const reader of READERS) {
           expect(READ[reader](raw, base.tool), `${reader} ${liveRows[0]}`)
-            .toEqual(expected(base, reader, CONFIRMATION['(y/n)'](LIVE)));
+            .toEqual(expected(base, reader, raw, CONFIRMATION['(y/n)'](LIVE),
+              ((reader === 'status' ? base.statusAsks : undefined) ?? base.asks).flushLeft));
         }
       }
     });
+  });
+});
+
+describe('[#4921] one screen with the rows it carries written out', () => {
+  it('every reader carries them, and so does the oracle\'s own `carried()`', () => {
+    const base = BASES.find(b => b.name === WRITTEN_OUT.base)!;
+    const raw = liveUnderBox(base, [FORMS[0].row(LIVE)], []);
+    const prompt = { ...CONFIRMATION['(y/n)'](LIVE), ...WRITTEN_OUT.carries };
+    expect(READ.status(raw, base.tool)).toEqual({ status: 'waiting', active: true, detected: true, prompt });
+    expect(READ.answer(raw, base.tool)).toEqual({ active: true, prompt, refusal: null });
+    expect(READ.history(raw, base.tool)).toEqual({ active: true, prompt });
+    expect(carried(raw, base.asks.alone)).toEqual(WRITTEN_OUT.carries);
   });
 });
 
@@ -367,7 +409,8 @@ describe('[#4921] what has no input box reads as before', () => {
     for (const form of FORMS) {
       const raw = liveInShell(form.row(LIVE));
       for (const reader of READERS) {
-        expect(READ[reader](raw, tool), `${reader} ${form.name}`).toEqual(asking(CONFIRMATION[form.name](LIVE))[reader]);
+        expect(READ[reader](raw, tool), `${reader} ${form.name}`).toEqual(
+          asking(reader, raw, tool, CONFIRMATION[form.name](LIVE), ['~/work/repo $ rm -i notes.txt']));
       }
     }
   });
@@ -376,7 +419,8 @@ describe('[#4921] what has no input box reads as before', () => {
     for (const form of FORMS) {
       const raw = quotedWithoutBoxRule(form.row(SUBJECT));
       for (const reader of READERS) {
-        expect(READ[reader](raw, tool), `${reader} ${form.name}`).toEqual(asking(CONFIRMATION[form.name](SUBJECT))[reader]);
+        expect(READ[reader](raw, tool), `${reader} ${form.name}`).toEqual(
+          asking(reader, raw, tool, CONFIRMATION[form.name](SUBJECT), ['The script asks:']));
       }
     }
   });
@@ -718,6 +762,29 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
       }
       expect(NO_LONGER_ANSWERED.filter(name => quoted.some(row => nameOf(row) === name))).toHaveLength(11);
       for (const row of GATE_ROWS.filter(r => r[2] !== 'quoted')) expect(row[3], nameOf(row)).toEqual(row[4]);
+    });
+
+    it('before the fix: each live question was read as it is after it, whole', () => {
+      expect(GATE_PROMPTS.map(([tool, screen]) => `${tool} | ${screen}`)).toEqual([
+        'command-code | live in a shell',
+        'command-code | live under the box',
+        'antigravity | live in a shell',
+        'antigravity | live under the box',
+        'claude | live in a shell',
+        'claude | live under the box',
+        'codex | live in a shell',
+        'codex | live under the box',
+      ]);
+      for (const [tool, screen, before, after] of GATE_PROMPTS) expect(before, `${tool} | ${screen}`).toEqual(after);
+    });
+
+    // Compared at the reader (`detectPromptWithOptions`). The captureTop step the
+    // poller lays over it (`withCaptureTopCompleteness`) is seen by the keys of
+    // GATE_ROWS below. `before` is written by hand, checked on a copy of 5f9a207e2's src.
+    it.each(GATE_PROMPTS)('%s, %s: the question the answer is decided on', (tool, screen, _before, { reach, ...after }) => {
+      const raw = screens[screen](tool);
+      expect(READ.history(raw, tool)).toEqual(
+        asking('history', raw, tool, { type: 'yes_no', status: 'pending', ...after }, reach));
     });
 
     it.each(GATE_ROWS)('%s, %s: %s', async (tool, setting, screen, _before, after) => {

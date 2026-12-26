@@ -32,10 +32,12 @@
  * "The process is gone" is asserted with `kill -0`, and a dead CHILD of this
  * process answers `kill -0` successfully until node reaps it — which cannot
  * happen while `spawnSync` is blocking the event loop. So the processes whose
- * DEATH is asserted are launched through `launch.sh` (`nohup … &`, the same
- * shape as `nohup npm start`) and are nobody's child here; the client, whose
- * SURVIVAL is asserted, stays a child, because `ChildProcess.exitCode` is the
- * authoritative answer for that direction.
+ * DEATH is asserted are launched through `launch.cjs` (node `spawn('nohup', …)`, the same
+ * shape as `nohup npm start`), which reads the child's pid and start in the same synchronous
+ * step, before node can collect it: the pair is certainly of a process this file started
+ * (Issue #4947), never a number that may have been used again. The client, whose SURVIVAL is
+ * asserted, stays a child, because `ChildProcess.exitCode` is the authoritative answer for
+ * that direction.
  *
  * Skipped where lsof is absent, and where pm2 is on the minimal PATH (stop.sh
  * hands over to `pm2 stop` and never looks at the port).
@@ -55,9 +57,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  REAL_SHELL_TEST_TIMEOUT_MS,
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { endFixtures, fenceSandbox, fixtureOf, stillThere, type Fixture } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -85,12 +89,16 @@ const SHUTDOWN_MS = 3000;
 // =============================================================================
 
 /**
- * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs] [holdFile]`
+ * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs] [holdFile] [lifetimeMs]`
  *
  * server.ts's shutdown timing with nothing else in it. `shutdownMs < 0` is a
  * process that ignores SIGTERM outright — the case the SIGKILL fallback is for.
  * `selfExitMs` makes it exit on its own, with no signal at all, which is how a
  * predecessor that is already on its way out is staged for the start scripts.
+ * `lifetimeMs` ends an orphan on its own within this time even when a signal
+ * cannot be sent (Issue #4947): it defaults to `REAL_SHELL_TEST_TIMEOUT_MS`,
+ * the it() budget. `client.js` has no such lifetime. A test shortens it with
+ * the fifth argument.
  *
  * Issue #4544: on SIGTERM the fixture prints `closed` once the listening
  * socket is closed, and `exiting` right before it exits — events a test can
@@ -106,6 +114,7 @@ const SLOW_EXIT_JS = [
   "const listening = process.argv[3] === 'listen';",
   'const selfExitMs = Number(process.argv[4] ?? 0);',
   'const holdFile = process.argv[5];',
+  `const lifetimeMs = process.argv[6] ? Number(process.argv[6]) : ${REAL_SHELL_TEST_TIMEOUT_MS};`,
   "const fs = require('fs');",
   'let server = null;',
   'if (listening) {',
@@ -128,7 +137,7 @@ const SLOW_EXIT_JS = [
   '  setTimeout(exitWhenReleased, shutdownMs);',
   '});',
   'if (selfExitMs > 0) setTimeout(() => process.exit(0), selfExitMs);',
-  'setInterval(() => {}, 1 << 30);',
+  'setTimeout(() => process.exit(0), lifetimeMs);',
 ].join('\n');
 
 /** Connects to argv[2] and outlives the connection, so a kill of it is visible. */
@@ -139,17 +148,51 @@ const CLIENT_JS = [
   'setInterval(() => {}, 1 << 30);',
 ].join('\n');
 
-/** `launch.sh <outFile> <command...>` -> the PID of an orphan, on stdout. */
-const LAUNCH_SH = ['#!/bin/bash', 'out=$1', 'shift', 'nohup "$@" > "$out" 2>&1 &', 'echo $!', ''].join('\n');
+/**
+ * `launch.cjs <outFile> <command...>` -> one JSON line `{pid, start}` of the orphan, on stdout.
+ *
+ * node does not collect its child until the event loop runs again, so the `ps` read in the same
+ * synchronous step as the spawn still names the child that was just started: its number cannot
+ * have been given to anyone else yet (Issue #4947).
+ */
+const LAUNCH_CJS = [
+  "const { spawn, spawnSync } = require('child_process');",
+  "const fs = require('fs');",
+  'const [out, command, ...args] = process.argv.slice(2);',
+  'const fd = fs.openSync(out, "a");',
+  "const child = spawn('nohup', [command, ...args], { stdio: ['ignore', fd, fd] });",
+  'fs.closeSync(fd);',
+  "const start = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {",
+  '  encoding: "utf8",',
+  "  env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },",
+  "}).stdout.trim().replace(/ +/g, ' ');",
+  "process.stdout.write(JSON.stringify({ pid: child.pid, start }) + '\\n');",
+  'child.unref();',
+  '',
+].join('\n');
 
-/** A stand-in for `npm start` that just stays up until it is killed. */
-const NPM_STUB = ['#!/bin/sh', 'exec sleep 120', ''].join('\n');
+/**
+ * A stand-in for `npm start`: it writes its own start (in the same `LC_ALL=C TZ=UTC0`
+ * shape as `ps -o lstart=`) to `<this script>.<pid>` before `exec sleep 120`, so the
+ * start survives the exec (same pid and start). With no file the caller does not note it.
+ */
+const NPM_STUB = [
+  '#!/bin/sh',
+  'LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p $$ > "$0.$$"',
+  'exec sleep 120',
+  '',
+].join('\n');
 
 let fixtureDir: string;
+/** Issue #4919: where the orphans run, the sandbox of the suite: a stop script stops no other checkout's. */
+let orphanCwd: string | undefined;
 let launched = 0;
 
-/** Orphans this file started, by PID; killed outright in afterAll. */
-const orphanPids: number[] = [];
+/**
+ * Orphans this file started, each with the start that was read right after its launch (Issue #4947): a number
+ * alone may be another process's by the time it is used. Those that are still the same are killed in afterAll.
+ */
+const orphans: Fixture[] = [];
 /** Children this file started; killed outright in afterAll. */
 const children: ChildProcess[] = [];
 
@@ -157,7 +200,7 @@ function makeFixtureDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-stop-2488-'));
   fs.writeFileSync(path.join(dir, 'slow-exit.js'), SLOW_EXIT_JS);
   fs.writeFileSync(path.join(dir, 'client.js'), CLIENT_JS);
-  fs.writeFileSync(path.join(dir, 'launch.sh'), LAUNCH_SH, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'launch.cjs'), LAUNCH_CJS);
   return dir;
 }
 
@@ -172,21 +215,77 @@ function alive(pid: number): boolean {
   }
 }
 
+/** A start that is not the stand-in's own: the epoch, as `ps` prints it (Issue #4947). */
+const OTHER_START = 'Thu Jan 1 00:00:00 1970';
+
+/** Where the npm stand-in writes its own start before `exec sleep`, named for its PID (Issue #4947). */
+const npmStubStartOf = (pid: number): string => path.join(orphanCwd ?? '', 'bin', `npm.${pid}`);
+
+/**
+ * Notes the daemon `start.sh` started, from the start its npm stand-in wrote under the
+ * number in the PID file. No file (or an empty one) is not noted: the stand-in ends on
+ * its own when its 120 seconds are up.
+ */
+function noteOrphan(pid: number): void {
+  const file = npmStubStartOf(pid);
+  if (!fs.existsSync(file)) return;
+  const start = fs.readFileSync(file, 'utf8').trim().replace(/ +/g, ' ');
+  if (start !== '') orphans.push({ pid, start });
+}
+
+interface LaunchResult {
+  pid: number;
+  start: string;
+}
+
+/** The launcher answers the orphan's PID and start: launch.cjs does, and so may a test's stand-in. */
+type Launcher = (args: string[], out: string) => LaunchResult;
+
+/** Runs launch.cjs on `out` and `command`, which answers `{pid, start}` on stdout. */
+function launchCommand(out: string, command: string[]): LaunchResult {
+  const result = spawnSync(
+    process.execPath,
+    [path.join(fixtureDir, 'launch.cjs'), out, ...command],
+    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS, cwd: orphanCwd }
+  );
+  assertSubprocessCompleted(result, 'launch.cjs');
+  if (result.status !== 0) {
+    throw new Error(`launch.cjs exited with ${String(result.status)}: ${result.stderr}`);
+  }
+  return JSON.parse(result.stdout.trim()) as LaunchResult;
+}
+
+/** Runs launch.cjs on slow-exit.js, which answers `{pid, start}` on stdout. */
+function launchWithCjs(args: string[], out: string): LaunchResult {
+  return launchCommand(out, [process.execPath, path.join(fixtureDir, 'slow-exit.js'), ...args]);
+}
+
 /** Starts `slow-exit.js` detached, and returns its PID plus its output file. */
-function launchOrphan(args: string[]): { pid: number; out: string } {
+function launchOrphan(args: string[], launcher: Launcher = launchWithCjs): { pid: number; out: string } {
   launched += 1;
   const out = path.join(fixtureDir, `orphan-${launched}.out`);
   fs.writeFileSync(out, '');
-  const result = spawnSync(
-    'bash',
-    [path.join(fixtureDir, 'launch.sh'), out, process.execPath, path.join(fixtureDir, 'slow-exit.js'), ...args],
-    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS }
-  );
-  assertSubprocessCompleted(result, 'launch.sh');
-  const pid = Number(result.stdout.trim());
+  const launchedPair = launcher(args, out);
+  const result = { stdout: JSON.stringify(launchedPair) };
+  const pid = Number(launchedPair.pid);
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
-  orphanPids.push(pid);
+  const start = typeof launchedPair.start === 'string' ? launchedPair.start : '';
+  if (start === '') throw new Error(`no start for ${pid}: ${result.stdout}`);
+  orphans.push({ pid, start });
   return { pid, out };
+}
+
+/** The clean-up of the orphans: afterAll calls it, and so does the test of what it may reach. */
+function endOrphans(): void {
+  endFixtures(orphans.splice(0));
+}
+
+/** SIGTERM, for an orphan that is still the process that was launched. */
+function terminateOrphan(pid: number): void {
+  if (!orphans.some((orphan) => orphan.pid === pid && stillThere(orphan))) {
+    throw new Error(`${pid} is not an orphan of this file, or not any more`);
+  }
+  process.kill(pid, 'SIGTERM');
 }
 
 /**
@@ -227,7 +326,7 @@ async function startHeldSlowListener(): Promise<{
   return { ...server, release: () => fs.rmSync(holdFile, { force: true }) };
 }
 
-/** Waits for `launch.sh`'s child to announce itself, and returns that first line. */
+/** Waits for the launched orphan to announce itself, and returns that first line. */
 async function firstLineOf(file: string, label: string, timeoutMs = 15_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -285,7 +384,7 @@ function listenPidsOn(port: number): number[] {
 // Sandbox: the scripts, run from a copy with no .env and no build
 // =============================================================================
 
-const SANDBOX_SCRIPTS = ['stop.sh', 'stop-server.sh', 'start.sh', 'load-env.sh', 'lib/port-pids.sh'] as const;
+const SANDBOX_SCRIPTS = ['stop.sh', 'stop-server.sh', 'start.sh', 'load-env.sh', 'lib/port-pids.sh', 'lib/live-checkout.cjs'] as const;
 
 function makeSandbox(): string {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-stop-sandbox-2488-'));
@@ -299,19 +398,31 @@ function makeSandbox(): string {
   // `npm start` stands in for the real one: it just stays up.
   fs.mkdirSync(path.join(sandbox, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(sandbox, 'bin/npm'), NPM_STUB, { mode: 0o755 });
+  // Issue #4919: the stop scripts ask node whose process it is.
+  fs.symlinkSync(process.execPath, path.join(sandbox, 'bin/node'));
   return sandbox;
 }
 
 type EnvOverride = Record<string, string | undefined>;
 
+/**
+ * Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file, as they
+ * were noted at their launch. Their start is not read again here: it could be another process's (Issue #4947).
+ */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
+  const fence = fenceSandbox(sandbox);
+  const fenced = fence.env(env.CM_PORT, orphans);
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env },
+    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env, ...fenced },
+    // With a socket for stdin and no SHLVL, `bash -c` does not read BASH_ENV: its `kill` would be the real one.
+    // The fence's trace is left by any bash of the run: do not mix a direct `kill` and a nested bash in one command.
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   assertSubprocessCompleted(result, command);
+  fence.check();
   return result;
 }
 
@@ -345,13 +456,7 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const child of children.splice(0)) child.kill('SIGKILL');
-  for (const pid of orphanPids.splice(0)) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // already gone, which is what most of these tests assert
-    }
-  }
+  endOrphans();
   await sleep(200);
   removeTempDir(fixtureDir);
 });
@@ -361,6 +466,7 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
 
   beforeAll(() => {
     sandbox = makeSandbox();
+    orphanCwd = sandbox;
   });
 
   afterAll(() => {
@@ -380,7 +486,7 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
     await startClient(server.port);
     expect(listenPidsOn(server.port)).toEqual([server.pid]);
 
-    process.kill(server.pid, 'SIGTERM');
+    terminateOrphan(server.pid);
     await lineOf(server.out, 'closed', 'held slow listener');
 
     expect(listenPidsOn(server.port)).toEqual([]);
@@ -528,6 +634,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
 
   beforeAll(() => {
     sandbox = makeSandbox();
+    orphanCwd = sandbox;
   });
 
   afterAll(() => {
@@ -549,7 +656,8 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.stdout).toContain('✓ Server started successfully');
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    noteOrphan(startedPid);
+    expect(orphans.some((orphan) => orphan.pid === startedPid && stillThere(orphan)), 'the daemon was noted').toBe(true);
     expect(alive(startedPid)).toBe(true);
   });
 
@@ -569,6 +677,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.status).toBe(1);
     expect(result.stdout).toContain(`Server is already running (PID: ${live.pid})`);
     expect(result.stdout).toContain('Use ./scripts/stop-server.sh to stop it first');
+    await sleep(200);
     expect(alive(live.pid)).toBe(true);
   });
 
@@ -597,13 +706,223 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(alive(npmLike.pid)).toBe(false);
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    noteOrphan(startedPid);
+    expect(orphans.some((orphan) => orphan.pid === startedPid && stillThere(orphan)), 'the daemon was noted').toBe(true);
     expect(alive(startedPid)).toBe(true);
 
     // #2473 again: the connected client went through both halves untouched.
     await sleep(200);
     expect(client.exitCode).toBeNull();
     expect(client.signalCode).toBeNull();
+  });
+});
+
+describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
+  let sandbox: string;
+
+  beforeAll(() => {
+    sandbox = makeSandbox();
+    orphanCwd = sandbox;
+  });
+
+  afterAll(() => {
+    removeTempDir(sandbox);
+  });
+
+  it.each(['3000', '60301', undefined])('nothing runs for port %s', (port) => {
+    expect(() => runScript(sandbox, 'echo ran > ran', { CM_PORT: port })).toThrow(/refusing to run/);
+    expect(fs.existsSync(path.join(sandbox, 'ran'))).toBe(false);
+  });
+
+  it.each(['stop.sh', 'stop-server.sh'])('%s: a signal to a process that is not on the list is not sent, and is red', async (script) => {
+    const server = await startSlowListener(0);
+    const listed = orphans.splice(0);
+    try {
+      expect(() =>
+        runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
+      ).toThrow(/not the test's/);
+      await sleep(200);
+      expect(alive(server.pid)).toBe(true);
+    } finally {
+      orphans.push(...listed);
+    }
+  });
+
+  it('Issue #4947: a number that was used again is neither on the list nor reached by the clean-up', async () => {
+    // It runs for 1.5 seconds, so what comes after it began in another second, which is all that `ps` tells.
+    const ended = launchOrphan(['0', 'nolisten', '1500']);
+    const entry = orphans.find(({ pid }) => pid === ended.pid);
+    if (!entry) throw new Error('the orphan was not noted');
+    await until(() => !stillThere(entry));
+    expect(stillThere(entry)).toBe(false);
+
+    // The process that got the number next, played by a child of this test: no number is waited for.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    entry.pid = next.pid;
+    try {
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${next.pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${next.pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      // Off the list while the number is still its own: afterAll must not meet it there once it was collected.
+      if (orphans.includes(entry)) orphans.splice(orphans.indexOf(entry), 1);
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: a pair answered by the launcher is noted as it is, and the stand-in it names is not signalled', async () => {
+    // The launcher answers the stand-in's number with another start: the pair is not the stand-in's.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      const launched = launchOrphan(['0', 'nolisten'], () => ({ pid, start: OTHER_START }));
+      expect(launched.pid).toBe(pid);
+      expect(orphans.slice(before)).toEqual([{ pid, start: OTHER_START }]);
+
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(alive(pid)).toBe(true);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: the start the daemon stand-in wrote is noted as it is, and the stand-in it names is not signalled', async () => {
+    // The daemon's stand-in: the start written for its number is used as written, not read again from the process.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      fs.writeFileSync(npmStubStartOf(pid), `${OTHER_START}\n`);
+      noteOrphan(pid);
+      expect(orphans.slice(before)).toEqual([{ pid, start: OTHER_START }]);
+
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(alive(pid)).toBe(true);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: no start means nothing is noted — the launch throws, and a missing daemon file leaves the list alone', async () => {
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      expect(() => launchOrphan(['0', 'nolisten'], () => ({ pid, start: '' }))).toThrow();
+      expect(orphans.length).toBe(before);
+
+      expect(() => launchOrphan(['0', 'nolisten'], () => ({ pid: Number.NaN, start: OTHER_START }))).toThrow();
+      expect(orphans.length).toBe(before);
+
+      fs.writeFileSync(npmStubStartOf(pid), '');
+      noteOrphan(pid);
+      expect(orphans.length).toBe(before);
+
+      fs.rmSync(npmStubStartOf(pid), { force: true });
+      noteOrphan(pid);
+      expect(orphans.length).toBe(before);
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: control — the clean-up ends a SIGTERM-ignoring orphan whose noted pair is its own', async () => {
+    const launched = launchOrphan([String(-1), 'nolisten']);
+    const entry = orphans.find((orphan) => orphan.pid === launched.pid);
+    if (!entry) throw new Error('the orphan was not noted');
+    expect(entry).toEqual(fixtureOf(launched.pid));
+
+    const groupOf = (pid: number): string =>
+      spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+    const orphanGroup = groupOf(launched.pid);
+    expect(orphanGroup).not.toBe('');
+    expect(orphanGroup).toBe(groupOf(process.pid));
+
+    endOrphans();
+    await until(() => !alive(launched.pid));
+    expect(alive(launched.pid)).toBe(false);
+  });
+
+  it('Issue #4947: an orphan that ignores SIGTERM still ends by itself when its lifetime is up', async () => {
+    // The fifth argument shortens the fixture's own lifetime: this test sends no signal.
+    const ended = launchOrphan(['-1', 'nolisten', '0', '', '1500']);
+    await firstLineOf(ended.out, 'short-lived orphan');
+    await until(() => !alive(ended.pid));
+    expect(alive(ended.pid)).toBe(false);
+  });
+
+  it('Issue #4947: the start is read before the number can be free, even for a command that ends at once', () => {
+    const before = orphans.length;
+    const launched = launchCommand(path.join(fixtureDir, 'ends-at-once.out'), ['true']);
+    expect(launched.start).not.toBe('');
+    expect(Number.isInteger(launched.pid) && launched.pid > 0).toBe(true);
+    expect(orphans.length).toBe(before);
+  });
+
+  it('Issue #4947: what this file starts has an end of its own by default', () => {
+    expect(SLOW_EXIT_JS).toContain(`: ${REAL_SHELL_TEST_TIMEOUT_MS};`);
+    expect(SLOW_EXIT_JS).toContain('setTimeout(() => process.exit(0), lifetimeMs);');
+    expect(NPM_STUB).toMatch(/^exec sleep 120$/m);
+  });
+
+  it('Issue #4947: SIGTERM is refused for a number whose noted start is another one', async () => {
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      orphans.push({ pid, start: OTHER_START });
+      expect(() => terminateOrphan(pid)).toThrow(/not an orphan of this file/);
+      await sleep(200); // a signal that was sent shows only after this
+      expect(alive(pid)).toBe(true);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
   });
 });
 

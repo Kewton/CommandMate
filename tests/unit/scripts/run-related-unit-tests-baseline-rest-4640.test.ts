@@ -82,8 +82,10 @@ const STORE_REL = path.join('node_modules', '.cache', 'cm-related', 'durations.j
 const FIXTURE = path.join(REPO_ROOT, 'tests/fixtures/related-split-4594/c1-durations.json');
 /** The fixed cost of one file in a group (setup, import, environment), as in #4594 T1. */
 const PER_FILE_MS = 360;
-/** 15 minutes less a margin. */
+/** 15 minutes less a margin, for 4 groups. */
 const LIMIT_MS = 800_000;
+/** For the 8 groups of #4963: the longest is 348 s on this fixture (577 s with no baseline, see #4594 T1). */
+const LIMIT_8_GROUPS_MS = 400_000;
 
 const FILE_A = 'tests/unit/a.test.ts';
 const FILE_B = 'tests/unit/b.test.ts';
@@ -196,7 +198,7 @@ describe('R1 (P3-2): only the baseline is left — the estimate is the size of t
     expect(merged).toMatchObject({ own: 0, peer: 0, baseline: 79 });
     expect(api.NO_RECORD_DEFAULT_MS, 'the judge C1 light files average ~296 ms').toBe(300);
 
-    const plan = api.splitLpt(files, merged.durations, api.MAX_GROUPS, optionsFor(merged));
+    const plan = api.splitLpt(files, merged.durations, 4, optionsFor(merged));
     // I3: the same files, each once.
     expect(plan.groups).toHaveLength(4);
     expect(plan.groups.flat().sort()).toEqual(files);
@@ -206,6 +208,24 @@ describe('R1 (P3-2): only the baseline is left — the estimate is the size of t
     const maxTrue = Math.max(...loads);
     const maxEstimate = Math.max(...plan.expectedMs);
     expect(maxTrue, `true loads (ms): ${loads.map(Math.round).join('/')}`).toBeLessThanOrEqual(LIMIT_MS);
+    expect(maxEstimate).toBeGreaterThanOrEqual(0.7 * maxTrue);
+    expect(maxEstimate).toBeLessThanOrEqual(1.1 * maxTrue);
+  });
+
+  it('#4963: the same in the 8 groups main uses: the longest estimate is 0.7..1.1x the true longest, and under 400 s', () => {
+    const real = truth();
+    const files = [...real.keys()].sort();
+    const baseline = api.readBaselineDurations({ root: REPO_ROOT });
+    const merged = api.mergeDurations(files, new Map(), [], baseline.durations);
+    const plan = api.splitLpt(files, merged.durations, api.MAX_GROUPS, optionsFor(merged));
+    expect(plan.groups).toHaveLength(8);
+    expect(plan.groups.flat().sort()).toEqual(files);
+    expect(plan.defaultWeight).toBe(300);
+
+    const loads = trueLoads(plan.groups, real);
+    const maxTrue = Math.max(...loads);
+    const maxEstimate = Math.max(...plan.expectedMs);
+    expect(maxTrue, `true loads (ms): ${loads.map(Math.round).join('/')}`).toBeLessThanOrEqual(LIMIT_8_GROUPS_MS);
     expect(maxEstimate).toBeGreaterThanOrEqual(0.7 * maxTrue);
     expect(maxEstimate).toBeLessThanOrEqual(1.1 * maxTrue);
   });

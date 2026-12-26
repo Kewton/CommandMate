@@ -447,20 +447,34 @@ describe('Issue #2473: the scripts find the server through one LISTEN-only helpe
     // The Issue could not say what PID 51331 had been: once a process is gone,
     // its number identifies nothing. So every kill of a looked-up PID list is
     // preceded by the line that prints "<verb> <pid> (<command line>)".
-    const lines = stripShellComments(read(rel)).split('\n');
-    const kills = lines.flatMap((line, index) => {
-      const match = /^\s*echo "\$(\w+)" \| xargs kill\b/.exec(line);
+    //
+    // Issue #4919: the signal itself is sent by one function of the helper, which
+    // looks at each PID once more with nothing between that look and the signal.
+    // The scripts call it, and send nothing on their own.
+    const code = stripShellComments(read(rel));
+    const lines = code.split('\n');
+    const sends = lines.flatMap((line, index) => {
+      const match = /^\s*signal_targets "\$PROJECT_DIR" (?:TERM|KILL) \$(\w+) \|\| exit 1$/.exec(line);
       return match ? [{ index, variable: match[1] }] : [];
     });
-    // SIGTERM, then the SIGKILL fallback, at least.
-    expect(kills.length).toBeGreaterThanOrEqual(2);
-    for (const { index, variable } of kills) {
+    // SIGTERM, then the SIGKILL fallback, at least; and no call of another shape.
+    expect(sends.length).toBeGreaterThanOrEqual(2);
+    expect(code.match(/\bsignal_targets\b/g)).toHaveLength(sends.length);
+    for (const { index, variable } of sends) {
       let previous = index - 1;
       while (previous >= 0 && lines[previous].trim() === '') previous -= 1;
       expect(lines[previous], `${rel}:${index + 1}`).toMatch(
         new RegExp(`^\\s*print_port_targets "[^"]+" \\$${variable}\\s*$`)
       );
     }
+    const rawKill = new RegExp(KILL_WORD.source); // not the word KILL, which names the signal
+    expect(code.replace(/\bkill -0 /g, '')).not.toMatch(rawKill);
+
+    const helper = stripShellComments(read(HELPER)).split('\n').map((line) => line.trim()).filter(Boolean);
+    const look = helper.indexOf('pid=$(confirm_targets "$checkout" "$target") || return 1');
+    expect(look).toBeGreaterThan(helper.indexOf('signal_targets() {'));
+    expect(helper[look + 1]).toMatch(/^\[ -z "\$pid" \] \|\| kill \$option "\$pid" /);
+    expect(helper.filter((line) => rawKill.test(line))).toEqual([helper[look + 1]]);
   });
 });
 

@@ -773,6 +773,12 @@ export interface ChatMessage {
    * produced/owns this message. Defaults to the primary instance (=== cliToolId).
    */
   instanceId?: string;
+  /**
+   * Issue #4962: the operation keys of the sends that wrote this row, own key
+   * first, followed by the keys carried over from the earlier row of the same
+   * body. The field itself is absent when the row has no keys.
+   */
+  operationKeys?: string[];
   /** Whether this message is archived (from a previous session) */
   archived: boolean;
   /**

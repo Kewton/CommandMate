@@ -13,7 +13,9 @@ UAT や日次の実機確認で CommandMate のサーバーと CLI を動かす�
 | 対象 | `CM_UAT_ISOLATION=1` のときの動き |
 |------|----------------------------------|
 | codex の `hooks.json` と relay | 書かない。本番が書いたものが、このビルドが空のファイルに書く内容とバイト単位で同じ（CommandMate の hook だけ）なら、そのまま使う（送り先は起動時の環境変数 `CM_HOOK_URL` で UAT のサーバーになる）。違えば**起動を拒否する**（セッションの開始が `CM_UAT_ISOLATION=1: refusing to start codex …` で失敗する）。利用者が独自に足した hook が混ざっている場合も拒否する（本番へ直接送る hook もありうるため。拒否の文がその理由を言う）。素の codex も共有の `hooks.json` を読むので、「hook なしで起動」すると本番の信頼済みの hook が動いてしまうため。`CM_AGENT_HOOKS_INJECT=0` との組み合わせも同じ理由で拒否する |
-| 私的な・空の `CODEX_HOME`（`hooks.json` が無い） | codex の**起動を拒否する**（上の行の「無い」に当たる。#3360 の設計どおりで、共有の `CODEX_HOME` に書かず、素の codex は本番の hook を走らせるため。`buildCodexLaunchPlan` の `fallback()`）。codex を起こすには `own-home`（末尾の節）か、下の「codex をサーバーを通さずに測る」の手順を使う |
+| codex・antigravity（`agy`）・command-code・gemini と、`PATH` にある copilot の実行ファイル | サーバーの `PATH` で最初に当たる物の**絶対パス**を起動の行に書く。インストールの確認と codex の `--help` も同じパスを使う。ペインのログインシェルが `PATH` を作り直しても、別の実行ファイルは起動しない。`PATH` に無ければ**起動を拒否する**。確かめた後、起動の前に消えた・実行できなくなった時も、`PATH` の次の物を選ばずに拒否する。gh が自分用に入れた copilot（`gh copilot`）・claude・opencode・opencode-v2 の起動の行は変わらない（claude と opencode は前から絶対パス。Issue #4939） |
+| `CODEX_HOME` がサーバーを動かす利用者の `~/.codex` | codex の**起動を拒否する**。codex のプロセスは `--help` も含めて 1 つも起こさない。`$HOME` ではなくアカウントの情報のホームで比べ、symlink はたどる。まだ無いディレクトリは、名前の大文字小文字の違いを無視して比べる。比べられない時（symlink の輪など）も拒否する。ロールのファイルも、拒否の前には書かない。`CODEX_HOME` を渡さなければ `~/.codex` になるので、これに当たる。`own-home` でも同じ（Issue #4939） |
+| 私的な・空の `CODEX_HOME`（`hooks.json` が無い） | codex の**起動を拒否する**（上の行の「無い」に当たる。#3360 の設計どおりで、共有の `CODEX_HOME` に書かず、素の codex は本番の hook を走らせるため。`buildCodexLaunchPlan` の `fallback()`）。codex を起こすには、下の「偽のエージェントが動いたことを確かめる」のとおり先に `hooks.json` を作るか、`own-home`（末尾の節）か、「codex をサーバーを通さずに測る」の手順を使う |
 | codex の hook の信頼 | 信頼を与えない（与えると codex が `config.toml` に書く）。確認の画面が出たら「信頼せずに続ける」で答え、そのセッションは hook なしになる |
 | antigravity の `~/.gemini/config/hooks.json` | 書かない。CommandMate の hook だけで同じ内容が既にあれば使い、無い・違う・独自の hook が混ざっていれば**起動を拒否する**（agy は共有のファイルを必ず読むため。codex と同じ理由） |
 | copilot の `~/.copilot/settings.json` | 書かない（`.cmate-backup` もロックのファイルも作らない）。このビルドが空のファイルに書く内容とバイト単位で同じ（CommandMate の hook だけ）なら、そのまま使う（相関キーとポートは起動時の環境変数で渡るので、送り先は UAT のサーバーになる）。無い・違う・独自の hook（や他のキー）が混ざっている、または copilot の `config.json` に `hooks` がある（copilot が起動時に `settings.json` へ移して上書きする）・読めない場合は**起動を拒否する**（素の copilot も共有のファイルを必ず読むため。codex と同じ理由）。拒否は tmux のセッションを作る前に判定する。`CM_AGENT_HOOKS_INJECT=0` との組み合わせも拒否する（Issue #3391） |
@@ -110,7 +112,30 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 #### 本物に頼らず状態を作る
 
 - proxy: CLI の `CM_PORT` を小さな HTTP proxy に向け、特定の要求にだけ決まった応答（例: 409）を返すと、並列でしか起きにくい失敗の経路を確実に作れる。
-- 偽の TUI: run の `PATH` の先頭にエージェントの CLI と同じ名前の shim を置き、決めたフォルダでだけ偽の画面を出して受けたキーを記録する。「Enter を押さない」ことを実測で示せる。`--version` だけ答えて本物を起動しない shim は、セッションが消えたときに送信が本物の CLI を起動する事故も防ぐ。shim が当たらない CLI もあるので、起動したプロセスを確かめる。
+- 偽の TUI: run の `PATH` の先頭にエージェントの CLI と同じ名前の shim を置き、決めたフォルダでだけ偽の画面を出して受けたキーを記録する。「Enter を押さない」ことを実測で示せる。`--version` だけ答えて本物を起動しない shim は、セッションが消えたときに送信が本物の CLI を起動する事故も防ぐ。shim が当たらない CLI もあるので、起動したプロセスを確かめる（次の節）。
+
+#### 偽のエージェントが動いたことを確かめる
+
+サーバーの `which` や `--help` に偽が答えても、ペインで動いたのが偽だという証拠にはならない（Issue #4939 では、確かめは偽、起動は本物だった）。
+
+- 偽の codex を使うときは、run 専用の `CODEX_HOME` を作り、このビルドの `hooks.json` と relay を先に書いてから、同じ `CODEX_HOME` を付けて `run-server.sh up` を呼ぶ。`CODEX_HOME` は**実体のパス**（`pwd -P` の答え。macOS の `/tmp` は symlink）で渡す。隔離の codex は symlink をたどった先のパスで起動し、`hooks.json` は書いた時のパスで relay を指すので、symlink の名前で書くと `differs from what this build writes` で拒否される。本物のログイン情報（`auth.json`）は写さない。
+
+  ```bash
+  mkdir -p "$RUN_DIR/codex-home"
+  export CODEX_HOME="$(cd "$RUN_DIR/codex-home" && pwd -P)"
+  CM_UAT_ISOLATION= npx tsx -e \
+    "import('./src/lib/hooks/sources/codex/hooks-config.ts').then((m) => (m.writeCodexHookSettings ?? m.default.writeCodexHookSettings)())"
+  ```
+
+- 偽には、起動されたパスと引数（`$0` と `$*`）、受けたキーを run の下のファイルに記録させる。`--help` や `--version` の記録だけでは足りない。起動の行の引数（codex なら `-c features.daemon_auto_start=false`）を持つ記録があることを見る。
+- ペインで動いている物を見る。`#{pane_current_command}` は、スクリプトの偽ならインタプリタの名前（`sh`・`python3` など）になる。本物と同じ名前になる偽もあるので、プロセスのパスまで見て、偽の置き場の絶対パスであることを確かめる。
+
+  ```bash
+  tmux -S <sock> list-panes -a -F '#{session_name} #{pane_current_command} #{pane_pid}'
+  ps -o pid=,command= -p "$(pgrep -P <pane_pid> | paste -sd, -)"
+  ```
+
+- 3 つ（ペインの `#{pane_current_command}`・プロセスのパス・偽の記録）がそろわなければ、その場面の結果は使わない。
 
 ## 測定の結果（2026-10-05、claude 2.1.289 / codex-cli 0.160.0）
 
@@ -139,6 +164,7 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 | 場面 | skip にする条件 |
 |------|----------------------------------------|
 | codex の場面すべて（起動の拒否） | codex のセッションの開始が `CM_UAT_ISOLATION=1: refusing to start codex` で失敗した（サーバーのログに `codex-hooks-shared-absent-readonly`・`codex-hooks-shared-differs-readonly`・`codex-hooks-shared-foreign-readonly`・`codex-hooks-shared-relay-differs-readonly` のどれかも出る）。共有の `hooks.json` か relay が無い・このビルドと違う・独自の hook が混ざっているので、本番と同じビルドで UAT するまで codex の場面は動かせない |
+| 本物の codex をサーバーから起こす場面 | `CODEX_HOME` が利用者の `~/.codex` のままなら skip（`… is the codex home of the user who runs this server` で拒否される）。別の `CODEX_HOME` ではログインが無いので、偽の codex を使う場面に限る |
 | codex の hook を見る場面 | hook の確認の画面が出た（信頼が合っていない）。信頼せずに続けるので、そのセッションの hook は動かない。画面の読み取りだけで判定できる場面に限る |
 | codex の場面すべて | `~/.codex` の変化を一切許さない確認では skip。codex 自身が `config.toml` にフォルダの信頼（`{run_dir}` の下のパス）を、`version.json` に更新の知らせへの答えを書くのは防げない。`hooks.json` と relay の変化は `run-server.sh down`（`env.down`）が検出する |
 | antigravity の場面すべて（起動の拒否） | antigravity のセッションの開始が `CM_UAT_ISOLATION=1: refusing to start antigravity` で失敗した（サーバーのログに `antigravity-hooks-config-differs-readonly` も出ることがある）。共有のファイルは relay を checkout のパスで書くので、worktree のビルドではほぼいつもこうなる |
@@ -166,6 +192,7 @@ CM_UAT_SOCK_BASE="$HOME/run" CM_RUN_LOCK_DIR="$HOME/run/run.lock" \
 
 **起動の前の確認（エージェントを起動するたび）:** 満たさなければ、そのエージェントの起動を拒否する（`CM_UAT_ISOLATION=own-home: refusing to start <tool>: <理由>`）。
 
+- codex は、`CODEX_HOME` がそのユーザーの `~/.codex` でない（HOME の中の別のディレクトリにする。Issue #4939）
 - 実行しているユーザー（`os.userInfo().username`）が `CM_UAT_DEDICATED_USER` と一致する
 - `HOME` の実体が、そのユーザーのホームディレクトリ（アカウントの情報。`$HOME` ではない）の実体と同じで、持ち主がそのユーザー
 - 書き込み先（`CODEX_HOME`・`hooks.json`・relay とその一時ファイル `.tmp`・`config.toml`・`~/.gemini/config/hooks.json`・`~/.copilot/` と `settings.json`・そのバックアップ・一時ファイル・ロック・`CM_AGENT_HOOKS_DIR` と claude の設定ファイルそのもの）のそれぞれの実体のパス（symlink をたどる。まだ無いファイルは、在る祖先の実体で判定）が HOME の中で、持ち主がそのユーザー。行き先の無い symlink は拒否

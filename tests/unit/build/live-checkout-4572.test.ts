@@ -37,6 +37,7 @@ interface LiveCheckout {
   judge(input: { checkout: string; exceptPids?: number[]; io?: object }): Judgement;
   assertBuildAllowed(dir: string, io?: object): void;
   runCheck(argv: string[], io?: object): number;
+  runOwner(argv: string[], io?: object): number;
 }
 
 /** Loaded anew each time: the module remembers that this process passed. */
@@ -610,5 +611,99 @@ describe('Issue #4572 PR-2: the git clone update steps are stop, build, start', 
   it('control: the old order is a problem', () => {
     const old = '```bash\ngit pull\nnpm run build:all\ncommandmate stop && commandmate start --daemon\n```\n';
     expect(updateStepProblems(old)).toEqual(['no stop before the build']);
+  });
+});
+
+// =============================================================================
+// Issue #4919: `owner`, the question of the stop scripts
+// =============================================================================
+
+describe.each(['darwin', 'linux'] as const)('Issue #4919: live-checkout.cjs owner (%s)', (platform) => {
+  interface Seen {
+    cwd?: string;
+    /** Seconds since the epoch; null when it cannot be read. */
+    start?: number | null;
+    stat?: string;
+    alive?: boolean;
+  }
+
+  function ownerLines(seen: Record<number, Seen>, args: string[], realpath: Record<string, string> = {}): { code: number; lines: string[] } {
+    const lines: string[] = [];
+    const began = (pid: number): number | null => (seen[pid].start === undefined ? 1_700_000_000 : (seen[pid].start as number | null));
+    const known = (pid: number): boolean => seen[pid] !== undefined && seen[pid].alive !== false;
+    const io = {
+      platform,
+      run(command: string, argv: string[]): RunOutcome {
+        const pids = argv[argv.indexOf('-p') + 1].split(',').map(Number).filter(known);
+        if (command === 'ps') {
+          const rows = pids.filter((pid) => began(pid) !== null).map((pid) => {
+            const [day, month, date, year, time] = new Date(began(pid)! * 1000).toUTCString().replace(',', '').split(' ').map((w, i, all) => [all[0], all[2], all[1], all[3], all[4]][i]);
+            return `  ${pid} ${seen[pid].stat ?? 'S'}    ${day} ${month} ${date} ${time} ${year}     `;
+          });
+          return outcome({ stdout: rows.join('\n'), status: rows.length > 0 ? 0 : 1 });
+        }
+        return outcome({ stdout: pids.filter((pid) => seen[pid].cwd).map((pid) => `p${pid}\nfcwd\nn${seen[pid].cwd}\n`).join('') });
+      },
+      readFile(file: string): string {
+        if (file === '/proc/stat') return 'cpu 1 2\nbtime 1000\n';
+        const pid = Number(/^\/proc\/(\d+)\/stat$/.exec(file)?.[1]);
+        if (!known(pid) || began(pid) === null) throw errno('ENOENT');
+        return `${pid} (a) b) ${seen[pid].stat ?? 'S'} ${Array.from({ length: 18 }, (_, i) => i).join(' ')} ${(began(pid)! - 1000) * 100} 5 6\n`;
+      },
+      readlink(file: string): string {
+        const cwd = seen[Number(/^\/proc\/(\d+)\/cwd$/.exec(file)?.[1])]?.cwd;
+        if (!cwd) throw errno('EACCES');
+        return cwd;
+      },
+      realpath: (value: string): string => realpath[value] ?? value,
+      kill(pid: number): void {
+        if (!known(pid)) throw errno('ESRCH');
+      },
+      sleep: () => undefined,
+      warn: (line: string) => void lines.push(line),
+      print: (line: string) => void lines.push(line),
+    };
+    return { code: live().runOwner(['owner', ...args], io), lines };
+  }
+
+  const start = platform === 'linux' ? String((1_700_000_000 - 1000) * 100) : '1700000000';
+  const answer = (seen: Seen, realpath?: Record<string, string>): string => {
+    const { code, lines } = ownerLines({ 41: seen }, ['--checkout', HERE, '41'], realpath);
+    expect(code).toBe(0);
+    expect(lines).toHaveLength(1);
+    return lines[0];
+  };
+
+  it('ours, with its start twice: to compare with a later look, and with a file', () => {
+    expect(answer({ cwd: HERE })).toBe(`41\t${start}\t1700000000\town\t-`);
+  });
+
+  it.each([ELSEWHERE, `${HERE}-2`, `${HERE}/sub`, '/'])('another directory is not ours: %s', (cwd) => {
+    expect(answer({ cwd })).toBe(`41\t${start}\t1700000000\tother\t${cwd}`);
+  });
+
+  it('compares real paths', () => {
+    expect(answer({ cwd: '/link' }, { '/link': HERE })).toContain('\town\t');
+  });
+
+  it('a directory or a start that cannot be read is never ours', () => {
+    expect(answer({})).toBe(`41\t${start}\t1700000000\tunreadable\tits working directory could not be read`);
+    expect(answer({ cwd: HERE, start: null })).toBe('41\t-\t-\tunreadable\tits start time could not be read');
+  });
+
+  it('one that ended is gone, also while its parent has not collected it', () => {
+    expect(answer({ alive: false })).toContain('\tgone\t-');
+    expect(answer({ stat: 'Z' })).toContain('\tgone\t-');
+  });
+
+  it('answers for each PID, in order', () => {
+    const { lines } = ownerLines({ 41: { cwd: ELSEWHERE }, 42: { cwd: HERE } }, ['--checkout', HERE, '42', '41']);
+    expect(lines.map((line) => line.split('\t')[3])).toEqual(['own', 'other']);
+  });
+
+  it.each([[[]], [['--checkout', HERE]], [['0']], [['-1']], [['x']]])('usage: %j', (args) => {
+    const { code, lines } = ownerLines({}, args);
+    expect(code).toBe(2);
+    expect(lines[0]).toMatch(/^usage: /);
   });
 });

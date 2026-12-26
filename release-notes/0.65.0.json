@@ -1,0 +1,74 @@
+{
+  "version": "0.65.0",
+  "date": "2026-12-26",
+  "highlight": {
+    "ja": "会話に出る「届いたかどうか分かりません」の送信を、確認なしで送り直さないようにしました。その行の「送り直す」は、前の送信が届いた記録があれば、もう一度は送らずに知らせます。",
+    "en": "Sends marked \"Not sure whether this arrived\" in the conversation are no longer sent again without asking. If there is a record that the send arrived, Send again on that message tells you instead of sending it twice."
+  },
+  "added": [
+    {
+      "ja": "会話の行の「送り直す」は、前の送信が届いていれば、もう一度は送らずに知らせるようになりました。10 分を過ぎた後やサーバーの再起動の後は、もう一度送ることがあります。入力欄から送り直すと、2 回届くことがあります。",
+      "en": "Send again on a message in the conversation now tells you when the earlier send had arrived instead of sending it twice. After 10 minutes or a server restart, it may still be sent again. Sending the text again from the input box may deliver it twice."
+    },
+    {
+      "ja": "PC の「ターミナル」の入力欄に出る「届いたかどうか分かりません」を、確かめたうえで消すボタンを足しました。",
+      "en": "Added a button to remove the \"Not sure whether this arrived\" notice in the Terminal input box on desktop after you have checked."
+    }
+  ],
+  "improved": [
+    {
+      "ja": "データベースの版が 74 から 75 に上がります（次の起動で自動）。今ある記録は変わりませんが、v0.64.0 以前では使えなくなります。前のバージョンへ戻すときは、それを入れる前にすべてのサーバーを止め、移行の前の自動の写しに戻すか、（v0.62.0〜v0.64.0 へ戻すときだけ）足した列だけを削除してください。手順は CLI セットアップガイドにあります。",
+      "en": "The database moves from version 74 to 75 automatically at the next start. Existing records are unchanged, but v0.64.0 and earlier cannot use it. To go back, before installing the earlier version, stop every server, then restore the automatic copy taken before the migration or, only when going back to v0.62.0 through v0.64.0, remove just the added column. The steps are in the CLI setup guide."
+    },
+    {
+      "ja": "オフラインの間に確認して送り直した本文は、接続が戻っても自動では送られなくなりました。もう一度確認して送ってください。",
+      "en": "Text you confirmed and sent again while offline is no longer sent automatically when the connection returns. Confirm and send it again."
+    },
+    {
+      "ja": "サーバーにも届いたか分からなかった送信は、届いていても表示が残ります。画面で確かめてから消してください。",
+      "en": "When the server cannot tell whether a send arrived, its notice stays even if it did arrive. Check the screen, then remove it."
+    },
+    {
+      "ja": "git clone で使っている場合、lsof の無い Linux と WSL2 では、停止スクリプトが何も止めずに終わるようになりました。",
+      "en": "For git clone installs on Linux or WSL2 without lsof, the stop scripts now exit without stopping anything."
+    },
+    {
+      "ja": "既知の制限: データベースを戻さずに前のバージョンを起動すると、起動に成功したように見えますが、データは読み込めません。データベースは変わりません。",
+      "en": "Known limitation: if you start an earlier version without restoring the database, it appears to start but cannot load your data. The database is not changed."
+    },
+    {
+      "ja": "既知の制限: PC の「ターミナル」で送って答えが届かなかったとき、同じブラウザーの別のタブを狭い幅で開くと、確認なしで同じ本文を送れるため、2 回届くことがあります（前のバージョンも同じ）。",
+      "en": "Known limitation: after a send from Terminal on desktop gets no answer, a narrow tab in the same browser can send the same text without asking, so it may arrive twice (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: 「チャット」の入力欄に同じ本文を打って送るときは、確認が出ません。前の送信が届いていれば、2 回届きます。",
+      "en": "Known limitation: typing the same text into the Chat input box and sending it does not ask first. If the earlier send arrived, it arrives twice."
+    },
+    {
+      "ja": "既知の制限: 移行の前の写しを作れないとき（空き容量の不足など）も起動したままですが、データは読み込めません。サーバーを止め、原因を直してから起動し直してください。",
+      "en": "Known limitation: if the copy before the migration cannot be made (for example, low disk space), the server stays up but cannot load your data. Stop it, fix the cause, and start it again."
+    }
+  ],
+  "fixed": [
+    {
+      "ja": "届いたか分からない送信が、送り直しを断られた後や接続が戻った直後に、確認なしでもう一度送られることがある問題を直しました。",
+      "en": "Fixed sends that may have arrived being sent again without asking after a refused resend or right after the connection returned."
+    },
+    {
+      "ja": "別のエージェントの履歴にある同じ本文で、送信中の表示が消えることがある問題を直しました。",
+      "en": "Fixed a pending message disappearing because another agent's history contained the same text."
+    },
+    {
+      "ja": "「届いたかどうか分かりません」が、ほかのタブで表示が外れても、開いたままのタブに残る問題を直しました。",
+      "en": "Fixed the \"Not sure whether this arrived\" notice staying in an open tab after it was cleared in another tab."
+    },
+    {
+      "ja": "本文を打つ前に断られた送信が「届いたか分からない」と扱われる問題を直しました。CLI は、送り直してよいと案内します。",
+      "en": "Fixed sends refused before any text was typed being treated as possibly delivered. The CLI now says it is safe to send again."
+    },
+    {
+      "ja": "git clone で使っている場合に、停止スクリプトが別のフォルダーのサーバーを止めることがある問題を直しました（PM2 が入っている場合の stop.sh は、これまでと同じです）。",
+      "en": "For git clone installs, fixed the stop scripts sometimes stopping a server that belongs to another folder (stop.sh on machines with PM2 works as before)."
+    }
+  ]
+}

@@ -1119,7 +1119,7 @@ up_refuse_live_run_dir() {
 }
 
 cmd_up() {
-    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0 caller_cwd
+    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0 caller_cwd listen_from look_from look_end
     # The launch mark's launcherCwd / worktreeRoot are the caller's (#4814 PR-C), read before `up` moves anywhere.
     caller_cwd=$PWD
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
@@ -1390,20 +1390,24 @@ cmd_up() {
     # #4814 PR-C: the launch mark's record, after the CM_DB_PATH check and before the wait for the listen (never
     # before go, #4551). Whether it is written or not, what follows looks at the server as before.
     mark_write "$caller_cwd"
-    i=0
-    while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
+    # #4953: the limit is the clock's (whole seconds), not a count of looks, and each look asks about this server's pid
+    # alone: a look at the whole port can take many seconds on a busy machine. The clean-up's look stays whole.
+    listen_from=$(date +%s)
+    look_from=$listen_from
+    while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" "$UP_SERVER_PID" | grep -qx "$UP_SERVER_PID"; do
+        look_end=$(date +%s)
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited before it listened on $PORT; see $RUN_DIR/server.log"
             up_exit_mark E9
             exit 1
         fi
-        if [ $i -ge $((WAIT_LISTEN * 10)) ]; then
-            log "the server (pid $UP_SERVER_PID) did not listen on $PORT within $WAIT_LISTEN s"
+        if [ "$look_end" -gt $((listen_from + WAIT_LISTEN)) ]; then
+            log "the server (pid $UP_SERVER_PID) did not listen on $PORT within $WAIT_LISTEN s (the last look took $((look_end - look_from)) s)"
             up_exit_mark E10
             exit 1
         fi
-        sleep 0.1
-        i=$((i + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+        look_from=$(date +%s)
     done
     # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
     # the run alive from here, and a reused pid must not keep a dead run's leftover.

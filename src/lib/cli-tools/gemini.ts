@@ -9,6 +9,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -120,7 +121,7 @@ export class GeminiTool extends BaseCLITool {
    */
   protected async launchSession(worktreeId: string, worktreePath: string, instanceId?: string): Promise<void> {
     // Check if Gemini is installed
-    await this.requireInstalled();
+    const checked = await this.requireInstalled();
 
     const { sessionName, exists, live } = await this.resolveLaunchPane(worktreeId, worktreePath, instanceId, {
       logger,
@@ -128,6 +129,9 @@ export class GeminiTool extends BaseCLITool {
       relaunchAction: 'gemini-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: under UAT isolation, the path the install check found, and no other.
+    const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);
 
     // Issue #1762: fence this instance's structured events off from the process
     // that used to hold the same (worktree, tool, instance) key. On the creation
@@ -164,7 +168,7 @@ export class GeminiTool extends BaseCLITool {
       // config that cannot be written costs the events and nothing else.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: GEMINI_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       // Issue #3776: from the launch line to the end of `waitForReady`, the

@@ -1040,7 +1040,7 @@ PR を出す前に、次も確かめる:
 PR の作成とマージは、次の 2 本のスクリプトを呼ぶ（#3477）。ワーカーに `/create-pr` を送る流れは使わない。止まる条件と run の記録を持たないためである。
 
 - `scripts/orchestrate/publish-pr.mjs`（6-1）: push・module-reference の断片の控え（`runs/$DATE/module-reference-<N>[-<item>].md`）・PR の作成。記録の `pr` 段
-- `scripts/orchestrate/merge-pr.mjs`（6-2・6-3）: develop が進んでいれば試しのマージ・CI の待ち（落ちたジョブは HEAD ごとに 1 回だけ再実行）・
+- `scripts/orchestrate/merge-pr.mjs`（6-2・6-3）: develop が進んでいれば試しのマージ・CI の待ち（準備の段だけの赤は HEAD ごとに 1 回再実行）・
   squash でマージ・Issue のクローズ（`--close -` なら閉じない。1 本の Issue を複数の PR に分けたときの途中の PR など）。記録の `ci`・`merge` 段
 
 **止まる条件。** どちらも、run の記録に作業の HEAD の `verify=ok`・`review=ok`・`findings=ok` と、**公開する HEAD**（push する・マージする HEAD）の `precheck=ok` が無ければ、何も公開せずに止まり、欠けたものを出す（exit 1）。**5-2b の対象でない Issue は `review` 段に `skip` を記録しておく**。衝突の印が追跡ファイルにある・`changelog.d/<N>.md` がコミットに無い・module-reference の断片が無いときも止まる（6-4）。
@@ -1114,7 +1114,7 @@ echo "exit=$?"   # 0 → マージ済み / 1 → 出力を読む / 2 → ツリ�
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" --queue "$MERGE_ISSUES"  # 4245,3883/d1,3883@3889
 ```
 
-列は exit 3・4 を自動でやり直す。根拠: docs/orchestrate/ci-merge.md#6-2-マージの列--queue
+列は exit 4 だけを自動でやり直す。根拠: docs/orchestrate/ci-merge.md#6-2-マージの列--queue
 
 衝突で止まったときは、意味を見て解消（機械解決は module-reference などの共有ファイルだけ）してコミットし、同じ引数で再実行する。
 
@@ -1126,7 +1126,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 上記が通っても、マージは**どの PR もフル CI の完走を待つ**（merge-pr の既定。正本: ci-merge.md 6-2）。
 
-**merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass` か `skipping`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
+**merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
 
 **#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。また、CI の `Build` のチェックも `pass` になってからマージする（`build=ok` の precheck があれば待たない）。
 
@@ -1143,7 +1143,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 根拠: docs/orchestrate/ci-merge.md#6-3-fail-を見落とした実例
 
-`merge-pr.mjs`（`--queue` は entry ごと）がこの判定を行う（落ちたジョブは HEAD ごとに 1 回だけ `gh run rerun --failed` で再実行し、それでも落ちればマージしない）。
+`merge-pr.mjs`（`--queue` は entry ごと）がこの判定を行う（準備の段だけの赤は HEAD ごとに 1 回 `gh run rerun --failed` で再実行し、ほかの赤はマージしない）。
 
 既存の揺れは 2 回目で再実行をやめ担当を決める（根拠: docs/orchestrate/ci-merge.md#6-3-既存の揺れが再発したときの担当）。
 `pending` の扱いは 6-2 に従う: **`pending` のチェックはマージしない（決着まで待つ）**。

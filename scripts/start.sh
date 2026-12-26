@@ -243,7 +243,7 @@ if [ "$DAEMON_MODE" = true ]; then
             echo "Previous server (PID: $OLD_PID) is still exiting, waiting up to ${STOP_GRACE_SECONDS}s..."
             if [ -n "$(wait_for_exit "$STOP_GRACE_SECONDS" "$OLD_PID")" ]; then
                 echo "Server is already running (PID: $OLD_PID)"
-                echo "Use ./scripts/stop-server.sh to stop it first"
+                advise_running "$PORT" "$OLD_PID"
                 exit 1
             fi
             echo "Previous server (PID: $OLD_PID) has exited."
@@ -259,7 +259,7 @@ if [ "$DAEMON_MODE" = true ]; then
     PORT_PIDS=$(find_listen_pids_by_port "$PORT")
     if [ -n "$PORT_PIDS" ]; then
         echo "Port $PORT is already in use by process(es): $(echo $PORT_PIDS | tr '\n' ' ')"
-        echo "Use ./scripts/stop-server.sh to stop it first"
+        advise_port_in_use "$PORT" "$PROJECT_DIR" $PORT_PIDS
         exit 1
     fi
 
@@ -283,7 +283,7 @@ if [ "$DAEMON_MODE" = true ]; then
         echo "  PID file: $PID_FILE"
         echo ""
         echo "To view logs:  tail -f $LOG_FILE"
-        echo "To stop:       ./scripts/stop-server.sh"
+        echo "To stop:       CM_PORT=$PORT ./scripts/stop-server.sh"
     else
         echo "✗ Server failed to start. Check logs: $LOG_FILE"
         rm -f "$PID_FILE"

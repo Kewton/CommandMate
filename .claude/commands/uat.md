@@ -218,7 +218,7 @@ npm run build:all
 bash scripts/uat/run-server.sh up --port {UAT_PORT} --run-dir dev-reports/issue/{issue_number}/uat/run
 ```
 
-`./scripts/stop.sh` / `./scripts/build-and-start.sh` は使わない。前者はポートだけを見て止める（同じポートを取った別の持ち主を止めうる）、後者は worktree の `.env` から本番の DB に落ちうる。
+`./scripts/stop.sh` / `./scripts/build-and-start.sh` は使わない。前者が止めるのは自分の作業木のサーバーだけだが、`.env` の無い worktree では既定の 3000 を見る（隔離したサーバーは見つからず、本番がいれば断って終わる）、後者は worktree の `.env` から本番の DB に落ちうる。
 
 ビルドまたは起動に失敗した場合はエラーを報告して終了する（起動の途中で失敗しても、そのスクリプトが自分の作ったものだけを片付ける）。
 

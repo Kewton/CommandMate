@@ -631,10 +631,29 @@ sudo npm install -g commandmate
 # 別ポートで起動
 commandmate start --port 3001
 
-# または待ち受け中のプロセスを確認して停止
-# （-sTCP:LISTEN を外すと、3000 番に接続しているだけのブラウザ等まで止めてしまう）
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# または、CLI で起動したサーバーを停止
+commandmate stop
+
+# ソースから起動したサーバーは、起動した作業木で（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+`stop.sh`・`stop-server.sh` は、ポートで待ち受けている物を `lsof` で調べます。調べられないときは、何も止めずに 0 以外で終わります（以前は `lsof` が無い Linux・WSL2 では `ss` と `fuser` で探して止めていました）。
+
+- **`lsof` が無い機械**: `lsof` を入れてからやり直します（例: `sudo apt-get install lsof`）。入れられないときは、`ss -ltnp 'sport = :3000'` で PID を、`readlink /proc/<PID>/cwd` で作業ディレクトリを自分の目で確かめ、自分のサーバーのときだけ `kill <PID>` で止めます。
+- **`lsof` が警告を出す機械**（読めないマウントがあるときなど）: 答えが欠けているかもしれないので、警告が 1 行でも出れば止めません。表示された警告の原因を直すか、下の手順で止めます。
+- **ほかの script**: 調べられないとき、`start.sh --daemon` と `status.sh` は `WARNING: … who listens on port 3000 is not known for sure.` と表示して続けます。`start.sh` はポートの使用中を先に見つけられないので、使用中なら起動したサーバーがポートを取れずに終わります（動いているサーバーは止まりません。`logs/server.log` を見てください）。`status.sh` の「Not running」も確かではありません。`build-and-start.sh --daemon` は、動いているサーバーのファイルを書き換えないように、ビルドの前に止まります。
+
+`commandmate stop` も `stop-server.sh` も使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の物が混ざっていたら `yes` と答えず、別のポートを使ってください。`-sTCP:LISTEN` を外すと、3000 番に接続しているだけのブラウザ等まで対象になります。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### サーバーが起動しない
@@ -762,6 +781,52 @@ commandmate start --daemon   # または npm start
 ```bash
 commandmate --version
 ```
+
+### 前のバージョンへ戻す（データベースの版 75）
+
+版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では使えません。前のバージョンを入れる前に、同じインストールか、戻すデータベースを使うサーバーを（`--issue` のサーバーも）**すべて**止め、前のバージョンで使うデータベースを 1 つずつ、そのバージョンが開ける版まで、下の (a) か (b) で戻してください。開ける版は、v0.62.0〜v0.64.0 が 74、v0.51.1〜v0.61.3 が 72 までです。そこまで戻せないデータベースは、そのバージョンでは使えません。
+
+> **戻さずに前のバージョンを起動したとき**: サーバーは起動し、ページも開きますが、ワークツリーの一覧などのデータは読み込めません（API が 500 を返します）。起動に成功したように見えるので、サーバーのログに `This database (schema v75) was created by a newer version of CommandMate` があるかを確認してください。データベースは変更されず、記録は残っています。
+>
+> | 起動のしかた | ログ | 止め方 |
+> |---|---|---|
+> | `commandmate start --daemon` | `~/.commandmate/logs/server.log` | `commandmate stop` |
+> | `commandmate start --daemon --issue <N>` | `~/.commandmate/logs/server-<N>.log` | `commandmate stop --issue <N>` |
+> | フォアグラウンドで起動（`commandmate start`・`npm start`） | 起動した端末の出力 | その端末で Ctrl+C |
+>
+> 上に書いたサーバーを**すべて**止めてから、(a) か (b) でデータベースを戻すか、新しいバージョンを入れ直して（`npm install -g commandmate@latest`）起動してください。ログに出る `commandmate update` は、新しいバージョンへ上げるための案内です。前のバージョンを使い続けるときは実行しないでください。
+
+戻し方は 2 つあります。
+
+- (a) 移行の直前に自動で取られるスナップショットに戻す: スナップショットより後の記録は失われます。手順は [アップデート後に DB を migration の前へ戻したい？](./troubleshooting.md#アップデート後に-db-を-migration-の前へ戻したい) を参照してください（`-wal`・`-shm` の扱いも書いてあります）。
+- (b) 列だけを削除する: 記録は残り、失うのは送信の番号だけです。戻るのは版 74 までなので、使えるのは v0.62.0〜v0.64.0 へ戻すときだけです。
+
+(b) の手順:
+
+1. 上に書いたサーバーを**すべて**停止する（`--issue` のサーバーも含む）。
+2. スナップショットを取る: `sqlite3 <DB> "VACUUM INTO '<写し>'"`。データベースのファイルだけをコピーしないでください（WAL にある新しい記録が抜けることがあります）。
+3. `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` が `75` を返すことを確認する。**`75` でないときは、ここで中止してください**（この手順は、版 75 が最新の間だけ使えます）。
+4. 下の SQL を `drop-v75.sql` というファイルに保存する。
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
+5. ファイルから流す。`sqlite>` の画面に SQL を貼り付けないでください（貼り付けると `-bail` が効かず、列を削除できなくても次へ進み、版の行だけが消えます）。
+
+```bash
+sqlite3 -batch -bail <DB> < drop-v75.sql
+```
+
+6. `ok` が表示され、手順 3 と同じコマンドが `74` を返すことを確認する。違うときは、前のバージョンを起動しないでください。
+   - `75` のままのとき: データベースは変わっていません。スナップショットには戻さず、すべてのサーバーが停止しているかと、表示されたエラーを確認する。
+   - `74` なのに `ok` が出ないとき: すべてのサーバーが停止していることを確認してから、手順 2 のスナップショットに戻す（戻し方は (a) のリンク先と同じ）。スナップショットは版 75 なので、起動するのは今のバージョンです。
+7. 前のバージョンをインストールして起動する。
 
 ---
 

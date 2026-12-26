@@ -23,8 +23,9 @@
  * report. The precheck of the train writes to `<run-dir>/train/`, never to the run record merge-pr reads.
  *
  * Exit code: 0 green (or no candidate left), 1 red / a condition or a command failed / green only after
- * a re-run (`green-after-rerun-unverified`, design I5 and V9), 2 usage / not eligible, 3 the precheck is
- * on hold, 4 the base moved (rebuild limit reached), 124 lock / registration / CI timeout.
+ * a re-run (`green-after-rerun-unverified`, design I5 and V9), 2 usage / not eligible, 3 on hold: the waits
+ * for the machine's other heavy runs and for cpu.heavy used up their budget (120 s per holding of the train
+ * lock, rebuilds included: resource-budget.mjs, #4934 S1b) or could not be read — nothing was pushed —, 4 the base moved (rebuild limit reached), 124 lock / registration / CI timeout.
  *
  * Usage:
  *   node scripts/orchestrate/merge-train.mjs --run-dir <dir> --issues <range> --queue <issue[/item][@pr],...>
@@ -41,14 +42,16 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, inItem, precheckFor, readRecords } from './run-log.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
-import { machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
-import { heavyWaiter } from './heavy-runs.mjs';
+import { budgetedPrecheckDeps, machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
+import { UNNAMED_HOLD, askWait, budgetOf, budgetProblem, entryWaits, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
 import {
   DEFAULT_CI_TIMEOUT_SEC,
   DEFAULT_POLL_SEC,
   DEFAULT_REGISTER_TIMEOUT_SEC,
   LAST_REQUIRED_CHECKS,
+  SKIP_NOT_PASSED,
   judgeChecks,
+  skippedOf,
   mergeLockName,
   mergeLockRoot,
   parseQueue,
@@ -314,7 +317,8 @@ export function collectCiEvidence(run, { repo, sha, ref, workflow, minAttempt = 
 /**
  * The verdict on read evidence: the run's jobs under `judgeChecks(…, { last: true, required })` (the
  * required names must be the run's own jobs), and every other check / status settled and not failed.
- * A run not `completed` is not green.
+ * A run not `completed` is not green. `ownFailed` is what a re-run of the run could change: empty when
+ * a check was skipped, which a re-run skips again (#4926).
  *
  * @returns {{ state: 'ok' | 'pending' | 'fail', failed: any[], ownFailed: any[], waiting: string[], summary: string }}
  */
@@ -324,7 +328,7 @@ export function judgeTrain(evidence, { required }) {
   const restVerdict = rest.length > 0 ? judgeChecks(rest, { needBuild: true, needUnit: true, last: true, required: [] }) : { state: 'ok', failed: [], waiting: [], summary: 'none' };
   const failed = [...own.failed, ...restVerdict.failed];
   const summary = `run:${own.summary} other:${restVerdict.summary}`;
-  if (failed.length > 0) return { state: 'fail', failed, ownFailed: own.failed, waiting: [], summary };
+  if (failed.length > 0) return { state: 'fail', failed, ownFailed: skippedOf(failed).length > 0 ? [] : own.failed, waiting: [], summary };
   const waiting = [...own.waiting, ...restVerdict.waiting];
   if (evidence.run.status !== 'completed') waiting.push(`(run ${evidence.run.id} ${evidence.run.status || 'not completed'})`);
   return { state: waiting.length > 0 ? 'pending' : 'ok', failed, ownFailed: [], waiting, summary };
@@ -551,7 +555,8 @@ export function classifyEntries(o, deps) {
     if (checks === null) throw new TrainStop(1, `gh pr checks ${pr.number} failed: ${(checksOut.stderr || checksOut.stdout).trim()}`);
     const ci = judgeChecks(checks, { needBuild: true, needUnit: true, last: true, required: o.required });
     if (ci.state !== 'ok') {
-      drop(`pr-ci=${ci.state}`);
+      const skipped = skippedOf(ci.failed);
+      drop(`pr-ci=${ci.state}${skipped.length > 0 ? ` (${SKIP_NOT_PASSED}: ${skipped.map((check) => check.name).join(', ')})` : ''}`);
       continue;
     }
     // C7
@@ -810,7 +815,11 @@ export function formatReport(report) {
  *   lockRoot?: string, mergeLockRoot?: string, pgid?: number, lockSleep?: (ms: number) => void,
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
- *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
+ *   waitHeavy?: (budget?: object) => { state?: string, waitedMs?: number } | void,   before each train's precheck (#4631), asked with the budget when there is one (#4934 S1b); only the entry gives the real one (entryWaits)
+ *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each heavy step in it (#4934); only the entry gives the real one (entryWaits). `limit`: the budget, which needs this wait — without it the precheck is not started; with no budget, the milliseconds, and waitHeavy stands in for it
+ *   resourceBudgetMs?: number,   the budget of those waits and of cpu.heavy (#4934 S1b); only the entry gives it, and without it they wait as before
+ *   resourceTimers?: { clock?: () => number, sleep?: (ms: number) => void },   a test's clock for that budget
+ *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },
  * }} [deps]
  * @returns {number} exit code
  */
@@ -831,6 +840,8 @@ export function main(argv, deps = {}) {
   };
   const parsed = parseArgs(argv);
   if ('error' in parsed) return early(2, parsed.refused ? parsed.error : `${parsed.error}\n${USAGE}`);
+  const noBudget = budgetProblem(deps);
+  if (noBudget) return early(1, noBudget);
   const o = parsed.options;
   const repoDir = deps.repoDir ?? process.cwd();
   const home = deps.home ?? os.homedir();
@@ -860,16 +871,18 @@ export function main(argv, deps = {}) {
     ownerFields: { phase: 'idle', repo: o.repo, base: o.base },
     warn: (line) => log(`train lock: ${line}`),
   });
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     const owner = readHolder(lockPathOf(root, lockName));
     trainLine('fail', 'lock-timeout', null, `waited=${Math.round((lock.waitedMs ?? 0) / 1000)}s`);
     return early(124, `train lock ${lockName} held by ${owner ? `${describeOwner(owner)}${owner.pgid ? ` (pgid ${owner.pgid})` : ''}` : lock.heldBy ?? 'nobody readable'} (--lock-timeout ${o.lockTimeout})`);
   }
 
   try {
+    // One budget for the train lock's holding, a rebuild included (#4934 S1b).
+    const budget = budgetOf(deps);
     let rebuilds = 0;
     for (;;) {
-      const result = oneTrain(o, { ...deps, run, sleep, now, log, error, repoDir, home, lock, trainLine, rebuilds });
+      const result = oneTrain(o, { ...deps, run, sleep, now, log, error, repoDir, home, lock, trainLine, rebuilds, budget });
       if (result.rebuild && rebuilds < Number(o.rebuildMax)) {
         rebuilds += 1;
         continue;
@@ -883,7 +896,9 @@ export function main(argv, deps = {}) {
           saved = path.join(dir, `${report.id}.json`);
           fs.writeFileSync(saved, `${JSON.stringify(report, null, 2)}\n`);
         } catch (err) {
-          const failed = buildReport({ ...report, verdict: 'stopped', exit: 1, reason: `the report could not be written: ${describeError(err)}` });
+          // What the train had come to is said too: there is no file to read it from (#4974).
+          const before = `${report.verdict} exit=${report.exit}${report.reason ? ` — ${report.reason}` : ''}`;
+          const failed = buildReport({ ...report, verdict: 'stopped', exit: 1, reason: `the report could not be written: ${describeError(err)}; before that: ${before}` });
           error(formatReport(failed));
           if (json) out(JSON.stringify(failed, null, 2));
           return 1;
@@ -996,14 +1011,44 @@ function oneTrain(o, deps) {
     }
     const args = precheckArgs({ runDir: o.runDir, issues: o.issues, worktree: trainDir, B0, candidates: kept });
     // No other heavy run on the machine before the train's precheck starts its own (#4631).
-    deps.waitHeavy?.();
+    const waited = deps.budget ? askWait(deps.budget, deps.waitHeavy) : waitWithoutBudget(deps.waitHeavy);
+    // The tree is still the train's after the wait — before a hold, which would ask to run the same thing again (#4934 S1b).
+    const headAfterWait = git(run, trainDir, ['rev-parse', 'HEAD']).trim();
+    if (headAfterWait !== T) throw new TrainStop(1, `HEAD of the train moved from ${T.slice(0, 7)} to ${headAfterWait.slice(0, 7)} during the wait — not pushed`);
+    if (waited.state !== 'free') {
+      const cause = waitHold('outer', waited);
+      trainLine('fail', 'stopped', id, `exit=3 ${holdFields(cause)}`);
+      return finish('stopped', 3, `on hold before checking ${T.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-train')}`);
+    }
+    let held = null;
+    const onHeld = (cause) => {
+      held = cause;
+    };
+    const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
     // The train judges no table contract (#4664 PR-2b α): no read and no seal in the train's run — each
     // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
-    const code = (deps.runPrecheck ?? runPrecheckMain)(args, { run, now, log, error, home, table: false });
+    const code = (deps.runPrecheck ?? runPrecheckMain)(args, {
+      run, now, log, error, home, table: false,
+      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds
+      // cpu.heavy; with a budget, all of the wiring is budgetedPrecheckDeps's.
+      ...(deps.budget
+        ? budgetedPrecheckDeps({
+            budget: deps.budget, waiter: deps.waitHeavyStep, expectHead: T, onHeld,
+            home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock,
+          })
+        : {
+            ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
+            ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+            lockNarrowTests: true, expectHead: T, onHeld,
+          }),
+    });
     report.precheck = { args, exit: code };
     if (code !== 0) {
-      trainLine('fail', 'stopped', id, `precheck=${code}`);
-      return finish('stopped', code === 3 ? 3 : 1, `the precheck of ${T.slice(0, 7)} exited ${code} — not pushed`);
+      // A failure beside a hold stays exit 1; the step that was not run is named with it (#4934 S1b).
+      const cause = held ?? (code === 3 ? UNNAMED_HOLD : null);
+      trainLine('fail', 'stopped', id, `precheck=${code}${cause ? ` ${holdFields(cause)}` : ''}`);
+      const why = cause ? `; ${code === 3 ? `${holdFields(cause)}; ${rerunHint(cause, 'merge-train')}` : `also not run: ${holdFields(cause)}`}` : '';
+      return finish('stopped', code === 3 ? 3 : 1, `the precheck of ${T.slice(0, 7)} exited ${code} — not pushed${why}`);
     }
 
     phase('push');
@@ -1050,10 +1095,13 @@ function oneTrain(o, deps) {
         Object.assign(verified, { runId: ev.run.id, checkSuiteId: ev.run.checkSuiteId, attempt: ev.run.attempt });
         report.ci = { summary: verdict.summary, failed: verdict.failed.map((c) => `${c.name}:${c.bucket}`), statuses: ev.statuses, others: ev.others };
         if (verdict.state === 'fail') {
+          // Also true when a check was skipped: ownFailed is empty then too (see judgeTrain, #4926).
           const onlyOthers = verdict.ownFailed.length === 0;
           if (rerunFrom !== null || onlyOthers) {
             trainLine('fail', 'red', id, `T=${T}`);
-            return finish('red', 1, `CI failed on ${T.slice(0, 7)} (PRs ${built.adopted.map((a) => `#${a.pr}`).join(', ')})${rerunFrom !== null ? ' after the re-run' : ''}`, { verified });
+            const skipped = skippedOf(verdict.failed);
+            const skipNote = skipped.length > 0 ? `; ${SKIP_NOT_PASSED}: ${skipped.map((c) => c.name).join(', ')}` : '';
+            return finish('red', 1, `CI failed on ${T.slice(0, 7)} (PRs ${built.adopted.map((a) => `#${a.pr}`).join(', ')})${rerunFrom !== null ? ' after the re-run' : ''}${skipNote}`, { verified });
           }
           if (ev.run.status === 'completed') {
             const before = ev.run.attempt;
@@ -1157,7 +1205,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-train' }) }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, ...entryWaits('merge-train') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }

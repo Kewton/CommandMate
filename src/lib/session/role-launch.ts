@@ -98,6 +98,7 @@ import {
   type RoleResolverDeps,
 } from '@/lib/agent-roles/resolve';
 import { getUatIsolationMode, UatIsolationLaunchRefusedError } from '@/config/uat-isolation';
+import { confirmLaunchCodexHome } from '@/lib/hooks/sources/codex/hooks-config';
 import type { HeadlessRoleArguments } from '@/lib/session/claude-executor';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { isUnderTest } from '@/lib/test-run-detection';
@@ -172,6 +173,8 @@ interface StoredLaunchRoleEvidence extends LaunchRoleEvidence {
   /** The agent's name and file this generation was launched with (Antigravity). */
   artifactName: string | null;
   artifactPath: string | null;
+  /** The executable this generation's launch line names (Issue #4939, Antigravity). */
+  executable: string | null;
   /** The launch that opened this generation, so a late confirmation records `launched` for it (C10). */
   launch: LaunchRoleStore | null;
 }
@@ -438,6 +441,8 @@ interface LaunchRoleStore {
   envFile: string | null;
   /** Set once a launch line was really built. Still null at the end means a reused process. */
   generation: string | null;
+  /** The executable the launch line names (Issue #4939). Null until the line is built. */
+  executable: string | null;
   /** The session's kill count when this launch began. See {@link isStale}. */
   epoch: number;
   /** What the launch before this one injected, read before this one's record. OpenCode V1's notice. */
@@ -488,6 +493,7 @@ export async function runWithLaunchRole<T>(snapshot: LaunchRoleSnapshot, fn: () 
     prepared: null,
     envFile: null,
     generation: null,
+    executable: null,
     epoch: epochMap().get(evidenceKey(snapshot.target)) ?? 0,
     previousFingerprint: null,
     agentListing: null,
@@ -541,15 +547,17 @@ export function launchCwdRecheck(readLaunchCwd: RoleLaunchCwdReader | undefined)
  *
  * @returns The refusal, or null when the launch may go on
  */
-export function gateLaunchRole(): RoleLaunchRefusedError | null {
+export function gateLaunchRole(): RoleLaunchRefusedError | UatIsolationLaunchRefusedError | null {
   const store = scope().getStore();
   if (!store) return null;
   if (store.snapshot.refusal) return store.snapshot.refusal;
   try {
+    // Issue #4939: the role's file goes into CODEX_HOME, so the home is checked first.
+    if (store.snapshot.target.cliToolId === 'codex') confirmLaunchCodexHome();
     store.prepared = prepareRoleLaunch(store.snapshot);
     return null;
   } catch (error) {
-    if (error instanceof RoleLaunchRefusedError) return error;
+    if (error instanceof RoleLaunchRefusedError || error instanceof UatIsolationLaunchRefusedError) return error;
     throw error;
   }
 }
@@ -704,6 +712,7 @@ function openGeneration(store: LaunchRoleStore): void {
     application: antigravity ? newApplication(store.agentListing) : null,
     artifactName: antigravity ? store.prepared?.artifact.name ?? null : null,
     artifactPath: antigravity ? store.prepared?.artifact.path ?? null : null,
+    executable: antigravity ? store.executable : null,
     launch: antigravity ? store : null,
   });
   recordPhase(store, 'requested');
@@ -771,6 +780,7 @@ export function renderLaunchCommandWithRole(context: AgentLaunchContext, plan: A
     const flags = args.length > 0 ? ` ${renderRoleFlags(args)}` : '';
     line = `${prefix}${renderAgentLaunchCommand(finalPlan)}${flags}`;
   }
+  store.executable = context.executablePath;
   if (store.generation === null) openGeneration(store);
   return line;
 }
@@ -889,6 +899,8 @@ export interface RoleApplicationView {
   graceStartedAt: number | null;
   artifactName: string | null;
   artifactPath: string | null;
+  /** The executable this generation was launched from (Issue #4939). */
+  executable: string | null;
 }
 
 function viewOf(stored: StoredLaunchRoleEvidence): RoleApplicationView | null {
@@ -903,6 +915,7 @@ function viewOf(stored: StoredLaunchRoleEvidence): RoleApplicationView | null {
     graceStartedAt: application.graceStartedAt,
     artifactName: stored.artifactName,
     artifactPath: stored.artifactPath,
+    executable: stored.executable,
   };
 }
 

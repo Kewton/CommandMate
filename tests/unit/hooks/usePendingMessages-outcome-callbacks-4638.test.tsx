@@ -34,7 +34,7 @@ import type { ChatMessage } from '@/types/models';
 
 /** The two callbacks design §3-2 (a) adds (not in `UsePendingMessagesOptions` before the fix). */
 interface OutcomeCallbacks {
-  onOutcomeUnknown?: (content: string, options: OptimisticSendOptions) => void;
+  onOutcomeUnknown?: (content: string, options: OptimisticSendOptions, info: { operationKeys: string[] }) => void;
   onDelivered?: (content: string, options: OptimisticSendOptions, info: { liveSame: boolean }) => void;
 }
 
@@ -50,8 +50,21 @@ const bad400 = () => new ApiError('content is required', 400, { error: 'content 
 const offline = () => new ApiError('No network connection', 0, undefined, 'offline');
 const created = (content: string) => ({ id: 'srv-x', role: 'user', content, timestamp: new Date() });
 
-function echo(content: string, id: string): ChatMessage {
-  return { id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false };
+function echo(content: string, id: string, operationKeys?: string[]): ChatMessage {
+  return {
+    id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
+  };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
 }
 
 interface Props {
@@ -101,7 +114,8 @@ describe('[#4638 S15 §3-2 (a)] onOutcomeUnknown: the latest attempt’s unknown
     act(() => result.current.sendOptimistic('hello', OTHER_INSTANCE));
     await flush();
     expect(result.current.pending[0]?.status).toBe('unknown');
-    expect(onOutcomeUnknown.mock.calls).toEqual([['hello', OTHER_INSTANCE]]);
+    expect(sentKeys(sendFn, 0)).toHaveLength(1);
+    expect(onOutcomeUnknown.mock.calls).toEqual([['hello', OTHER_INSTANCE, { operationKeys: sentKeys(sendFn, 0) }]]);
     expect(onDelivered).not.toHaveBeenCalled();
   });
 
@@ -164,7 +178,8 @@ describe('[#4638 S15 §3-2 (a)] onOutcomeUnknown: the latest attempt’s unknown
       answers[1]!.reject(unknown500());
     });
     await flush();
-    expect(onOutcomeUnknown.mock.calls).toEqual([['hello', OPTIONS]]);
+    expect(sentKeys(sendFn, 1)).toHaveLength(1);
+    expect(onOutcomeUnknown.mock.calls).toEqual([['hello', OPTIONS, { operationKeys: sentKeys(sendFn, 1) }]]);
   });
 });
 
@@ -181,12 +196,13 @@ describe('[#4638 S15 §3-2 (a)] onDelivered: the text arrived (S1・S2 or the ec
 
   it('T14 (i): an unknown row taken by its echo: onDelivered(content, options, { liveSame: false })', async () => {
     const onDelivered = vi.fn();
-    const { result, rerender } = renderPending(vi.fn(() => Promise.reject(unknown500())), { onDelivered });
+    const sendFn = vi.fn(() => Promise.reject(network()));
+    const { result, rerender } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', OPTIONS));
     await flush();
     expect(result.current.pending[0]?.status).toBe('unknown');
     expect(onDelivered).not.toHaveBeenCalled();
-    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
     expect(result.current.pending).toHaveLength(0);
     expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false }]]);
@@ -194,17 +210,18 @@ describe('[#4638 S15 §3-2 (a)] onDelivered: the text arrived (S1・S2 or the ec
 
   it('T14 (ii): two rows of the same text and target, both unknown — the first one’s echo: liveSame true (P3-2)', async () => {
     const onDelivered = vi.fn();
-    const { result, rerender } = renderPending(vi.fn(() => Promise.reject(unknown500())), { onDelivered });
+    const sendFn = vi.fn(() => Promise.reject(network()));
+    const { result, rerender } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', OPTIONS));
     await flush();
     act(() => result.current.sendOptimistic('hello', OPTIONS));
     await flush();
     expect(result.current.pending.map((p) => p.status)).toEqual(['unknown', 'unknown']);
-    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
     expect(result.current.pending).toHaveLength(1);
     expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: true }]]);
-    rerender({ serverMessages: [echo('hello', 'srv-1'), echo('hello', 'srv-2')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0)), echo('hello', 'srv-2', sentKeys(sendFn, 1))], connectivity: ONLINE });
     await flush();
     expect(result.current.pending).toHaveLength(0);
     expect(onDelivered.mock.calls).toEqual([
@@ -215,24 +232,27 @@ describe('[#4638 S15 §3-2 (a)] onDelivered: the text arrived (S1・S2 or the ec
 
   it('T14: the same text to another target is not the same row (liveSame false)', async () => {
     const onDelivered = vi.fn();
-    const { result, rerender } = renderPending(vi.fn(() => Promise.reject(unknown500())), { onDelivered });
+    const sendFn = vi.fn(() => Promise.reject(network()));
+    const { result, rerender } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', OPTIONS));
     await flush();
     act(() => result.current.sendOptimistic('hello', OTHER_INSTANCE));
     await flush();
-    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
     expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false }]]);
   });
 
   it('(negative control) a failed (error) row taken by an echo: onDelivered not called (it was never unknown or sending)', async () => {
     const onDelivered = vi.fn();
-    const { result, rerender } = renderPending(vi.fn(() => Promise.reject(bad400())), { onDelivered });
+    const sendFn = vi.fn(() => Promise.reject(bad400()));
+    const { result, rerender } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', OPTIONS));
     await flush();
     expect(result.current.pending[0]?.status).toBe('error');
-    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
+    expect(result.current.pending).toHaveLength(0);
     expect(onDelivered).not.toHaveBeenCalled();
   });
 });
@@ -256,14 +276,14 @@ describe('[#4638 S15 R-g] React StrictMode: each callback once, no warning (P2-1
     const sendFn = vi
       .fn()
       .mockImplementationOnce(() => Promise.resolve(created('first')))
-      .mockImplementationOnce(() => Promise.reject(unknown500()));
+      .mockImplementationOnce(() => Promise.reject(network()));
     const { result, rerender } = renderPending(sendFn as SendFn, { onDelivered }, {}, Strict);
     act(() => result.current.sendOptimistic('first', OPTIONS));
     await flush();
     expect(onDelivered).toHaveBeenCalledTimes(1);
     act(() => result.current.sendOptimistic('second', OPTIONS));
     await flush();
-    rerender({ serverMessages: [echo('second', 'srv-2')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('second', 'srv-2', sentKeys(sendFn, 1))], connectivity: ONLINE });
     await flush();
     expect(onDelivered).toHaveBeenCalledTimes(2);
     expect(onDelivered.mock.calls[1]).toEqual(['second', OPTIONS, { liveSame: false }]);
@@ -283,11 +303,13 @@ describe('[#4638 S15 t3 T-γ・I-2′ 3] the yes of a confirmed resend lives and
 
   it('the row’s S1: onDelivered tells its yes; what is sent carries none', async () => {
     const onDelivered = vi.fn();
-    const sendFn = vi.fn(async (content: string) => created(content));
+    const sendFn = vi.fn(async (content: string, _options?: OptimisticSendOptions) => created(content));
     const { result } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', RESEND));
     await flush();
-    expect(sendFn.mock.calls).toEqual([['hello', OPTIONS]]);
+    expect(sendFn.mock.calls).toEqual([
+      ['hello', { ...OPTIONS, operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }],
+    ]);
     expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false, resendOf: YES }]]);
   });
 
@@ -297,7 +319,7 @@ describe('[#4638 S15 t3 T-γ・I-2′ 3] the yes of a confirmed resend lives and
     const { result, rerender } = renderPending(sendFn, { onDelivered });
     act(() => result.current.sendOptimistic('hello', RESEND));
     await flush();
-    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    rerender({ serverMessages: [echo('hello', 'srv-1', sentKeys(sendFn, 0))], connectivity: ONLINE });
     await flush();
     expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false, resendOf: YES }]]);
   });

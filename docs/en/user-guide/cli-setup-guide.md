@@ -518,10 +518,29 @@ If you see `Error: Port 3000 is already in use`:
 # Start on a different port
 commandmate start --port 3001
 
-# Or check and stop the process listening on the port
-# (without -sTCP:LISTEN this also stops clients merely connected to it, such as your browser)
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# Or stop the server that the CLI started
+commandmate stop
+
+# A server started from source: in the checkout it was started from (another checkout's is not stopped; the script says where it runs)
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+`stop.sh` and `stop-server.sh` ask `lsof` who listens on the port. When that cannot be told, they stop nothing and exit non-zero (they used to look with `ss` and `fuser` on Linux and WSL2 machines without `lsof`).
+
+- **A machine without `lsof`**: install it and try again (for example `sudo apt-get install lsof`). If you cannot, look the PID up with `ss -ltnp 'sport = :3000'` and its working directory with `readlink /proc/<PID>/cwd`, check both yourself, and stop it with `kill <PID>` only if it is your server.
+- **A machine where `lsof` gives a warning** (for example because of a mount it cannot read): the answer may be incomplete, so a single warning is enough for them to stop nothing. Remove the cause of the warning that is shown, or stop the server with the steps below.
+- **The other scripts**: when that cannot be told, `start.sh --daemon` and `status.sh` print `WARNING: … who listens on port 3000 is not known for sure.` and go on. `start.sh` then cannot see beforehand that the port is taken; if it is, the server it starts cannot get the port and ends (the running server is not stopped; see `logs/server.log`). "Not running" from `status.sh` is not certain either. `build-and-start.sh --daemon` stops before the build, so as not to replace the files of a running server.
+
+Only when neither `commandmate stop` nor `stop-server.sh` can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'Type yes if all of them are your server: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### Server Won't Start
@@ -649,6 +668,52 @@ After upgrading, verify the version:
 ```bash
 commandmate --version
 ```
+
+### Going Back to an Earlier Version (database version 75)
+
+Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you install the earlier version, stop **all** servers that run from the same install or use a database you are taking back (including `--issue` servers). Then, one database at a time, take each database you will use with the earlier version back to a version it can open, with (a) or (b) below. v0.62.0 through v0.64.0 can open up to version 74, and v0.51.1 through v0.61.3 up to version 72. A database you cannot take back that far cannot be used with that version.
+
+> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there.
+>
+> | How you started it | Log | How to stop it |
+> |---|---|---|
+> | `commandmate start --daemon` | `~/.commandmate/logs/server.log` | `commandmate stop` |
+> | `commandmate start --daemon --issue <N>` | `~/.commandmate/logs/server-<N>.log` | `commandmate stop --issue <N>` |
+> | In the foreground (`commandmate start`, `npm start`) | Output in that terminal | Ctrl+C in that terminal |
+>
+> Stop **all** the servers described above. Then either take the database back with (a) or (b), or reinstall the newer version (`npm install -g commandmate@latest`) and start it. The `commandmate update` shown in the log is the way to move up to the newer version. Do not run it if you want to stay on the earlier version.
+
+There are two ways back:
+
+- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files).
+- (b) Drop only the column: the records remain and only the send operation keys are lost. This takes the database back only to version 74, so use it only when going back to v0.62.0 through v0.64.0.
+
+Steps for (b):
+
+1. Stop **all** the servers described above (including `--issue` servers).
+2. Take a snapshot: `sqlite3 <DB> "VACUUM INTO '<copy>'"`. Do not copy only the database file (new records in the WAL may be missing).
+3. Check that `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` returns `75`. **If it does not, stop here** (these steps work only while version 75 is the latest).
+4. Save the SQL below to a file named `drop-v75.sql`.
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
+5. Run it from the file. Do not paste the SQL at the `sqlite>` prompt (there `-bail` has no effect: sqlite3 carries on after a failed column drop, and only the version row is removed).
+
+```bash
+sqlite3 -batch -bail <DB> < drop-v75.sql
+```
+
+6. Check that `ok` is printed and that the command from step 3 now returns `74`. If not, do not start the earlier version.
+   - Still `75`: the database has not changed. Do not restore the snapshot; check that every server is stopped and read the error that was printed.
+   - `74` but no `ok`: make sure every server is stopped, then restore the snapshot from step 2 (the same way as the page linked in (a)). The snapshot is at version 75, so start the current version, not the earlier one.
+7. Install the earlier version and start it.
 
 ---
 

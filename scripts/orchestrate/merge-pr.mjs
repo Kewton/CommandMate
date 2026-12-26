@@ -19,25 +19,30 @@
  *      over the imports, the tests naming a changed path, the guards …) unless
  *      the run record already has `precheck=ok` for that very HEAD. On the HEAD
  *      this run's own refresh made, precheck gets `--heavy-to-ci` (#4265): the
- *      steps that would take `cpu.heavy` are recorded `=ci` and left to the PR's
- *      CI on that HEAD (step 5), so a worker's `wait --verify` holding the lock
- *      does not hold the merge; the light steps run and stop the push as before.
+ *      wide steps are recorded `=ci` and left to the PR's CI on that HEAD
+ *      (step 5), not waited for here; the light steps and the narrow `related` /
+ *      `tests` run and stop the push as before. The precheck waits before each
+ *      vitest step it runs, and each of them takes `cpu.heavy` (#4934).
  *      Without a refresh in this run the precheck takes the lock as before. Only then
  *      `git push`;
- *   5. the PR's checks (6-3): no `fail` / `cancel` in `bucket` — a failed job is
- *      re-run once per HEAD (`gh run rerun --failed`, recorded in the `ci` stage
- *      so a rerun after a crash does not re-run it again), once its run has finished:
- *      GitHub refuses a run still going, and an early failure is always inside one (#4162).
- *      That wait is under --ci-timeout, and a base or PR head that moves during it stops
- *      the run; every check is `pass` or `skipping` and LAST_REQUIRED_CHECKS have registered
+ *   5. the PR's checks (6-3): no `fail` / `cancel` in `bucket` — a red run is re-run
+ *      at most once per HEAD, and only when the PR's diff is safe and every failed job is
+ *      a failure at exactly one E1–E3 step (`judgeRerun`, #4974; prepare stages, not test
+ *      reds). It is re-run only after its run has finished: GitHub refuses a run still
+ *      going, and an early failure is always inside one (#4162). The rerun is recorded in
+ *      the `ci` stage (`rerun=<id> why=<E1..E3>`), so an execution after a crash does not
+ *      send a second one. That wait is under --ci-timeout, and a base or PR head that moves during it stops
+ *      the run; a `skipping` check is not a passed one (#4926): it stops the run at once, before the re-run is
+ *      judged, because a re-run would skip it again; every check is `pass` and LAST_REQUIRED_CHECKS have
+ *      registered
  *      (`gh pr checks` lists only what has registered). This is the default of every call, a
  *      `--queue` entry included; `--last` is accepted and changes nothing, and there is no form
  *      that waits for less (#4666, docs/orchestrate/ci-merge.md 6-2). --register-timeout bounds the time until this
- *      HEAD has any check at all, and --ci-timeout runs from then (#4148). Every look fetches
- *      the base after reading the checks: a base that moved during the wait, that read included, stops
- *      the run with exit 4, because this HEAD no longer is the combination that would land (a rerun
- *      refreshes it, step 4). A fetch that fails is asked again at the next look and never merges on
- *      an unread base;
+ *      HEAD has any check at all, and --ci-timeout runs from then (#4148). Every look reads the
+ *      checks, judges them, reads green attempts and then fetches the base: a base that moved
+ *      during the wait, that read included, stops the run with exit 4, because this HEAD no
+ *      longer is the combination that would land (a rerun refreshes it, step 4). A fetch that
+ *      fails is asked again at the next look and never merges on an unread base;
  *   6. `gh pr merge --squash --match-head-commit <HEAD>`, recorded in the
  *      `merge` stage, then `gh issue close` unless `--close -`.
  *
@@ -54,8 +59,8 @@
  *
  * `--queue <entry,...>` (#4277): the entries `<issue>[/<item>][@<pr>]` one after another in this one
  * process, each through the same steps 1-6. Every entry is resolved (PR → branch → worktree) before
- * anything is written; exit 3 and 4 are retried (3: twice, 60 s apart; 4: five times, at once), any
- * other non-zero stops the queue. The queue's state is the run record's `queue` lines (run-log.mjs
+ * anything is written; exit 4 is retried (five times, at once), any other non-zero stops the queue — exit 3
+ * too: the budget of its waits is the whole queue's (#4934 S1b). The queue's state is the run record's `queue` lines (run-log.mjs
  * LOG_STAGES: no HEAD, not progress). docs/orchestrate/ci-merge.md#6-2-マージの列--queue
  *
  * One merge at a time per base: every merge-pr — one PR or a queue — holds the merge lock
@@ -65,6 +70,11 @@
  * left, so a push or merge its dead parent left running is never overlapped. A holder that died
  * while writing (`phase` push / merge / close) leaves an unresolved record beside the lock: every
  * later merge-pr on that base stops until a run that names that PR has finished it.
+ *
+ * The waits for the machine's other heavy runs and for cpu.heavy share one budget of 120 s per holding of
+ * the merge lock (resource-budget.mjs, #4934 S1b). When it runs out, or `ps` / cpu.heavy cannot be read,
+ * nothing is checked, pushed or merged any more: exit 3, with `held=<stage> reason=…` on stderr and in the
+ * queue's line.
  *
  * Exit code: 0 merged (or already merged), 1 a condition or a command failed,
  * 2 usage error or a dirty tree, 3 the precheck is on hold, 4 the base moved during the CI wait,
@@ -87,7 +97,17 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, findLatest, inItem, latestByStage, precheckFor, readRecords, unmetStage } from './run-log.mjs';
 import { verifyEnvState } from './env-manifest.mjs';
-import { heavyWaiter } from './heavy-runs.mjs';
+import {
+  UNNAMED_HOLD,
+  askWait,
+  budgetOf,
+  budgetProblem,
+  entryWaits,
+  holdFields,
+  rerunHint,
+  waitHold,
+  waitWithoutBudget,
+} from './resource-budget.mjs';
 import { itemProblem } from './execution-key.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
 import { readTableInput } from './table-read.mjs';
@@ -96,6 +116,7 @@ import { originUrlProblem, recoverGate, tableGate } from './table-permit.mjs';
 import {
   BUILD_STEPS,
   TO_CI,
+  budgetedPrecheckDeps,
   findTestsNaming,
   machineLockRoot,
   main as runPrecheck,
@@ -131,8 +152,8 @@ export const HELD_EXIT = 3;
 /** The merge lock's wait (#4277): the default, and the cap a ticket's deadline may be given. */
 export const DEFAULT_MERGE_LOCK_TIMEOUT_SEC = 14400;
 export const MAX_MERGE_LOCK_TIMEOUT_SEC = 86400;
-/** `--queue`'s retries of one entry (#4277): exit 3 twice, 60 s apart; exit 4 five times, at once. */
-export const QUEUE_RETRIES = { [HELD_EXIT]: { max: 2, waitSec: 60 }, [BASE_MOVED_EXIT]: { max: 5, waitSec: 0 } };
+/** `--queue`'s retries of one entry (#4277): exit 4 five times, at once. A hold (exit 3) is not retried under the lock (#4934 S1b). */
+export const QUEUE_RETRIES = { [BASE_MOVED_EXIT]: { max: 5, waitSec: 0 } };
 /** The phases in which the merge lock's holder writes outside: a holder that died in one leaves the write unconfirmed. */
 export const WRITE_PHASES = ['push', 'merge', 'close'];
 /** Set in the inner process (its own process group) the command re-starts itself as (#4277). */
@@ -174,8 +195,13 @@ export const LAST_REQUIRED_CHECKS = [
   BUILD_CHECK,
   'Security Audit',
 ];
-/** `bucket` values that settle a check without failing it. */
-const SETTLED_OK = ['pass', 'skipping'];
+/**
+ * The checks that may be `skipping` and still count as passed, by name (#4926). None today: the only
+ * `if` on a job of ci-pr.yml is the aggregates' `always()`, so a skipped check is one that did not
+ * run. A job given a condition later is named here (docs/orchestrate/ci-merge.md 6-2).
+ */
+const MAY_SKIP = [];
+export const SKIP_NOT_PASSED = 'skip は合格に数えない';
 
 /** The squash commit's subject: the PR title ending in `(#<PR>)`, once. */
 export function squashSubject(title, number) {
@@ -185,7 +211,8 @@ export function squashSubject(title, number) {
 }
 
 /**
- * 6-3 over `gh pr checks --json name,bucket,link`.
+ * 6-3 over `gh pr checks --json name,bucket,link`. A check that was skipped is among `failed`
+ * unless MAY_SKIP names it: waiting does not change it (#4926).
  *
  * @param {{ name: string, bucket: string, link?: string }[]} checks
  * @param {{ needBuild: boolean, needUnit: boolean, last: boolean, required?: string[] }} need
@@ -195,19 +222,25 @@ export function judgeChecks(checks, { needBuild, needUnit, last, required = [] }
   const counts = {};
   for (const check of checks) counts[check.bucket] = (counts[check.bucket] ?? 0) + 1;
   const summary = Object.entries(counts).map(([bucket, n]) => `${bucket}:${n}`).join(',') || 'none';
-  const failed = checks.filter((check) => check.bucket === 'fail' || check.bucket === 'cancel');
+  const settledOk = (check) => check.bucket === 'pass' || (check.bucket === 'skipping' && MAY_SKIP.includes(check.name));
+  const failed = checks.filter((check) => ['fail', 'cancel', 'skipping'].includes(check.bucket) && !settledOk(check));
   if (failed.length > 0) return { state: 'fail', failed, waiting: [], summary };
   if (checks.length === 0) return { state: 'pending', failed, waiting: ['(no checks yet)'], summary };
   const waiting = [];
   const passed = (name) => checks.some((check) => check.name === name && check.bucket === 'pass');
   if (last) {
-    waiting.push(...checks.filter((check) => !SETTLED_OK.includes(check.bucket)).map((check) => check.name));
+    waiting.push(...checks.filter((check) => !settledOk(check)).map((check) => check.name));
     waiting.push(...required.filter((name) => !checks.some((check) => check.name === name)).map((name) => `${name} (not registered)`));
   } else {
     if (needBuild && !passed(BUILD_CHECK)) waiting.push(BUILD_CHECK);
     if (needUnit && !passed(UNIT_CHECK)) waiting.push(UNIT_CHECK);
   }
   return { state: waiting.length > 0 ? 'pending' : 'ok', failed, waiting, summary };
+}
+
+/** Of judgeChecks' `failed`, the skipped ones: a re-run skips them again, so none is sent for them (#4926). */
+export function skippedOf(failed) {
+  return failed.filter((check) => check.bucket === 'skipping');
 }
 
 /** Workflow run ids in the checks' links (`…/actions/runs/<id>/job/<id>`). */
@@ -222,6 +255,298 @@ const RUN_STILL_GOING = /already running/i;
 export function runsStillGoing(checks, ids) {
   const going = runIdsOf(checks.filter((check) => check.bucket === 'pending'));
   return ids.filter((id) => going.includes(id));
+}
+
+/**
+ * The failed jobs and their red steps as read for `ids`, for the stop messages of 6-3
+ * (#4974 review). No I/O; never throws, whatever shape the answers have.
+ */
+function describeFailedJobs(reads, ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  const source = reads && typeof reads === 'object' ? reads : {};
+  const out = [];
+  for (const id of list) {
+    const jobsRead = source[id]?.jobs;
+    if (!jobsRead || typeof jobsRead !== 'object' || jobsRead.status !== 0 || typeof jobsRead.stdout !== 'string') {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    let page;
+    try {
+      page = JSON.parse(jobsRead.stdout);
+    } catch {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    if (!page || typeof page !== 'object' || !Array.isArray(page.jobs)) {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    const failed = page.jobs.filter((job) => job?.conclusion !== 'success' && job?.conclusion !== 'skipped');
+    if (failed.length === 0) {
+      out.push(`run ${id}: no failed job`);
+      continue;
+    }
+    for (const job of failed) {
+      const name = typeof job?.name === 'string' ? job.name : '(unnamed)';
+      if (!Array.isArray(job?.steps)) {
+        out.push(`${name}(steps unreadable)`);
+        continue;
+      }
+      const red = job.steps.filter((step) => step?.conclusion !== 'success' && step?.conclusion !== 'skipped');
+      if (red.length === 0) {
+        out.push(`${name}(no-red-step)`);
+        continue;
+      }
+      const steps = red
+        .map((step) => {
+          const stepName = typeof step?.name === 'string' ? step.name : '(unnamed)';
+          return `${stepName}:${String(step?.conclusion)}`;
+        })
+        .join(',');
+      out.push(`${name}(${steps})`);
+    }
+  }
+  return out.join('; ');
+}
+
+/**
+ * 6-3's re-run decision (#4974, hole 1; disposition-plan-4974 §A, goal-4974-b §1).
+ *
+ * Takes what was read and answers whether one `gh run rerun --failed` may be sent, why
+ * (`E1`..`E3`), or the condition that stops it. No I/O: the caller reads and sends.
+ * All conditions must hold:
+ *   1. the PR's diff (`git diff --no-renames --name-only -z <base>...<head>`) is readable
+ *      and touches none of package.json, package-lock.json, npm-shrinkwrap.json, .npmrc,
+ *      binding.gyp at the repository root nor anything under .github/;
+ *   2. every red check names a run and a job (`…/actions/runs/<id>/job/<id>`), once, and
+ *      those pairs are in 1:1 with the failed jobs read (conclusion neither success nor
+ *      skipped);
+ *   3. every run involved is `completed`, at `head`, `.github/workflows/ci-pr.yml`,
+ *      `pull_request`, `run_attempt` 1;
+ *   4. every run involved has at least one failed job, and its `total_count` equals the
+ *      jobs received;
+ *   5. every failed job is `failure`, with exactly one step whose conclusion is neither
+ *      success nor skipped, that step is `failure`, and its name is E1 (`Set up job`),
+ *      E2 (`Checkout` or `Setup Node.js`) or E3 (`Install dependencies`). A failed
+ *      `Unit Tests` / `E2E Tests` summary job is left out only when its red step is
+ *      `Require every shard to pass` and the same run has at least one failed shard of
+ *      its own group, every one of them meeting 5.
+ * Anything unreadable, not JSON, or of another shape stops it; never a reason to send.
+ *
+ * @param {{
+ *   head: string,
+ *   diff: { status: number, stdout: string } | null,
+ *   failed: { name?: string, link?: string | null }[],
+ *   runs: Record<string, { info?: { status: number, stdout: string } | null, jobs?: { status: number, stdout: string } | null } | undefined>,
+ * }} input
+ * @returns {{ send: true, why: string[], runIds: string[], jobs: { runId: string, jobId: string, name: string, step: string, why: string }[] }
+ *   | { send: false, condition: string, reason: string, paths?: string[], check?: string, run?: string, job?: string,
+ *       missing?: string[], extra?: string[], jobs?: object[] }}
+ */
+export function judgeRerun(input) {
+  const stop = (condition, reason, extra = {}) => ({ send: false, condition, reason, ...extra });
+  const brief = (job) => ({
+    runId: job.runId,
+    jobId: String(job.jobId),
+    name: job.name,
+    conclusion: job.conclusion,
+    redSteps: job.steps
+      .filter((step) => step.conclusion !== 'success' && step.conclusion !== 'skipped')
+      .map((step) => ({ name: step.name, conclusion: step.conclusion })),
+  });
+  const { head, diff, failed, runs } = input ?? {};
+
+  // 1. The diff, read with --no-renames: a rename shows both its old and its new path, and a deletion shows its path.
+  if (!diff || typeof diff !== 'object' || diff.status !== 0 || typeof diff.stdout !== 'string') {
+    return stop('diff', 'unreadable');
+  }
+  const guarded = diff.stdout
+    .split('\0')
+    .filter((file) => file !== '')
+    .filter(
+      (file) =>
+        file === 'package.json' ||
+        file === 'package-lock.json' ||
+        file === 'npm-shrinkwrap.json' ||
+        file === '.npmrc' ||
+        file === 'binding.gyp' ||
+        file.startsWith('.github/')
+    );
+  if (guarded.length > 0) return stop('diff', 'guarded', { paths: guarded });
+
+  // 2a. Every red check names a run and a job, and no two name the same job.
+  if (!Array.isArray(failed) || failed.length === 0) return stop('checks', 'none');
+  const pairs = [];
+  const pairKeys = new Set();
+  const runIds = [];
+  for (const check of failed) {
+    const link =
+      typeof check?.link === 'string'
+        ? /\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#]|$)/.exec(check.link)
+        : null;
+    if (!link) return stop('checks', 'link', { check: check?.name ?? '(unknown)' });
+    const runId = link[1];
+    const jobId = link[2];
+    const key = `${runId}:${jobId}`;
+    if (pairKeys.has(key)) {
+      return stop('checks', 'duplicate', { check: check.name ?? '(unknown)', run: runId, job: jobId });
+    }
+    pairKeys.add(key);
+    pairs.push({ runId, jobId });
+    if (!runIds.includes(runId)) runIds.push(runId);
+  }
+
+  // 3 and 4. Each run involved, then its attempt-1 jobs.
+  const runReads = runs && typeof runs === 'object' ? runs : {};
+  const failedJobs = [];
+  for (const runId of runIds) {
+    const read = runReads[runId];
+    const info = read?.info;
+    if (!info || typeof info !== 'object' || info.status !== 0 || typeof info.stdout !== 'string') {
+      return stop('run', 'unreadable', { run: runId });
+    }
+    let meta;
+    try {
+      meta = JSON.parse(info.stdout);
+    } catch {
+      return stop('run', 'unreadable', { run: runId });
+    }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return stop('run', 'shape', { run: runId });
+    if (
+      typeof meta.status !== 'string' ||
+      typeof meta.head_sha !== 'string' ||
+      typeof meta.path !== 'string' ||
+      typeof meta.event !== 'string' ||
+      typeof meta.run_attempt !== 'number'
+    ) {
+      return stop('run', 'shape', { run: runId });
+    }
+    if (meta.status !== 'completed') return stop('run', 'status', { run: runId });
+    if (meta.head_sha !== head) return stop('run', 'head', { run: runId });
+    if (meta.path !== '.github/workflows/ci-pr.yml') return stop('run', 'path', { run: runId });
+    if (meta.event !== 'pull_request') return stop('run', 'event', { run: runId });
+    if (meta.run_attempt !== 1) return stop('run', 'attempt', { run: runId });
+
+    const jobsRead = read?.jobs;
+    if (!jobsRead || typeof jobsRead !== 'object' || jobsRead.status !== 0 || typeof jobsRead.stdout !== 'string') {
+      return stop('jobs', 'unreadable', { run: runId });
+    }
+    let page;
+    try {
+      page = JSON.parse(jobsRead.stdout);
+    } catch {
+      return stop('jobs', 'unreadable', { run: runId });
+    }
+    if (!page || typeof page !== 'object' || Array.isArray(page)) return stop('jobs', 'shape', { run: runId });
+    if (
+      typeof page.total_count !== 'number' ||
+      !Number.isInteger(page.total_count) ||
+      page.total_count < 0 ||
+      !Array.isArray(page.jobs)
+    ) {
+      return stop('jobs', 'shape', { run: runId });
+    }
+    if (page.total_count !== page.jobs.length) return stop('jobs', 'total-count', { run: runId });
+    const ids = new Set();
+    for (const job of page.jobs) {
+      const shaped =
+        job &&
+        typeof job === 'object' &&
+        !Array.isArray(job) &&
+        typeof job.id === 'number' &&
+        Number.isInteger(job.id) &&
+        job.id > 0 &&
+        typeof job.name === 'string' &&
+        (typeof job.conclusion === 'string' || job.conclusion === null) &&
+        Array.isArray(job.steps) &&
+        job.steps.every(
+          (step) =>
+            step &&
+            typeof step === 'object' &&
+            !Array.isArray(step) &&
+            typeof step.name === 'string' &&
+            (typeof step.conclusion === 'string' || step.conclusion === null)
+        );
+      if (!shaped) return stop('jobs', 'shape', { run: runId });
+      if (ids.has(job.id)) return stop('checks', 'pairing', { run: runId, job: String(job.id), jobs: [] });
+      ids.add(job.id);
+    }
+    const runFailed = page.jobs.filter((job) => job.conclusion !== 'success' && job.conclusion !== 'skipped');
+    if (runFailed.length === 0) return stop('jobs', 'none-failed', { run: runId });
+    for (const job of runFailed) {
+      failedJobs.push({
+        runId,
+        jobId: String(job.id),
+        name: job.name,
+        conclusion: job.conclusion,
+        steps: job.steps,
+      });
+    }
+  }
+
+  // 2b. The red checks and the failed jobs read are in 1:1.
+  const readPairKeys = new Set(failedJobs.map((job) => `${job.runId}:${job.jobId}`));
+  const missing = pairs.filter((pair) => !readPairKeys.has(`${pair.runId}:${pair.jobId}`));
+  const extra = failedJobs.filter((job) => !pairKeys.has(`${job.runId}:${job.jobId}`));
+  if (missing.length > 0 || extra.length > 0) {
+    return stop('checks', 'pairing', {
+      missing: missing.map((pair) => `${pair.runId}:${pair.jobId}`),
+      extra: extra.map((job) => `${job.runId}:${job.jobId}`),
+      jobs: failedJobs.map(brief),
+    });
+  }
+
+  // 5. Every failed job is a failure at exactly one red step, whose name is E1, E2 or E3.
+  for (const job of failedJobs) {
+    if (job.conclusion !== 'failure') {
+      return stop('stage', 'job-conclusion', { jobs: [brief(job)] });
+    }
+  }
+  const classified = [];
+  for (const job of failedJobs) {
+    const red = job.steps.filter((step) => step.conclusion !== 'success' && step.conclusion !== 'skipped');
+    if (red.length !== 1) return stop('stage', 'step-count', { jobs: failedJobs.map(brief) });
+    const step = red[0];
+    if (step.conclusion !== 'failure') return stop('stage', 'step-conclusion', { jobs: failedJobs.map(brief) });
+    let why = null;
+    if (step.name === 'Set up job') why = 'E1';
+    else if (step.name === 'Checkout' || step.name === 'Setup Node.js') why = 'E2';
+    else if (step.name === 'Install dependencies') why = 'E3';
+    if (why) {
+      classified.push({ ...job, why, kind: 'stage', stepName: step.name });
+    } else if ((job.name === 'Unit Tests' || job.name === 'E2E Tests') && step.name === 'Require every shard to pass') {
+      classified.push({ ...job, why, kind: 'summary', stepName: step.name });
+    } else {
+      return stop('stage', 'step-name', { jobs: failedJobs.map(brief) });
+    }
+  }
+  const shardPattern = {
+    'Unit Tests': /^Unit Tests \(shard \d+\/\d+\)$/,
+    'E2E Tests': /^E2E Tests \(shard \d+\/\d+\)$/,
+  };
+  for (const summary of classified.filter((job) => job.kind === 'summary')) {
+    const shards = failedJobs.filter((job) => job.runId === summary.runId && shardPattern[summary.name].test(job.name));
+    if (shards.length === 0) return stop('stage', 'summary', { jobs: failedJobs.map(brief) });
+    const allStage = shards.every((shard) =>
+      classified.some((job) => job.runId === shard.runId && job.jobId === shard.jobId && job.kind === 'stage')
+    );
+    if (!allStage) return stop('stage', 'summary', { jobs: failedJobs.map(brief) });
+  }
+  const stageJobs = classified.filter((job) => job.kind === 'stage');
+  if (stageJobs.length === 0) return stop('stage', 'summary', { jobs: failedJobs.map(brief) });
+  return {
+    send: true,
+    why: [...new Set(stageJobs.map((job) => job.why))].sort(),
+    runIds,
+    jobs: stageJobs.map((job) => ({
+      runId: job.runId,
+      jobId: job.jobId,
+      name: job.name,
+      step: job.stepName,
+      why: job.why,
+    })),
+  };
 }
 
 /** Whether the contract's test gate was `unit-related` (verify.yaml's or the contract's, wait-verify.mjs's note). */
@@ -403,7 +728,10 @@ function validateShared(options) {
  *   lockSleep?: (ms: number) => void,
  *   acquireMergeLock?: typeof acquireMachineLockSync,
  *   mergeOne?: (options: any, deps: any) => number,
- *   waitHeavy?: () => void,   before the inner precheck (#4631); only the entry gives the real one
+ *   waitHeavy?: (budget?: object) => { state?: string, waitedMs?: number } | void,   before the inner precheck (#4631), asked with the budget when there is one (#4934 S1b); only the entry gives the real one (entryWaits)
+ *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each heavy step in it (#4934); only the entry gives the real one (entryWaits). `limit`: the budget, which needs this wait — without it the precheck is not started; with no budget, the milliseconds, and waitHeavy stands in for it
+ *   resourceBudgetMs?: number,   the budget of those waits and of cpu.heavy (#4934 S1b); only the entry gives it, and without it they wait as before
+ *   resourceTimers?: { clock?: () => number, sleep?: (ms: number) => void },   a test's clock for that budget
  * }} [deps]
  * @returns {number} exit code
  */
@@ -419,6 +747,8 @@ export function main(argv, deps = {}) {
     error(`${parsed.error}\n${USAGE}`);
     return 2;
   }
+  const noBudget = budgetProblem(deps);
+  if (noBudget) { error(noBudget); return 1; }
   const o = parsed.options;
   if (o.queue !== undefined) {
     const queue = parseQueue(o.queue);
@@ -656,14 +986,21 @@ export function mergeOne(o, deps) {
     if (decided.rerun) {
       phase('precheck');
       // No other heavy run on the machine before the precheck starts its own (#4631).
-      deps.waitHeavy?.();
-      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on; (b) the
+      const waited = deps.budget ? askWait(deps.budget, deps.waitHeavy) : waitWithoutBudget(deps.waitHeavy);
+      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on — before a
+      // hold, which would ask to run the same thing again (#4934 S1b); (b) the
       // record is read again and the decision made again (the same function); a decision not to run
       // goes the way it goes before the wait (R-e 7: (c)(d) are not applied).
       const headAfterWait = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
       if (headAfterWait !== head) {
         error(`merge #${issue}: HEAD moved from ${head.slice(0, 7)} to ${headAfterWait.slice(0, 7)} while the precheck waited — not pushed; run merge-pr again`);
         return 1;
+      }
+      if (waited.state !== 'free') {
+        const cause = waitHold('outer', waited);
+        deps.onHeld?.(cause);
+        error(`merge #${issue}: on hold before the precheck of ${head.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr', { refreshed })}`);
+        return HELD_EXIT;
       }
       records = readRecords(o.runDir, o.issues).records;
       decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
@@ -696,6 +1033,11 @@ export function mergeOne(o, deps) {
         );
         return 1;
       }
+      let held = null;
+      const onHeld = (cause) => {
+        held = cause;
+      };
+      const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
       const code = (deps.runPrecheck ?? runPrecheck)(
         [
           '--run-dir', o.runDir, '--issues', o.issues, '--issue', String(issue), '--worktree', o.worktree,
@@ -707,18 +1049,38 @@ export function mergeOne(o, deps) {
         ],
         {
           run, now, log, error, findTestsNaming: findNaming, home: deps.home,
-          // Test seams of precheck.mjs main, passed through when given.
-          ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+          // The wait above is over before the precheck's light steps are: a verify still in its lint
+          // step then may be in its vitest by the first one here (#4934). So the precheck waits again
+          // before each vitest step, and each of them holds cpu.heavy even with --heavy-to-ci.
+          // With a budget, that wait and cpu.heavy take what the wait above left of it, and all of the
+          // wiring is budgetedPrecheckDeps's (#4934 S1b): the entry's own step wait, never the one above.
+          ...(deps.budget
+            ? budgetedPrecheckDeps({
+                budget: deps.budget, waiter: deps.waitHeavyStep, expectHead: head, onHeld,
+                home: deps.home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock,
+              })
+            : {
+                ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
+                ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+                lockNarrowTests: true, expectHead: head, onHeld,
+              }),
+          // A test seam of precheck.mjs main, passed through when given.
           ...(deps.estimateRelatedTests ? { estimateRelatedTests: deps.estimateRelatedTests } : {}),
         }
       );
-      if (code === 3) {
-        // precheck exit 3: a heavy step could not take the machine lock — undecided, not failed.
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (the heavy-step lock was not taken) — not pushed; run merge-pr again to continue`);
-        return 3;
+      if (code === HELD_EXIT) {
+        // precheck exit 3: a heavy step was not run — undecided, not failed.
+        const cause = held ?? UNNAMED_HOLD;
+        deps.onHeld?.(cause);
+        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run): ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr', { refreshed })}`);
+        return HELD_EXIT;
       }
       if (code !== 0) {
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} did not pass${refreshed ? ' after the refresh' : ''} — not pushed`);
+        if (held !== null) deps.onHeld?.(held);
+        error(
+          `merge #${issue}: the precheck of ${head.slice(0, 7)} did not pass${refreshed ? ' after the refresh' : ''} — not pushed` +
+            `${held !== null ? `; also not run: ${holdFields(held)}` : ''}`
+        );
         return 1;
       }
     }
@@ -778,6 +1140,13 @@ export function mergeOne(o, deps) {
     const rerunDone = records.some(
       (r) => r.issue === issue && inItem(r, item) && r.stage === 'ci' && r.head === head && /(^| )rerun=/.test(r.note ?? '')
     );
+    const rerunIds = [];
+    for (const r of records) {
+      if (r.issue !== issue || !inItem(r, item) || r.stage !== 'ci' || r.head !== head) continue;
+      if (!/(^| )rerun=/.test(r.note ?? '')) continue;
+      const token = /(?:^| )rerun=([^\s]+)/.exec(r.note ?? '')?.[1] ?? '';
+      for (const id of token.split(',').filter(Boolean)) if (!rerunIds.includes(id)) rerunIds.push(id);
+    }
     let rerun = rerunDone;
     // The runs whose end the re-run is waiting for; only ever set at a look where current.headRefOid === head.
     let rerunWait = [];
@@ -786,6 +1155,20 @@ export function mergeOne(o, deps) {
     let ciDeadline = null;
     let baseUnread = false;
     let verdict;
+    let greenAttempt = 'unknown';
+    const runAttemptText = (id) => {
+      try {
+        const n = Number(ghJson(run, ['run', 'view', id, '--repo', o.repo, '--json', 'attempt']).attempt);
+        return Number.isInteger(n) && n > 0 ? String(n) : 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    };
+    const greenAttemptOf = (forChecks) => {
+      const ids = runIdsOf(forChecks);
+      if (ids.length === 0) return 'unknown';
+      return ids.length === 1 ? runAttemptText(ids[0]) : ids.map((id) => `${id}:${runAttemptText(id)}`).join(',');
+    };
     for (;;) {
       const current = viewPr(pr.number);
       if (current.state === 'MERGED') {
@@ -814,9 +1197,15 @@ export function mergeOne(o, deps) {
           checks = out.stderr.includes('no checks') ? [] : null;
         }
         if (checks === null) throw new Error(`gh pr checks ${pr.number} failed: ${(out.stderr || out.stdout).trim()}`);
+        verdict = judgeChecks(checks, need);
+        // Reads added by this change are never placed after the base check; the gate's reads
+        // (gate.perform) were already there (#4974 I13; judgeChecks has no I/O).
+        if (verdict.state === 'ok') greenAttempt = greenAttemptOf(checks);
         // The HEAD being waited for was refreshed on the base as it was then (step 4). Read after the
         // checks, so nothing of the base goes unread between the last green answer and the merge:
-        // --match-head-commit pins the PR's head, not the base. A rerun is not sent for a stale HEAD either.
+        // --match-head-commit pins the PR's head, not the base. If the base has moved at the check,
+        // no rerun is sent; if it moves during the reads that follow, one rerun may be sent, and the
+        // next look stops with exit 4 without merging.
         // Asked of `head`, the SHA that merge names: the worktree's HEAD can move on its own during the wait.
         baseUnread = run('git', ['-C', o.worktree, 'fetch', 'origin', o.base]).status !== 0;
         if (!baseUnread && run('git', ['-C', o.worktree, 'merge-base', '--is-ancestor', baseRef, head]).status !== 0) {
@@ -825,62 +1214,145 @@ export function mergeOne(o, deps) {
           return BASE_MOVED_EXIT;
         }
         if (ciDeadline === null && checks.length > 0) ciDeadline = now().getTime() + Number(o.ciTimeout) * 1000;
-        verdict = judgeChecks(checks, need);
         rerunWait = [];
         if (verdict.state === 'fail') {
           const names = verdict.failed.map((check) => `${check.name}:${check.bucket}`).join(',');
+          const skipped = skippedOf(verdict.failed);
+          if (skipped.length > 0) {
+            record('ci', 'fail', head, `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}`, workHead);
+            error(`merge #${issue}: not merged — ${names} (6-3); ${SKIP_NOT_PASSED}: ${skipped.map((check) => check.name).join(', ')}`);
+            return 1;
+          }
           const ids = runIdsOf(verdict.failed);
           if (rerun || ids.length === 0) {
-            record('ci', 'fail', head, `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}`, workHead);
-            error(`merge #${issue}: not merged — ${names} (6-3)`);
+            const linkless = !rerun && ids.length === 0;
+            record(
+              'ci',
+              'fail',
+              head,
+              `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}${linkless ? ' no-rerun=checks:link' : ''}`,
+              workHead
+            );
+            error(
+              `merge #${issue}: not merged — ${names} (6-3)${linkless ? '; no-rerun=checks:link; no run id in the links of the failed checks' : ''}`
+            );
             return 1;
           }
           rerunWait = runsStillGoing(checks, ids);
           if (rerunWait.length > 0) {
             log(`merge #${issue}: ${names} — waiting for run ${rerunWait.join(',')} to finish before re-running it (--ci-timeout ${o.ciTimeout}s)`);
-          }
-          const sent = [];
-          for (const id of rerunWait.length > 0 ? [] : ids) {
-            // A rerun that is accepted raises the run's attempt number, whatever
-            // its status: `completed` is both "before the rerun" and "the rerun
-            // already finished". The attempt is read before sending; when it
-            // cannot be read, a failed answer is not taken as accepted.
-            const attemptOf = () => {
+          } else {
+            // Read everything the decision needs (diff, every run involved, its attempt-1 jobs), then judge once (#4974).
+            const readGh = (args) => {
+              try {
+                const out = run('gh', args);
+                return { status: out.status, stdout: out.stdout };
+              } catch {
+                return null;
+              }
+            };
+            let diffRead = null;
+            try {
+              const diff = run('git', ['-C', o.worktree, 'diff', '--no-renames', '--name-only', '-z', `${baseRef}...${head}`]);
+              diffRead = { status: diff.status, stdout: diff.stdout };
+            } catch {
+              diffRead = null;
+            }
+            const reads = {};
+            for (const id of ids) {
+              reads[id] = {
+                info: readGh(['api', `repos/${o.repo}/actions/runs/${id}`]),
+                jobs: readGh(['api', `repos/${o.repo}/actions/runs/${id}/attempts/1/jobs?per_page=100`]),
+              };
+            }
+            const decision = judgeRerun({ head, diff: diffRead, failed: verdict.failed, runs: reads });
+            const commands = ids.map((id) => `gh run rerun ${id} --failed --repo ${o.repo}`).join(' ; ');
+            const answerFields = decision.send
+              ? ''
+              : [
+                  ['run', decision.run],
+                  ['job', decision.job],
+                  ['check', decision.check],
+                  ['missing', decision.missing],
+                  ['extra', decision.extra],
+                  ['paths', decision.paths],
+                ]
+                  .filter(([, value]) =>
+                    Array.isArray(value) ? value.length > 0 : value !== undefined && value !== null && value !== ''
+                  )
+                  .map(([name, value]) => `; ${name}=${Array.isArray(value) ? value.join(',') : value}`)
+                  .join('');
+            const refuse = (condition, reason, detail = '') => {
+              record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} no-rerun=${condition}:${reason}`, workHead);
+              const warning =
+                condition === 'stage' && reason === 'step-name'
+                  ? 'a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, '
+                  : '';
+              const failedJobsLabel =
+                condition === 'run' && reason === 'attempt'
+                  ? 'failed jobs of attempt 1 (the red now may differ): '
+                  : 'failed jobs: ';
+              error(
+                `merge #${issue}: not merged — ${names} (6-3); no-rerun=${condition}:${reason}; ${failedJobsLabel}${describeFailedJobs(reads, ids)}${detail}; ${warning}run by hand: ${commands}`
+              );
+              return 1;
+            };
+            if (!decision.send) return refuse(decision.condition, decision.reason, answerFields);
+            const why = decision.why.join(',');
+            const attemptOrThrow = (id) => {
               const n = Number(ghJson(run, ['run', 'view', id, '--repo', o.repo, '--json', 'attempt']).attempt);
               return Number.isInteger(n) && n > 0 ? n : null;
             };
-            let before = null;
-            try {
-              before = attemptOf();
-            } catch {
-              // unreadable: a failed answer is then never taken as accepted
-            }
-            const again = ghWrite(run, ['run', 'rerun', id, '--failed', '--repo', o.repo], {
-              notice: error,
-              confirm: () => {
-                if (before === null) return null;
-                const after = attemptOf();
-                return after !== null && after > before ? '' : null;
-              },
-            });
-            if (again.status !== 0) {
-              // Not sent. A run this look did not see as going: asked again at a later look, under the same deadline.
-              if (RUN_STILL_GOING.test(`${again.stderr}\n${again.stdout}`)) {
-                rerunWait = [id];
-                break;
+            const attemptOf = (id) => {
+              try {
+                return attemptOrThrow(id);
+              } catch {
+                return null;
               }
-              if (sent.length > 0) record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')}`, workHead);
-              throw new Error(`gh run rerun ${id} failed: ${(again.stderr || again.stdout).trim()}`);
+            };
+            const sent = [];
+            for (const id of decision.runIds) {
+              // Read the attempt again right before sending: only attempt 1 may be re-run.
+              const before = attemptOf(id);
+              if (before !== 1) {
+                const shown = before === null ? 'unknown' : String(before);
+                if (sent.length === 0) return refuse('attempt', shown, `; run ${id} is not at attempt 1 before sending`);
+                record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')} why=${why}`, workHead);
+                error(`merge #${issue}: not merged — ${names} (6-3); run ${id} is not at attempt 1 before sending (attempt=${shown}); sent rerun=${sent.join(',')}; failed jobs: ${describeFailedJobs(reads, ids)}; run by hand: ${commands}`);
+                return 1;
+              }
+              // A rerun that is accepted raises the run's attempt number, whatever
+              // its status: `completed` is both "before the rerun" and "the rerun
+              // already finished".
+              const again = ghWrite(run, ['run', 'rerun', id, '--failed', '--repo', o.repo], {
+                notice: error,
+                confirm: () => {
+                  const after = attemptOrThrow(id);
+                  return after !== null && after > before ? '' : null;
+                },
+              });
+              if (again.status !== 0) {
+                // Not sent. A run this look did not see as going: asked again at a later look, under the same deadline.
+                if (RUN_STILL_GOING.test(`${again.stderr}\n${again.stdout}`)) {
+                  rerunWait = [id];
+                  break;
+                }
+                if (sent.length > 0) record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')} why=${why}`, workHead);
+                throw new Error(`gh run rerun ${id} failed: ${(again.stderr || again.stdout).trim()}`);
+              }
+              sent.push(id);
             }
-            sent.push(id);
+            // Once per HEAD, by what was sent: a run refused above does not count unless another was accepted.
+            if (sent.length > 0) {
+              rerun = true;
+              rerunWait = [];
+              for (const id of sent) if (!rerunIds.includes(id)) rerunIds.push(id);
+              record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')} why=${why}`, workHead);
+            }
           }
-          // Once per HEAD, by what was sent: a run refused above does not count unless another was accepted.
-          if (sent.length > 0) {
-            rerun = true;
-            rerunWait = [];
-            record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')}`, workHead);
-          }
-        } else if (verdict.state === 'ok' && !baseUnread) break;
+        } else if (verdict.state === 'ok' && !baseUnread) {
+          break;
+        }
       }
       if (ciDeadline === null && now().getTime() >= registerDeadline) {
         error(`merge #${issue}: no CI registered on ${head.slice(0, 7)} within ${o.registerTimeout}s (--register-timeout; the PR head is ${current.headRefOid.slice(0, 7)})`);
@@ -895,7 +1367,8 @@ export function mergeOne(o, deps) {
       }
       sleep(Number(o.poll) * 1000);
     }
-    record('ci', 'ok', head, `checks=${verdict.summary} build=${needBuild ? 'pass' : 'precheck'} unit=${need.needUnit ? 'pass' : '-'}${o.last ? ' last=all-pass' : ''}`, workHead);
+    const afterRerun = rerunIds.length > 0 ? ` after-rerun=${rerunIds.join(',')}` : '';
+    record('ci', 'ok', head, `checks=${verdict.summary} build=${needBuild ? 'pass' : 'precheck'} unit=${need.needUnit ? 'pass' : '-'}${o.last ? ' last=all-pass' : ''} attempt=${greenAttempt}${afterRerun}`, workHead);
 
     // 6. Merge exactly this HEAD, then the Issue.
     // The squash commit is named after the PR (publish-pr titles it), also over a fold or a refresh:
@@ -1014,7 +1487,7 @@ function heldByLine(root, name, lock) {
 function runOne(o, deps) {
   const recovered = [];
   const { lock, root, name } = takeMergeLock(o, deps, recovered);
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     deps.error(`merge #${o.issue}: merge lock ${name} held by ${heldByLine(root, name, lock)} for ${Math.round(lock.waitedMs / 1000)}s (--merge-lock-timeout ${o.mergeLockTimeout}) — not started`);
     return 124;
   }
@@ -1023,6 +1496,8 @@ function runOne(o, deps) {
     let mine = [];
     const code = mergeOne(o, {
       ...deps,
+      // One budget per holding of the merge lock (#4934 S1b).
+      budget: budgetOf(deps),
       phase: (p, fields = {}) => lock.setOwnerFields({ phase: p, entry: o.item ? `${o.issue}/${o.item}` : String(o.issue), issue: Number(o.issue), item: o.item, ...fields }),
       beforeWrite: (prNumber) => {
         const pending = readUnresolved(root, name);
@@ -1171,13 +1646,15 @@ export function runQueue(o, deps) {
 
   const recovered = [];
   const { lock, root, name } = takeMergeLock(o, deps, recovered);
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     const holder = heldByLine(root, name, lock);
     record(entries[0], 'fail', 'lock-timeout', `waited=${Math.round(lock.waitedMs / 1000)}s`);
     error(`merge --queue: merge lock ${name} held by ${holder} for ${Math.round(lock.waitedMs / 1000)}s (--merge-lock-timeout ${o.mergeLockTimeout}) — not started`);
     return 124;
   }
   try {
+    // One budget for the whole queue: it is one holding of the merge lock (#4934 S1b).
+    const budget = budgetOf(deps);
     for (const r of recovered) {
       record(entries[0], r.write ? 'fail' : 'skip', 'recovered', `from=${describeUnresolved(r.owner).replace(/ /g, '_')} phase=${r.owner.phase ?? '-'}`);
     }
@@ -1203,7 +1680,7 @@ export function runQueue(o, deps) {
     }
 
     for (const [index, entry] of order.entries()) {
-      const tries = { [HELD_EXIT]: 0, [BASE_MOVED_EXIT]: 0 };
+      const tries = { [BASE_MOVED_EXIT]: 0 };
       for (let attempt = 1; ; attempt++) {
         record(entry, 'skip', 'running', `attempt=${attempt}`);
         const options = {
@@ -1216,8 +1693,13 @@ export function runQueue(o, deps) {
           close: entry.close,
           last: o.last,
         };
+        let held = null;
         const code = (deps.mergeOne ?? mergeOne)(options, {
           ...deps,
+          budget,
+          onHeld: (cause) => {
+            held = cause;
+          },
           phase: (p, fields = {}) => lock.setOwnerFields({ phase: p, entry: entry.text, issue: entry.issue, item: entry.item, pr: entry.pr, ...fields }),
         });
         lock.setOwnerFields({ phase: 'idle' });
@@ -1233,7 +1715,7 @@ export function runQueue(o, deps) {
           if (retry.waitSec > 0) sleep(retry.waitSec * 1000);
           continue;
         }
-        record(entry, 'fail', 'stopped', `attempt=${attempt} exit=${code}`);
+        record(entry, 'fail', 'stopped', `attempt=${attempt} exit=${code}${held !== null ? ` ${holdFields(held)}` : ''}`);
         const rest = order.slice(index + 1).map((e) => e.text);
         error(`merge --queue: stopped at ${entry.text} (exit ${code}${retry ? `, after ${tries[code]} retr${tries[code] === 1 ? 'y' : 'ies'}` : ''})${rest.length > 0 ? ` — not started: ${rest.join(', ')}` : ''}`);
         return code;
@@ -1300,7 +1782,7 @@ if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     // Not inherited further: a merge-pr started by a child (a test) is an outer process of its own.
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-pr' }) }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, ...entryWaits('merge-pr') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }

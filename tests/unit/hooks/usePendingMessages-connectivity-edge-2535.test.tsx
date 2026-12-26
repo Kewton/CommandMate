@@ -149,6 +149,29 @@ async function flush(): Promise<void> {
   });
 }
 
+function serverUserMessage(content: string, id: string, timeMs: number, operationKeys?: string[]): ChatMessage {
+  return {
+    id,
+    worktreeId: 'w1',
+    role: 'user',
+    content,
+    timestamp: new Date(timeMs),
+    messageType: 'normal',
+    archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
+  };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
+}
+
 /**
  * The exact three lines `TerminalSplitPaneContent` and `MobileTerminalTab` both
  * carry. Written out rather than imported so this file pins the *shape* of the
@@ -291,7 +314,11 @@ describe('offline send → online resend, through the real composition (Issue #2
     await flush();
 
     expect(sendFn).toHaveBeenCalledTimes(2);
-    expect(sendFn).toHaveBeenLastCalledWith('圏外から送った', { cliToolId: 'claude' });
+    expect(sendFn).toHaveBeenLastCalledWith('圏外から送った', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
+    expect(sentKeys(sendFn, 1)).toEqual(sentKeys(sendFn, 0));
   });
 
   it('resends when the socket never dropped and only the device flag moved', async () => {
@@ -319,17 +346,7 @@ describe('offline send → online resend, through the real composition (Issue #2
       // The refetch the recovery pass awaits: the transcript comes back with
       // the message in it, so there is nothing left to send.
       rerender({
-        serverMessages: [
-          {
-            id: 's1',
-            worktreeId: 'w1',
-            role: 'user',
-            content: '届いていた',
-            timestamp: new Date(1),
-            messageType: 'normal',
-            archived: false,
-          },
-        ],
+        serverMessages: [serverUserMessage('届いていた', 's1', 1, sentKeys(sendFn, 0))],
       });
       return Promise.resolve();
     });
@@ -420,11 +437,13 @@ describe('offline send → online resend, through the real composition (Issue #2
 // ---------------------------------------------------------------------------
 
 /**
- * The composition above can no longer produce a message that is parked while
- * the connection reads as reachable — the two evidence helpers are now mutually
- * exclusive, which is half of this fix. The hook's boundary is wider than that:
- * `offline` and `reachable` arrive as two independent booleans, and the
- * contradictory pair is exactly what the broken wiring handed it.
+ * A device that says it is off the network no longer reads as reachable, which
+ * is half of this fix. The two evidence helpers are still not exclusive
+ * (Issue #4962): while the WebSocket stays connected and an HTTP request fails,
+ * the server is measured down *and* confirmed reachable, so the composition can
+ * hand the hook the contradictory pair and a message can be parked under it.
+ * `offline` and `reachable` arrive as two independent booleans, and that pair is
+ * exactly what the broken wiring handed it.
  *
  * What is pinned here is that the hook does not *depend* on the composition
  * getting it right. A parked message is a standing debt, and it is discharged
