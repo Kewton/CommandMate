@@ -652,6 +652,14 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
   if (!predicate()) throw new Error('condition not reached');
 }
 
+function closeRunningTask(ctx: WorldContext, status: 'succeeded'): void {
+  const row = ctx.db
+    .prepare(`SELECT id FROM tasks WHERE worktree_id = ? AND status = 'running' ORDER BY created_at DESC LIMIT 1`)
+    .get(WT) as { id: string } | undefined;
+  if (!row) throw new Error('no running task to close');
+  updateTaskStatus(ctx.db, row.id, status);
+}
+
 async function runSimpleCase(material: CrossMaterial): Promise<Observation> {
   return withWorld(async (ctx) => {
     for (const task of material.tasks) ctx.placeTask(task);
@@ -731,6 +739,28 @@ async function runNamedCase(row: NamedRow): Promise<Observation> {
     let flightPromise: Promise<void> | null = null;
     let duringFlightStarted = false;
 
+    if (row.kind === 'role-flight-finishes-stopped') {
+      let readyResolve!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        readyResolve = resolve;
+      });
+      let release!: () => void;
+      flightPromise = runSessionLaunch(
+        targetSession,
+        toolName,
+        async () => {
+          readyResolve();
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        },
+        { cliToolId: row.target.cliToolId as CLIToolType },
+      );
+      await ready;
+      const releaseFn = () => release();
+      releaseFlight = releaseFn;
+      ctx.releases.push(releaseFn);
+    }
     if (row.kind === 'role-flight-finishes-running') {
       let readyResolve!: () => void;
       const ready = new Promise<void>((resolve) => {
@@ -772,6 +802,52 @@ async function runNamedCase(row: NamedRow): Promise<Observation> {
       ctx.releases.push(releaseFn);
     }
 
+    if (row.kind === 'no-role-flight-task-closes-stopped') {
+      world.isRunningHook = (session) => {
+        if (session !== targetSession) return undefined;
+        if (!duringFlightStarted) {
+          duringFlightStarted = true;
+          let release!: () => void;
+          flightPromise = runSessionLaunch(
+            session,
+            toolName,
+            () =>
+              new Promise<void>((resolve) => {
+                release = resolve;
+              }),
+            { cliToolId: row.target.cliToolId as CLIToolType },
+          );
+          const releaseFn = () => release();
+          releaseFlight = releaseFn;
+          ctx.releases.push(releaseFn);
+          return false;
+        }
+        return undefined;
+      };
+    }
+    if (row.kind === 'no-role-flight-timeout') {
+      world.isRunningHook = (session) => {
+        if (session !== targetSession) return undefined;
+        if (!duringFlightStarted) {
+          duringFlightStarted = true;
+          let release!: () => void;
+          flightPromise = runSessionLaunch(
+            session,
+            toolName,
+            () =>
+              new Promise<void>((resolve) => {
+                release = resolve;
+              }),
+            { cliToolId: row.target.cliToolId as CLIToolType },
+          );
+          const releaseFn = () => release();
+          releaseFlight = releaseFn;
+          ctx.releases.push(releaseFn);
+          return false;
+        }
+        return undefined;
+      };
+    }
     if (row.kind === 'role-task-opens-late') {
       let opened = false;
       world.isRunningHook = (session) => {
@@ -830,6 +906,7 @@ async function runNamedCase(row: NamedRow): Promise<Observation> {
       ask: row.ask === true,
       opencodeNewConversation: row.opencodeNewConversation === true,
     });
+    if (row.kind === 'ask-unreserved-slash-refused') body.content = '/review';
     const before = ctx.takeSnapshot();
     readCount.tasks = 0;
     readCount.baselines = 0;
@@ -837,6 +914,28 @@ async function runNamedCase(row: NamedRow): Promise<Observation> {
     let response: Response | null = null;
     try {
       const responsePromise = postSend(body, row.mark);
+      if (row.kind === 'no-role-flight-task-closes-stopped') {
+        await waitUntil(() => duringFlightStarted);
+        await flushTicks(5);
+        closeRunningTask(ctx, 'succeeded');
+        releaseFlight?.();
+        if (flightPromise) await flightPromise;
+        response = await responsePromise;
+      }
+      if (row.kind === 'no-role-flight-timeout') {
+        await waitUntil(() => duringFlightStarted);
+        await flushTicks(5);
+        await vi.advanceTimersByTimeAsync(getSessionStartingMaxMs('codex') + 1);
+        response = await responsePromise;
+        releaseFlight?.();
+        if (flightPromise) await flightPromise;
+      }
+      if (row.kind === 'role-flight-finishes-stopped') {
+        await flushTicks(5);
+        releaseFlight?.();
+        if (flightPromise) await flightPromise;
+        response = await responsePromise;
+      }
       if (row.kind === 'role-flight-finishes-running') {
         await flushTicks(5);
         if (row.target.finalRunning) world.running.add(targetSession);

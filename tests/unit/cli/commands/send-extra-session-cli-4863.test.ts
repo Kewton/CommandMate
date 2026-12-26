@@ -19,6 +19,7 @@ import * as cliTypes from '../../../../src/cli/types';
 import { createAskCommand } from '../../../../src/cli/commands/ask';
 import { createRespondCommand } from '../../../../src/cli/commands/respond';
 import { createSendCommand } from '../../../../src/cli/commands/send';
+import { handleApiError } from '../../../../src/cli/utils/api-client';
 
 keepOffTheRealServer();
 
@@ -41,7 +42,7 @@ const AGY_RESPONSE = 'hello from fake agy';
 
 const REFUSAL_ERROR =
   `Task ${TASK_ID} is running since ${STARTED_AT} in session ${TASK_SESSION}. `
-  + 'Send to that session with --instance codex-2, or pass --allow-extra-session to start a different session.';
+  + 'Send to that session with --agent codex --instance codex-2, or pass --allow-extra-session to start a different session.';
 const REFUSAL = {
   taskId: TASK_ID,
   status: 'running',
@@ -151,6 +152,8 @@ let agyLogPath = '';
 let server: FakeState;
 let fakeRoleRoster: Array<typeof EXISTING_ROLE_INSTANCE> | null = null;
 let fakeRoleCreateAnswer: SendAnswer | null = null;
+let fakeAutoYesDisarmAnswer: SendAnswer | null = null;
+let fakeNoteCloseAnswer: SendAnswer | null = null;
 let stdoutText = '';
 let stderrText = '';
 let exitCode: number | undefined;
@@ -315,6 +318,15 @@ function createFakeServer(config: { sendAnswer?: SendAnswer; worktreeInstances?:
         created: { instanceId: typeof instance.id === 'string' ? instance.id : '' },
       });
     }
+    if (url.pathname === `/api/worktrees/${WT}/auto-yes` && method === 'POST'
+      && fakeAutoYesDisarmAnswer !== null && body().enabled === false) {
+      return responseOf(
+        fakeAutoYesDisarmAnswer.status,
+        fakeAutoYesDisarmAnswer.body,
+        fakeAutoYesDisarmAnswer.raw,
+        fakeAutoYesDisarmAnswer.contentType
+      );
+    }
     if (url.pathname === `/api/worktrees/${WT}/auto-yes` && method === 'GET') {
       const cliToolId = url.searchParams.get('cliToolId') ?? '';
       const instanceId = url.searchParams.get('instanceId') ?? '';
@@ -349,6 +361,15 @@ function createFakeServer(config: { sendAnswer?: SendAnswer; worktreeInstances?:
     }
     if (method === 'POST' && url.pathname.endsWith('/mem/items')) {
       return responseOf(201, { ok: true, item: { id: ITEM_ID }, replayed: false, warnings: [] });
+    }
+    if (method === 'POST' && url.pathname.includes('/mem/items/') && url.pathname.endsWith('/close')
+      && fakeNoteCloseAnswer !== null) {
+      return responseOf(
+        fakeNoteCloseAnswer.status,
+        fakeNoteCloseAnswer.body,
+        fakeNoteCloseAnswer.raw,
+        fakeNoteCloseAnswer.contentType
+      );
     }
     if (method === 'POST' && url.pathname.includes('/mem/items/') && url.pathname.endsWith('/close')) {
       return responseOf(200, { ok: true, item: { id: ITEM_ID } });
@@ -490,6 +511,8 @@ beforeEach(() => {
   resetCapture();
   fakeRoleRoster = null;
   fakeRoleCreateAnswer = null;
+  fakeAutoYesDisarmAnswer = null;
+  fakeNoteCloseAnswer = null;
   server = createFakeServer();
 
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -1241,5 +1264,112 @@ describe('Issue #4863: help names the allow flag and exit 36', () => {
       return flat.slice(Math.max(0, start - 160), start + 320);
     });
     expect(windows.some((part) => /ignor|no effect|not used|unused/i.test(part) && part.includes('--headless'))).toBe(true);
+  });
+});
+
+describe('Issue #4863: cleanup failures, contract failure, missing relayWithdrawn and handleApiError', () => {
+  const cleanupRequestLines = [
+    'GET /api/capabilities',
+    `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+    `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+    `GET /api/worktrees/${WT}/auto-yes?cliToolId=codex&instanceId=codex`,
+    `POST /api/worktrees/${WT}/auto-yes`,
+    'POST /api/relays',
+    `POST /api/worktrees/${ME}/mem/items`,
+    `POST /api/worktrees/${WT}/send`,
+    `GET /api/worktrees/${WT}/auto-yes?cliToolId=codex&instanceId=codex`,
+    `POST /api/worktrees/${WT}/auto-yes?expectedGrantId=${GRANT_ID}`,
+    `POST /api/worktrees/${ME}/mem/items/${ITEM_ID}/close`,
+  ];
+
+  it('send keeps cleaning up and exits 36 when the Auto-Yes disarm request answers 500 [先に赤]', async () => {
+    fakeAutoYesDisarmAnswer = { status: 500, body: { error: 'boom' } };
+    server = createFakeServer({
+      sendAnswer: { status: 409, body: refusalBody({ relayId: RELAY_ID, relayWithdrawn: true }) },
+    });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex', '--reply-to', 'self', '--note', NOTE, '--auto-yes');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([
+      'Auto-yes enabled.',
+      `Relay registered: ${RELAY_ID}`,
+      `Note kept in mem: ${ITEM_ID}`,
+      REFUSAL_LINE,
+      `Warning: Auto-Yes stays on (the request to turn it off failed). To turn it off: commandmate auto-yes ${WT} --disable --instance codex`,
+    ]);
+    expect(requestLines()).toEqual(cleanupRequestLines);
+  });
+
+  it('send keeps cleaning up and exits 36 when closing the note answers 500 [先に赤]', async () => {
+    fakeNoteCloseAnswer = { status: 500, body: { error: 'boom' } };
+    server = createFakeServer({
+      sendAnswer: { status: 409, body: refusalBody({ relayId: RELAY_ID, relayWithdrawn: true }) },
+    });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex', '--reply-to', 'self', '--note', NOTE, '--auto-yes');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([
+      'Auto-yes enabled.',
+      `Relay registered: ${RELAY_ID}`,
+      `Note kept in mem: ${ITEM_ID}`,
+      REFUSAL_LINE,
+      AUTO_YES_WITHDRAWN,
+      `Warning: could not close the note ${ITEM_ID}; it closes once its relay is withdrawn.`,
+    ]);
+    expect(requestLines()).toEqual(cleanupRequestLines);
+  });
+
+  it('send --contract refused with 36 marks the created task failed once [先に赤]', async () => {
+    server = createFakeServer({ sendAnswer: { status: 409, body: refusalBody() } });
+
+    await runSend(WT, '--contract', CONTRACT_PATH, '--instance', 'codex');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([TASK_ID]);
+    expect(stderr()).toEqual([`Task created: ${TASK_ID}`, REFUSAL_LINE]);
+    expect(requestLines()).toEqual([
+      'GET /api/capabilities',
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+      `POST /api/worktrees/${WT}/tasks`,
+      `POST /api/worktrees/${WT}/send`,
+      `PATCH /api/tasks/${TASK_ID}`,
+    ]);
+    const patches = server.requests.filter((r) => r.method === 'PATCH' && r.path === `/api/tasks/${TASK_ID}`);
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toBe(JSON.stringify({ status: 'failed' }));
+  });
+
+  it('send --reply-to self with no relayWithdrawn in the refusal says nothing about the relay [対照]', async () => {
+    server = createFakeServer({
+      sendAnswer: { status: 409, body: refusalBody({ relayId: RELAY_ID }) },
+    });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex', '--reply-to', 'self');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([`Relay registered: ${RELAY_ID}`, REFUSAL_LINE]);
+    expect(requestLines()).toEqual([
+      'GET /api/capabilities',
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+      'POST /api/relays',
+      `POST /api/worktrees/${WT}/send`,
+    ]);
+    expect(server.requests.some((r) => r.path.includes('/cancel'))).toBe(false);
+  });
+
+  it('handleApiError returns 36 only for EXTRA_SESSION_REFUSED with sendOutcome not_sent [先に赤]', () => {
+    expect(handleApiError(null, 409, { code: 'EXTRA_SESSION_REFUSED', error: 'refused', sendOutcome: 'not_sent' }).exitCode).toBe(36);
+    expect(handleApiError(null, 409, { code: 'EXTRA_SESSION_REFUSED', error: 'refused', sendOutcome: 'unknown' }).exitCode).toBe(99);
+    expect(handleApiError(null, 409, { code: 'EXTRA_SESSION_REFUSED', error: 'refused' }).exitCode).toBe(99);
   });
 });

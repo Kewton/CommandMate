@@ -58,7 +58,7 @@ function extraSessionRefusalBody(refusal: ExtraSessionRefusal): Record<string, u
   return {
     error:
       `Task ${task.id} is ${task.status} since ${startedAt} in session ${sessionName}. `
-      + `Send to that session with --instance ${instanceId}, or pass --allow-extra-session to start a different session.`,
+      + `Send to that session with --agent ${task.cliToolId} --instance ${instanceId}, or pass --allow-extra-session to start a different session.`,
     code: EXTRA_SESSION_REFUSED_CODE,
     sendOutcome: 'not_sent',
     refusal: {
@@ -118,7 +118,9 @@ export function extraSessionNeedsLaunchWait(ctx: ExtraSessionRefusalContext, run
 }
 
 /**
- * Wait once for the launch in flight and read `isRunning` again. The caller
+ * Wait once for the launch in flight and read `isRunning` again. It waits only once
+ * (the spec's decision); another launch that starts while the answer is read is not
+ * waited for, and the pre-typing check (`requireSession`) handles it. The caller
  * decides synchronously in {@link judgeExtraSessionBeforeSend} before the start,
  * and does not await anything in between.
  *

@@ -321,7 +321,9 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 
 作業木に env-clean の基準を持つ契約タスクが開いている（`running` / `waiting_input` / `verifying` / `failed` / `not_started`）とき、そのタスクのセッション以外の、動いていないセッションを `send` / `ask` で起こそうとすると、サーバーは起動も打鍵もせずに 409 `EXTRA_SESSION_REFUSED`（`sendOutcome: not_sent`）で断り、CLI は exit 36 で終わります（`ask --json` は `{ worktreeId, instanceId, cliToolId, sent: false, refusal }` を stdout に出します）。`--contract` 付きの送信、`ask --headless`、`--allow-extra-session` 付きの送信、開いているタスクが無い作業木への送信は今までどおり通ります。
 
-断りの最初の行は `Error [EXTRA_SESSION_REFUSED]: <理由>` です。理由はタスクの ID・状態・始めた日時・そのセッション名と、代わりの宛先（`--instance <id>`）・`--allow-extra-session` を名指しします。そのタスクのセッションへ送るには、理由に書かれた `--instance <id>` で送り直してください。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付けます（`ask --headless` では無視されます）。断りの前に済んだ段の行（`Relay registered:` など）は先に出ます。relay は取り下げ、`--note` の項目は閉じます。Auto-Yes は、この送信が入れたと確かめられた時だけ切り、確かめられない時（`--auto-yes` だけの送信など）は入ったままにして、切る命令を stderr に出します。
+断りの最初の行は `Error [EXTRA_SESSION_REFUSED]: <理由>` です。理由はタスクの ID・状態・始めた日時・そのセッション名と、代わりの宛先（`--agent <道具> --instance <id>`）・`--allow-extra-session` を名指しします。そのタスクのセッションへ送るには、理由に書かれた `--agent <道具> --instance <id>` で送り直してください。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付けます（`ask --headless` では無視されます）。断りの前に済んだ段の行（`Relay registered:` など）は先に出ます。relay は取り下げ、`--note` の項目は閉じます。Auto-Yes は、この送信が入れたと確かめられた時だけ切り、確かめられない時（`--auto-yes` だけの送信など）は入ったままにして、切る命令を stderr に出します。
+
+`--allow-extra-session` を付けて起こしたセッションは、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得ます。
 
 限界:
 
@@ -334,7 +336,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 - 判定の後、起動の途中でタスクが作られた時は断れません。後の検証は落ち得ます
 - 前の開いているタスクや `pending` のタスクのセッションへの送信は通りますが、今のタスクの検証は落ち得ます（env-clean が見逃すのは、検証するタスク 1 つのセッションだけ）
 - 画面・印の無い古い CLI・API を直に打つ script からの起動は断りません
-- `/multi-stage-issue-review`・`/multi-stage-design-review` の台本は、契約のタスクが開いている作業木では exit 36 になり得ます（台本の直しは別の Issue）
+- `/multi-stage-issue-review`・`/multi-stage-design-review`・`/cause-analysis` などの台本は、契約のタスクが開いている作業木では exit 36 になり得ます（台本の直しは別の Issue）
 
 ### Antigravity への送信の柵（Issue #4437）
 
@@ -1335,7 +1337,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う（`--headless` の 33 は申告では外れない。端末か AI のセッションから頼む）。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
 | 35 | **HEADLESS BUSY**（`--headless` だけ）。意味は上の [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード | 上の headless の終了コードに従う |
-| 36 | **EXTRA_SESSION_REFUSED**: 開いている契約タスクのセッションと別の、止まっているセッションへ送ろうとして断られた（409 `EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。何も起動せず、何も打っていない（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)）。`ask --json` は `sent: false` と `refusal` | そのタスクのセッションへ理由の `--instance <id>` で送り直すか、`--allow-extra-session` を付けて送り直す（`--headless` は対象外）。`sendOutcome` が `not_sent` でない 409 は 99 |
+| 36 | **EXTRA_SESSION_REFUSED**: 開いている契約タスクのセッションと別の、止まっているセッションへ送ろうとして断られた（409 `EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。何も起動せず、何も打っていない（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)）。`ask --json` は `sent: false` と `refusal` | そのタスクのセッションへ理由の `--agent <道具> --instance <id>` で送り直すか、`--allow-extra-session` を付けて送り直す（`--headless` は対象外）。`sendOutcome` が `not_sent` でない 409 は 99 |
 | 99 | 予期しないエラー | — |
 | 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない**（`--headless` は `capture` で見えない。上の headless の終了コードに従う） |
 
@@ -3859,7 +3861,7 @@ commandmate roles default codex --repo . --role reviewer
 | 2 | 引数の誤り、保存できない本文、未知または曖昧なロール・リポジトリ、roster に無いインスタンス、対象外のツール |
 | 31 | 競合（何も変更・送信していない）: `name_conflict`、`name_changed`（`edit --name` の間に別の改名が入った）、`version_conflict`（`--if-version`）、`role_in_use`（`--force` なしの `rm`）、`instance_exists`、`roster_changed`（ロールを付けない `instances add` / `remove` / `alias` でも、名簿が変わり続けて保存できないと出ます）。例外: `remove --kill` は停止の後に保存するので、名簿は変わっていなくてもセッションは停止済みのことがあります |
 | 32 | 本文を入力していない: ロールの条件を満たさない（`ROLE_CONDITION_UNMET`）、ロールのために起動を拒否（`ROLE_LAUNCH_REFUSED`、`SESSION_LAUNCH_ROLE_MISMATCH`）。`send` / `ask` |
-| 36 | 本文を入力していない: 開いている契約タスクのセッションと別の、止まっているセッションへ `send` / `ask` で送ろうとした（`EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。そのタスクのセッションへ `--instance` で送るか、`--allow-extra-session` を付ける |
+| 36 | 本文を入力していない: 開いている契約タスクのセッションと別の、止まっているセッションへ `send` / `ask` で送ろうとした（`EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。そのタスクのセッションへ `--agent <道具> --instance <id>` で送るか、`--allow-extra-session` を付ける |
 | 99 | 予期しないエラー |
 
 ---
@@ -4897,7 +4899,7 @@ commandmate ls --token your-token
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
 | 35 | HEADLESS BUSY | `ask --headless` だけ。意味と次の手は [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード |
-| 36 | EXTRA_SESSION_REFUSED | 開いている契約タスクのセッションと別の、止まっているセッションを `send` / `ask` が起動しようとした。何も起動せず、何も打っていない（`sendOutcome: not_sent`）。そのタスクのセッションへ `--instance` で送るか、`--allow-extra-session` を付ける（`ask --headless` は対象外） |
+| 36 | EXTRA_SESSION_REFUSED | 開いている契約タスクのセッションと別の、止まっているセッションを `send` / `ask` が起動しようとした。何も起動せず、何も打っていない（`sendOutcome: not_sent`）。そのタスクのセッションへ `--agent <道具> --instance <id>` で送るか、`--allow-extra-session` を付ける（`ask --headless` は対象外） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト（`ask --headless` は agy を起こす前か実行中か、[headless の ask](#headless-の-ask--headlessissue-4698)） |

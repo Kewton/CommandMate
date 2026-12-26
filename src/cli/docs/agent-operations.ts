@@ -269,7 +269,7 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     36  EXTRA_SESSION_REFUSED  a stopped session other than an open contract task's
                         session was refused (409 EXTRA_SESSION_REFUSED with
                         sendOutcome=not_sent); nothing was started or typed. Send to
-                        that task's session with --instance <id>, or pass
+                        that task's session with --agent <tool> --instance <id>, or pass
                         --allow-extra-session
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply of an ask typed into tmux (not --headless) is read by the ask's own id
@@ -819,8 +819,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   35  HEADLESS BUSY    - ask --headless: see Headless exit codes above (Issue #4698)
   36  EXTRA_SESSION_REFUSED - A stopped session other than an open contract task's session was refused
                          (send, ask: 409 EXTRA_SESSION_REFUSED with sendOutcome=not_sent); nothing started or
-                         typed. Send to that task's session with --instance <id>, or pass --allow-extra-session
-                         (ask --headless ignores it)
+                         typed. Send to that task's session with --agent <tool> --instance <id>, or pass
+                         --allow-extra-session (ask --headless ignores it)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 

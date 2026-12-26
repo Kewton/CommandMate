@@ -248,9 +248,11 @@ tool policy (antigravity, above; nothing typed, do not send it again); 34 the ta
 (the instance's tool, the worktree, OpenCode's dispatch target) changed or could not be
 confirmed while sending and the message was not delivered (sendOutcome=not_sent): read
 the roster again, then send it again. Stopped that way after part of it may have gone in
-(sendOutcome=unknown) is 99: check the pane before resending. 36 refused because an open
-contract task with an env-clean baseline owns this worktree and the destination is a different,
-stopped session (nothing was typed): --allow-extra-session starts a different session anyway.
+(sendOutcome=unknown) is 99: check the pane before resending. 36 refuses only when an open
+contract task with an env-clean baseline owns this worktree and the destination is a stopped
+session other than that task's session (nothing was typed): send to that task's session with
+--agent <tool> --instance <id> (the refusal line names it), or pass --allow-extra-session to
+start a different session anyway.
 
 Whether a failed send went in (Issue #4535) is read from its own answer only: not sent
 on a typed sendOutcome=not_sent, a code the server answers before sending, an auth or IP

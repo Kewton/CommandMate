@@ -256,6 +256,8 @@ precheck のうち全ファイルを走査するガードのテスト（`tests/u
 
 ## send / ask の exit 36
 
-契約のタスクが開いている作業木で、そのタスクのセッションではない止まったセッションを `send` / `ask` が起動しようとすると、何も起動せず、何も打たずに exit 36 で断られる（`Error [EXTRA_SESSION_REFUSED]: …`、409 `EXTRA_SESSION_REFUSED`・`sendOutcome: not_sent`）。断りの理由はタスクの id・状態・始めた日時・そのセッション・代わりの宛先（`--instance <id>`）と `--allow-extra-session` を言う。`ask --headless` は `/send` を打たないので断られない（`--allow-extra-session` は無視される）。`sendOutcome: not_sent` でない 409 は 99。
+契約のタスクが開いている作業木で、そのタスクのセッションではない止まったセッションを `send` / `ask` が起動しようとすると、何も起動せず、何も打たずに exit 36 で断られる（`Error [EXTRA_SESSION_REFUSED]: …`、409 `EXTRA_SESSION_REFUSED`・`sendOutcome: not_sent`）。断りの理由はタスクの id・状態・始めた日時・そのセッション・代わりの宛先（`--agent <道具> --instance <id>`）と `--allow-extra-session` を言う。`ask --headless` は `/send` を打たないので断られない（`--allow-extra-session` は無視される）。`sendOutcome: not_sent` でない 409 は 99。
 
-受けたら: 断りの理由に書かれたタスクのセッションへ `--instance <id>` で送り直す。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付ける（`send` / `ask`。`ask --headless` は対象外）。`--contract` 付きの送信・`--allow-extra-session` 付きの送信・開いているタスクが無い作業木への送信は今までどおり通る。自動化では exit 36 を「送っていない・再送前に宛先を見直す」として扱う。
+受けたら: 断りの理由に書かれたタスクのセッションへ `--agent <道具> --instance <id>` で送り直す。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付ける（`send` / `ask`。`ask --headless` は対象外）。`--contract` 付きの送信・`--allow-extra-session` 付きの送信・開いているタスクが無い作業木への送信は今までどおり通る。自動化では exit 36 を「送っていない・再送前に宛先を見直す」として扱う。
+
+`--allow-extra-session` を付けて起こしたセッションは、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得る。

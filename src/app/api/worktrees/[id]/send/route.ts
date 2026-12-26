@@ -250,6 +250,7 @@ function preflightState(relay: RouteRelayState, ask: RouteAskState): PreflightSe
  * Issue #4437: withdraw a bound relay the tool policy refused the send of. Never throws.
  * Issue #4498: whether it is withdrawn now — this call cancelled it, or it already was
  * cancelled; false for a write that failed, a relay being delivered, or one gone.
+ * Issue #4863: also withdraws a bound relay refused for an extra session.
  */
 function withdrawRefusedRelay(relayId: string): boolean {
   try {

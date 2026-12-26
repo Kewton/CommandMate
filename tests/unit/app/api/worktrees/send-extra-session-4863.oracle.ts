@@ -292,7 +292,7 @@ function refusalError(task: TaskMaterial, sessionName: string, instanceId: strin
   const final = taskFinal(task);
   return (
     `Task ${taskTokenForLabel(task.label)} is ${final.status} since ${taskStartedToken(task)} in session ` +
-    `${sessionName}. Send to that session with --instance ${instanceId}, or pass --allow-extra-session ` +
+    `${sessionName}. Send to that session with --agent ${task.cliToolId} --instance ${instanceId}, or pass --allow-extra-session ` +
     'to start a different session.'
   );
 }
@@ -722,6 +722,16 @@ function tasksRowAdded(task: TaskMaterial): DiffItem {
   });
 }
 
+function taskClosedDiff(task: TaskMaterial, status: 'succeeded'): DiffItem[] {
+  const before = taskFinal(task);
+  const key = JSON.stringify([taskTokenForLabel(task.label)]);
+  return [
+    column('tasks', key, 'finished_at', before.finishedAt, TOKEN.REQ),
+    column('tasks', key, 'status', before.status, status),
+    column('tasks', key, 'updated_at', timeToken(before.updatedAt), TOKEN.REQ),
+  ];
+}
+
 function roleNoneRowAdded(): DiffItem {
   return rowAdded('agent_instance_roles', JSON.stringify([WT, 'codex']), {
     worktree_id: WT,
@@ -829,6 +839,31 @@ export const JUDGEMENT_ROWS: NamedRow[] = [
     tasks: [taskRunningCodex2],
     target: { cliToolId: 'codex', instanceId: null, initialRunning: false, finalRunning: false },
     mark: 'present',
+  },
+  {
+    kind: 'no-role-flight-task-closes-stopped',
+    name: 'no role, the task closes while a launch is in flight and the destination stays stopped: allowed with one start',
+    marker: '[対照]',
+    tasks: [taskRunningCodex2],
+    target: { cliToolId: 'codex', instanceId: null, initialRunning: false, finalRunning: false },
+    mark: 'present',
+  },
+  {
+    kind: 'no-role-flight-timeout',
+    name: 'no role, a launch of the destination is in flight past its budget: 503 SESSION_STARTING, nothing started or sent',
+    marker: '[先に赤]',
+    tasks: [taskRunningCodex2],
+    target: { cliToolId: 'codex', instanceId: null, initialRunning: false },
+    mark: 'present',
+  },
+  {
+    kind: 'role-flight-finishes-stopped',
+    name: 'role send, a launch of the destination is in flight and finishes stopped: refused before the role is saved',
+    marker: '[先に赤]',
+    tasks: [taskRunningCodex2],
+    target: { cliToolId: 'codex', instanceId: null, initialRunning: false },
+    mark: 'present',
+    roleNone: true,
   },
   {
     kind: 'claude-model-flight-finishes-running',
@@ -939,6 +974,24 @@ export const CLEANUP_ROWS: NamedRow[] = [
     ask: true,
   },
   {
+    kind: 'ask-unreserved-tool-unsupported-refused',
+    name: 'an ask without a reservation (tool_unsupported) is marked not sent in the refusal',
+    marker: '[先に赤]',
+    tasks: [taskRunningCodex2],
+    target: { cliToolId: 'opencode', instanceId: null, initialRunning: false },
+    mark: 'present',
+    ask: true,
+  },
+  {
+    kind: 'ask-unreserved-slash-refused',
+    name: 'an ask without a reservation (slash_command) is marked not sent in the refusal',
+    marker: '[先に赤]',
+    tasks: [taskRunningCodex2],
+    target: { cliToolId: 'codex', instanceId: null, initialRunning: false },
+    mark: 'present',
+    ask: true,
+  },
+  {
     kind: 'opencode-new-conversation-refused',
     name: 'OpenCode newConversation keeps the remembered session when the send is refused',
     marker: '[先に赤]',
@@ -999,6 +1052,21 @@ export function expectedNamedObservation(row: NamedRow): Observation {
       return okObservation(row.target);
     case 'no-role-flight-finishes-stopped':
       return refuseObservation(row.tasks[0]);
+    case 'no-role-flight-task-closes-stopped':
+      return okObservation(row.target, { dbDiff: taskClosedDiff(row.tasks[0], 'succeeded') });
+    case 'no-role-flight-timeout':
+      return {
+        status: 503,
+        body: { error: TIMEOUT_ERROR, code: 'SESSION_STARTING', sendOutcome: 'not_sent' },
+        starts: [],
+        sends: [],
+        dbDiff: [],
+        lastSend: { state: 'not-sent', reason: 'session-starting' },
+        rememberedOpencodeSession: null,
+        unmarkedReads: null,
+      };
+    case 'role-flight-finishes-stopped':
+      return refuseObservation(row.tasks[0]);
     case 'claude-model-flight-finishes-running':
       return {
         status: 400,
@@ -1040,6 +1108,18 @@ export function expectedNamedObservation(row: NamedRow): Observation {
         },
         dbDiff: [askRowAdded(true)],
         unmarkedReads: { tasks: 0, baselines: 0 },
+      });
+    case 'ask-unreserved-tool-unsupported-refused':
+      return refuseObservation(row.tasks[0], {
+        bodyExtra: {
+          ask: { id: null, state: 'unavailable', reason: 'tool_unsupported', sendState: 'not_sent' },
+        },
+      });
+    case 'ask-unreserved-slash-refused':
+      return refuseObservation(row.tasks[0], {
+        bodyExtra: {
+          ask: { id: null, state: 'unavailable', reason: 'slash_command', sendState: 'not_sent' },
+        },
       });
     case 'opencode-new-conversation-refused':
       return refuseObservation(row.tasks[0], { remembered: TOKEN.OPENCODE });

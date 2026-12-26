@@ -554,9 +554,11 @@ Exit codes (wait's, unchanged; --async always exits 0 once the relay exists):
        confirmed) and the message was not delivered (sendOutcome=not_sent).
        Read the roster again, then ask again. sendOutcome=unknown is 99:
        check the pane before asking again
-  36   refused because an open contract task's session owns this worktree and
-       nothing was typed; --allow-extra-session starts a different session
-       (ask --headless ignores --allow-extra-session)
+  36   refused only when an open contract task's session owns this worktree and
+       the destination is a stopped session other than that task's session;
+       nothing was typed. Send to that task's session with --agent <tool>
+       --instance <id> (the refusal line names it), or pass --allow-extra-session
+       to start a different session (ask --headless ignores --allow-extra-session)
   124  timed out. Look with \`capture <id> --instance <id> --pane --tail 80\`.
        When the send itself returned past the deadline, the message WAS sent
        (stderr says so); do not send it again
