@@ -1072,6 +1072,7 @@ class TestWorld {
       '  listen();',
       '}',
       'setInterval(() => {}, 1000);',
+      'setTimeout(() => process.exit(0), 60_000);',
     ].join('\n');
     const npmScript = [
       "const { spawn, spawnSync } = require('child_process');",
@@ -1096,6 +1097,7 @@ class TestWorld {
       '  setTimeout(() => process.exit(0), 50);',
       '} else {',
       '  setInterval(() => {}, 1000);',
+      '  setTimeout(() => process.exit(0), 60_000);',
       '}',
     ].join('\n');
     writeFileSync(serverPath, serverScript);
