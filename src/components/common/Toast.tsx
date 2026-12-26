@@ -41,6 +41,11 @@ const DEFAULT_DURATION = 3000;
 export interface AppToastItem extends ToastItem {
   /** Invoked when the body is activated. Absent = a plain, inert toast. */
   onClick?: () => void;
+  /**
+   * Issue #4794: notices with the same `onceKey` replace each other, so the
+   * list holds only the newest one for that key (and its 3 s starts over).
+   */
+  onceKey?: string;
 }
 
 /** Extra behavior for {@link ToastContextValue.showToast}. */
@@ -50,6 +55,12 @@ export interface ShowToastOptions {
    * "<branch> is waiting for you" is only useful if it takes you there.
    */
   onClick?: () => void;
+  /**
+   * Issue #4794: replace an existing toast with the same `onceKey` (also one
+   * still playing its exit animation) in place of adding a second one. Omit to
+   * keep the plain append behavior.
+   */
+  onceKey?: string;
 }
 
 /**
@@ -378,8 +389,12 @@ function useToastState(): ToastContextValue {
         type,
         duration,
         ...(options?.onClick ? { onClick: options.onClick } : {}),
+        ...(options?.onceKey !== undefined ? { onceKey: options.onceKey } : {}),
       };
-      setToasts((prev) => [...prev, newToast]);
+      setToasts((prev) => {
+        if (newToast.onceKey === undefined) return [...prev, newToast];
+        return [...prev.filter((toast) => toast.onceKey !== newToast.onceKey), newToast];
+      });
       return id;
     },
     []
