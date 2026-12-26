@@ -20,9 +20,12 @@ import {
   getCodexActiveDialog,
   getCodexLifecycleDialog,
   readCodexEnterConfirmedCursor,
+  CODEX_GENUINE_PROMPT_LINE,
   CODEX_HOOKS_REVIEW_ANCHORS,
   stripAnsi,
+  type CodexActiveDialog,
 } from '../detection/cli-patterns';
+import { locateCodexTurnRegion } from '../detection/tools/codex/turn-region';
 import { findShellPromptTail } from '../detection/tool-liveness';
 import {
   CODEX_UPDATE_DIALOG_KEYS,
@@ -200,6 +203,50 @@ function isCodexHooksScreen(screen: ReturnType<typeof getCodexLifecycleDialog>):
   return screen === 'hooks-review' || screen === 'hooks-list' || screen === 'hooks-detail' || screen === 'hooks-settled';
 }
 
+/** What one capture shows a launch or a send; the callers read it hooks, ready, dialog. */
+interface CodexEntryScreen {
+  /** Answered on its own, a hooks screen up or not: a launch out of keys for that screen asks this next. */
+  ready: boolean;
+  hooks: CodexHooksScreen | null;
+  dialog: CodexActiveDialog;
+}
+
+/**
+ * Whether the pane ends on codex's composer: a box whose closing rule is
+ * confirmed, with the bottom-most `›` row inside it and not a numbered option.
+ * Inside it, because a hooks list drawn directly under the rule has a `›` row too.
+ */
+function endsOnCodexComposer(raw: string): boolean {
+  const region = locateCodexTurnRegion(raw);
+  if (region === null) return false;
+  const rows = raw.split('\n').map((row) => stripAnsi(row));
+  let glyphRow = rows.length - 1;
+  while (glyphRow >= 0 && !rows[glyphRow].trimStart().startsWith('›')) glyphRow--;
+  if (glyphRow < 0) return false;
+  return glyphRow < region.fenceBottom && CODEX_GENUINE_PROMPT_LINE.test(rows[glyphRow]);
+}
+
+/**
+ * The one reading of the pane behind every key this module chooses (Issue #4918).
+ *
+ * The three readers take everything below the bottom-most `›` row for a possible
+ * dialog, and codex draws its status bar there, thread name included. So a pane
+ * that ends on the composer is ready and has no dialog, whatever the name says.
+ * Any other pane, one without colours or rules included, is left to them.
+ *
+ * @param raw - Pane capture with its ANSI attributes, which the box is confirmed by
+ */
+function readCodexEntryScreen(raw: string): CodexEntryScreen {
+  if (endsOnCodexComposer(raw)) return { ready: true, hooks: null, dialog: null };
+  const output = stripAnsi(raw);
+  const lifecycle = getCodexLifecycleDialog(output);
+  return {
+    ready: isCodexPromptReady(output),
+    hooks: isCodexHooksScreen(lifecycle) ? lifecycle : null,
+    dialog: getCodexActiveDialog(output),
+  };
+}
+
 /**
  * Which screen was last acted on, and how many keys it has cost.
  *
@@ -222,7 +269,7 @@ function newHooksScreenState(): CodexHooksScreenState {
  * Whether the pane is sitting on the hooks review dialog.
  *
  * Position-independent, which is why Issue #2315 stopped branching on it.
- * `waitForReady` now classifies with `getCodexLifecycleDialog`, and the reason
+ * `waitForReady` now classifies with `readCodexEntryScreen`, and the reason
  * is the shape the reported session was found in: screen 1's text stays in
  * scrollback while the pane sits on screen 3, so this predicate answers `true`
  * for a frame whose active screen is a different one, and the key it selected
@@ -449,6 +496,7 @@ export class CodexTool extends BaseCLITool {
         const readMark = instanceInputReadMark();
         const rawOutput = await capturePane(sessionName, 50);
         const output = stripAnsi(rawOutput);
+        const entryScreen = readCodexEntryScreen(rawOutput);
 
         // Issue #2315: the hooks screens are judged BEFORE readiness, and the
         // order is load-bearing. `isCodexPromptReady` answers true for
@@ -456,15 +504,13 @@ export class CodexTool extends BaseCLITool {
         // in — because a genuine composer line IS in the frame; it is simply
         // buried under two review screens that codex painted after it. Ready
         // first would return on that frame and hand `sendMessage` a pane whose
-        // keystrokes go to the review UI. `getCodexLifecycleDialog` cannot make
-        // the opposite mistake: its window starts BELOW the bottom-most prompt
-        // line, so it names a hooks screen only when that screen is what the
-        // pane is actually showing.
-        const lifecycleScreen = getCodexLifecycleDialog(output);
-        if (isCodexHooksScreen(lifecycleScreen)) {
+        // keystrokes go to the review UI. The opposite mistake, a thread name in
+        // the status bar read as a hooks screen, is what `readCodexEntryScreen`
+        // rules out (Issue #4918).
+        if (entryScreen.hooks !== null) {
           const sent = await this.answerCodexHooksScreen(
             sessionName,
-            lifecycleScreen,
+            entryScreen.hooks,
             output,
             hooksScreenState,
             trustHooks,
@@ -480,7 +526,7 @@ export class CodexTool extends BaseCLITool {
         // Issue #892: isCodexPromptReady() is position-based -- a genuine "› " line
         // below stale dialog scrollback IS ready, while an active dialog (option
         // line "› 1." as the bottom element) is not.
-        if (isCodexPromptReady(output)) {
+        if (entryScreen.ready) {
           logger.info('codex-prompt-detected');
           return;
         }
@@ -556,7 +602,7 @@ export class CodexTool extends BaseCLITool {
         // Issue #892: classify the bottom-most ACTIVE dialog by position. A dialog
         // whose text is only residual scrollback above a genuine prompt returns
         // null here, so no stray key is sent after it has been dismissed.
-        const activeDialog = getCodexActiveDialog(output);
+        const activeDialog = entryScreen.dialog;
 
         // Handle update notification BEFORE trust dialog check.
         // Update notification shows: › 1. Update now / 2. Skip / 3. Skip until next version
@@ -743,8 +789,10 @@ export class CodexTool extends BaseCLITool {
             sessionName,
             readMark,
             async () => {
-              const again = stripAnsi(await capturePane(sessionName, 50));
-              return getCodexActiveDialog(again) === 'trust' && readCodexEnterConfirmedCursor(again) === 1;
+              const again = await capturePane(sessionName, 50);
+              return (
+                readCodexEntryScreen(again).dialog === 'trust' && readCodexEnterConfirmedCursor(stripAnsi(again)) === 1
+              );
             },
             () => sendSpecialKey(sessionName, 'Enter'),
             { repeatScope: answerSkips }
@@ -793,9 +841,9 @@ export class CodexTool extends BaseCLITool {
    */
   private async isActiveDialogStill(
     sessionName: string,
-    dialog: NonNullable<ReturnType<typeof getCodexActiveDialog>>
+    dialog: NonNullable<CodexActiveDialog>
   ): Promise<boolean> {
-    return getCodexActiveDialog(stripAnsi(await capturePane(sessionName, 50))) === dialog;
+    return readCodexEntryScreen(await capturePane(sessionName, 50)).dialog === dialog;
   }
 
   /**
@@ -834,7 +882,7 @@ export class CodexTool extends BaseCLITool {
    * it and which `getCodexLifecycleDialog` matched to get here.
    *
    * @param sessionName - tmux session name
-   * @param screen - The bottom-most active hooks screen, from `getCodexLifecycleDialog`
+   * @param screen - The bottom-most active hooks screen, from {@link readCodexEntryScreen}
    * @param frame - ANSI-stripped capture that showed `screen`
    * @param state - Per-screen budget, carried across polls by the caller
    * @param trust - Whether trust may be granted, from {@link shouldTrustCodexHooks}
@@ -874,11 +922,11 @@ export class CodexTool extends BaseCLITool {
       sessionName,
       readMark,
       async () => {
-        const again = stripAnsi(await capturePane(sessionName, 50));
+        const again = await capturePane(sessionName, 50);
         // The cursor too: on 0.166.0 the key is chosen from where it stands.
         return (
-          getCodexLifecycleDialog(again) === screen &&
-          readCodexEnterConfirmedCursor(again) === readCodexEnterConfirmedCursor(frame)
+          readCodexEntryScreen(again).hooks === screen &&
+          readCodexEnterConfirmedCursor(stripAnsi(again)) === readCodexEnterConfirmedCursor(frame)
         );
       },
       () => this.sendCodexHooksScreenKey(sessionName, screen, frame, attempt, trust),
@@ -970,7 +1018,7 @@ export class CodexTool extends BaseCLITool {
     /** The hooks screen the last read showed, for the error (Issue #4134). */
     let lastHooksScreen: CodexHooksScreen | null = null;
     /** The dialog the last read showed; a send does not answer these (Issue #4134). */
-    let lastDialog: ReturnType<typeof getCodexActiveDialog> = null;
+    let lastDialog: CodexActiveDialog = null;
 
     while (Date.now() - startTime < CODEX_PROMPT_WAIT_TIMEOUT_MS) {
       try {
@@ -981,10 +1029,10 @@ export class CodexTool extends BaseCLITool {
         // Before readiness, for the reason `waitForReady` gives: a review screen
         // painted OVER a live composer leaves `isCodexPromptReady` true, and
         // returning there types the user's message into the review UI.
-        const screen = getCodexLifecycleDialog(output);
-        lastHooksScreen = isCodexHooksScreen(screen) ? screen : null;
-        lastDialog = getCodexActiveDialog(output);
-        if (isCodexHooksScreen(screen)) {
+        const entryScreen = readCodexEntryScreen(rawOutput);
+        lastHooksScreen = entryScreen.hooks;
+        lastDialog = entryScreen.dialog;
+        if (entryScreen.hooks !== null) {
           if (trustHooks === null) {
             // The pane's own directory, for the same reason `relaunchIfToolExited`
             // asks tmux for it: `sendMessage` is handed a worktree id, not a path,
@@ -992,8 +1040,8 @@ export class CodexTool extends BaseCLITool {
             const worktreePath = await getSessionWorkingDirectory(sessionName);
             trustHooks = worktreePath !== null && shouldTrustCodexHooks(worktreePath);
           }
-          await this.answerCodexHooksScreen(sessionName, screen, output, hooksScreenState, trustHooks, readMark);
-        } else if (isCodexPromptReady(output)) {
+          await this.answerCodexHooksScreen(sessionName, entryScreen.hooks, output, hooksScreenState, trustHooks, readMark);
+        } else if (entryScreen.ready) {
           // Issue #890/#892: position-based guard so a residual update/trust dialog
           // ("› 1. ...") is never mistaken for a ready prompt -- yet a genuine "› "
           // prompt below stale dialog scrollback IS accepted.
