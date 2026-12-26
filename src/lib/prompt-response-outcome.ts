@@ -13,6 +13,11 @@
  *
  * Issue #3331: browser-side Auto-Yes (`useAutoYes`) and Command Code's plan
  * review (`PlanReviewControls`) read their replies here too.
+ *
+ * Issue #4794: the three key-send routes (`/direct-input`, `/special-keys`,
+ * `/interrupt`) share {@link isUnknownDeliveryReply} and
+ * {@link keySendUnknownNotice} here too, so every reader agrees on which
+ * replies leave the delivery unknown.
  */
 
 import type { ToastType } from '@/types/markdown-editor';
@@ -62,6 +67,27 @@ interface PromptResponseReplyBody {
   keysSent?: unknown;
 }
 
+/** True for a JSON object body, false for null, arrays and JSON primitives. */
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Issue #4794: whether a reply says the delivery is unknown — the request may have reached the
+ * pane, so the user must look at the screen before acting again. Takes the status and the parsed
+ * body (`null` when it could not be read):
+ *  - a 409 whose `code` is `SEND_OPERATION_IN_PROGRESS`;
+ *  - a 5xx whose body is not a JSON object (empty, HTML, text, an array, a number, ...);
+ *  - a 500 with `sendOutcome: 'unknown'` and no `code`.
+ * Every other reply is false — 2xx and 4xx (a non-JSON 404 included) never say unknown.
+ */
+export function isUnknownDeliveryReply(status: number, body: unknown): boolean {
+  if (status >= 500 && status <= 599 && !isJsonObject(body)) return true;
+  if (!isJsonObject(body)) return false;
+  if (status === 409 && body.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE) return true;
+  return status === 500 && body.sendOutcome === 'unknown' && body.code === undefined;
+}
+
 /**
  * A reply read once: the outcome, and the body it was read from (an empty
  * object when the body was not a JSON object), for a caller that also shows
@@ -76,7 +102,9 @@ export interface PromptResponseReply {
    * be on the pane. Answering again blindly could type them twice; the user is
    * told to look first ({@link PROMPT_RESPONSE_PARTIAL_NOTICE}). Issue #4684
    * PR2: also a 409 `SEND_OPERATION_IN_PROGRESS` (the press's first request is
-   * still running past the wait). False for every other reply.
+   * still running past the wait). Issue #4794: also an unanswered 500
+   * (`sendOutcome: 'unknown'`, no `code`) and a non-JSON 5xx, read by
+   * {@link isUnknownDeliveryReply}. False for every other reply.
    */
   partial: boolean;
 }
@@ -92,8 +120,7 @@ export interface PromptResponseReply {
  */
 export async function readPromptResponseReply(response: Response): Promise<PromptResponseReply> {
   const parsed: unknown = await response.json().catch(() => null);
-  const body: Record<string, unknown> =
-    typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  const body: Record<string, unknown> = isJsonObject(parsed) ? parsed : {};
   const fields: PromptResponseReplyBody = body;
 
   if (response.ok) {
@@ -102,7 +129,7 @@ export async function readPromptResponseReply(response: Response): Promise<Promp
   const names = fields.code === DECISION_NOT_FOUND || fields.reason === DECISION_NOT_FOUND;
   if (response.status === 404 && names) return { outcome: 'refused', body, partial: false };
   const partial = (fields.reason === ANSWER_INPUT_LOST_REASON && fields.keysSent === true)
-    || (response.status === 409 && fields.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE);
+    || isUnknownDeliveryReply(response.status, parsed);
   return { outcome: 'failed', body, partial };
 }
 
@@ -156,4 +183,36 @@ export function promptResponseNotice(
   partial: boolean,
 ): { messageKey: string; type: ToastType } {
   return outcome === 'failed' && partial ? PROMPT_RESPONSE_PARTIAL_NOTICE : PROMPT_RESPONSE_NOTICES[outcome];
+}
+
+/**
+ * Issue #4794: the notice special keys and interrupt show when a press's delivery is unknown —
+ * the message key and `{target}` under the `worktree` namespace, its level, and the `onceKey`
+ * with which a later notice for the same worktree and target replaces the earlier one.
+ */
+export interface KeySendUnknownNotice {
+  messageKey: 'keySend.mayHaveArrived';
+  messageParams: { target: string };
+  type: 'warning';
+  onceKey: string;
+}
+
+/**
+ * Issue #4794: the one place that builds the unknown-delivery notice for special keys and
+ * interrupt. `target` is `instanceId ?? cliToolId`; `onceKey` carries both the worktree and the
+ * target through `JSON.stringify` so neither half can run into the other, and the two entries for
+ * the same worktree and target share it.
+ */
+export function keySendUnknownNotice(
+  worktreeId: string,
+  cliToolId: string,
+  instanceId?: string,
+): KeySendUnknownNotice {
+  const target = instanceId ?? cliToolId;
+  return {
+    messageKey: 'keySend.mayHaveArrived',
+    messageParams: { target },
+    type: 'warning',
+    onceKey: JSON.stringify(['keySend', worktreeId, target]),
+  };
 }

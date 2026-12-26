@@ -81,7 +81,7 @@ export function DirectInputBar({
 }: DirectInputBarProps) {
   const t = useTranslations('worktree');
   const inputRef = useRef<HTMLInputElement>(null);
-  const { send, error } = useDirectInput(worktreeId, cliToolId, instanceId, onKeysSent);
+  const { send, error, deliveryUnknown } = useDirectInput(worktreeId, cliToolId, instanceId, onKeysSent);
 
   // The mode is useless until the field has the keyboard, and the user asked
   // for it by pressing the toggle — so take focus rather than make them click
@@ -158,7 +158,11 @@ export function DirectInputBar({
       >
         {t('directInput.close')}
       </button>
-      {error ? (
+      {deliveryUnknown ? (
+        <p role="alert" data-testid="direct-input-error" className="w-full text-xs text-danger-foreground">
+          {t('directInput.mayHaveArrived')}
+        </p>
+      ) : error ? (
         <p role="alert" data-testid="direct-input-error" className="w-full text-xs text-danger-foreground">
           {t(error)}
         </p>

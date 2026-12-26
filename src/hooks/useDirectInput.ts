@@ -24,6 +24,11 @@
  * is precisely the stray keystroke #1017/#1494 built their guards against. The
  * user is told (`error`) and types again.
  *
+ * Issue #4794: a failure whose delivery is unknown (an unanswered 500 without
+ * `code`, a non-JSON 5xx, a 409 `SEND_OPERATION_IN_PROGRESS`, or a rejected
+ * fetch) is flagged with `deliveryUnknown` as well as `error`, so the bar asks
+ * the user to check the screen before acting again.
+ *
  * Issue #2176 is the other trap this file has to respect: the refresh timer is
  * held in a ref and cleared on unmount, because the very keys sent here are the
  * ones that dismiss the overlay the bar is mounted under.
@@ -52,6 +57,7 @@ import { NAV_KEY_REFRESH_DELAY_MS } from '@/config/ui-feedback-config';
 import { MAX_DIRECT_INPUT_EVENTS, type DirectInputEvent } from '@/types/direct-input';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage, isHandoffPageOperationRefused } from '@/lib/handoff/page-owner';
+import { isUnknownDeliveryReply } from '@/lib/prompt-response-outcome';
 import { newSendOperationKey } from '@/types/send-operation-key';
 
 /**
@@ -59,7 +65,8 @@ import { newSendOperationKey } from '@/types/send-operation-key';
  * namespace. A key rather than prose so the hook stays renderer-agnostic, and a
  * FIXED one rather than the server's text: the status code and the body are
  * operator detail, and the only thing the user can act on is "it did not go
- * through — look at the session and try again".
+ * through — look at the session and try again". Issue #4794: when
+ * `deliveryUnknown` is true the bar shows `directInput.mayHaveArrived` instead.
  */
 export const DIRECT_INPUT_ERROR_KEY = 'directInput.error';
 
@@ -68,6 +75,13 @@ export interface UseDirectInputResult {
   send: (events: readonly DirectInputEvent[]) => void;
   /** {@link DIRECT_INPUT_ERROR_KEY} while the last send failed, else `null`. */
   error: string | null;
+  /**
+   * Issue #4794: true when the last send failed with the delivery unknown (an
+   * unanswered 500 without `code`, a non-JSON 5xx, a 409
+   * `SEND_OPERATION_IN_PROGRESS`, or a rejected fetch). Cleared together with
+   * `error` on the next send.
+   */
+  deliveryUnknown: boolean;
   /**
    * Queue these events like `send`, and resolve with whether the request(s)
    * carrying them succeeded (Issue #2799). `false` also when they were thrown
@@ -78,6 +92,9 @@ export interface UseDirectInputResult {
   /** True only while a `sendAndWait` call is waiting for its verdict (Issue #2799). */
   isSending: boolean;
 }
+
+/** The failure state a send leaves: none, an ordinary failure, or delivery unknown (Issue #4794). */
+type DirectInputFailure = 'none' | 'failed' | 'unknown';
 
 /**
  * One `sendAndWait` call's share of the queue (Issue #2799): how many of its
@@ -105,7 +122,10 @@ export function useDirectInput(
 ): UseDirectInputResult {
   // Issue #4345 1c 再指示 1: the worktree page's registration holder (none outside a worktree page).
   const handoffOwner = useHandoffPageOwner();
-  const [error, setError] = useState<string | null>(null);
+  // Issue #4794: one failure state, so `error` and `deliveryUnknown` clear together (J7).
+  const [failure, setFailure] = useState<DirectInputFailure>('none');
+  const error = failure === 'none' ? null : DIRECT_INPUT_ERROR_KEY;
+  const deliveryUnknown = failure === 'unknown';
   const [isSending, setIsSending] = useState(false);
 
   const queueRef = useRef<QueuedEvent[]>([]);
@@ -169,13 +189,27 @@ export function useDirectInput(
       };
 
       // Issue #4345 1c 再指示 1: the 401 reaches the gateway before the status is folded.
+      // Issue #4794: only a fetch rejection (nothing came back) is "delivery unknown"; a reply that
+      // came back is read once and judged by the shared predicate before the failure is reported.
+      let responseReceived = false;
+      let failureUnknown: boolean | null = null;
       fetchForHandoffPage(handoffOwner, `/api/worktrees/${encodeURIComponent(worktreeId)}/direct-input`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-        .then((res) => {
-          if (!res.ok) throw new Error(`direct-input responded ${res.status}`);
+        .then(async (res) => {
+          responseReceived = true;
+          if (!res.ok) {
+            let parsed: unknown = null;
+            try {
+              parsed = await res.json();
+            } catch {
+              parsed = null;
+            }
+            failureUnknown = isUnknownDeliveryReply(res.status, parsed);
+            throw new Error(`direct-input responded ${res.status}`);
+          }
           inFlightRef.current = false;
           // Issue #2799: a `sendAndWait` call succeeds once its LAST event has
           // landed — it may have been split across two requests by the cap.
@@ -211,7 +245,9 @@ export function useDirectInput(
           if (!mountedRef.current) return;
           // Issue #4345 1c 再指示 2 (K1): not sent (the page's gate refused it) — not a failure to tell.
           if (isHandoffPageOperationRefused(err)) return;
-          setError(DIRECT_INPUT_ERROR_KEY);
+          // Issue #4794: no reply at all is unknown; a reply that failed is unknown only when the
+          // shared reading of its status and body said so (a throw after a 2xx is a plain failure).
+          setFailure(!responseReceived || failureUnknown === true ? 'unknown' : 'failed');
         });
     };
 
@@ -221,9 +257,9 @@ export function useDirectInput(
   const send = useCallback(
     (events: readonly DirectInputEvent[]) => {
       if (events.length === 0) return;
-      // The next attempt clears the last failure. `null` when already `null` is
+      // The next attempt clears the last failure. `'none'` when already `'none'` is
       // a bail-out in React, so this costs no render on the common path.
-      setError(null);
+      setFailure('none');
       for (const event of events) queueRef.current.push({ event, ticket: null });
       drain();
     },
@@ -233,7 +269,7 @@ export function useDirectInput(
   const sendAndWait = useCallback(
     (events: readonly DirectInputEvent[]): Promise<boolean> => {
       if (events.length === 0) return Promise.resolve(true);
-      setError(null);
+      setFailure('none');
       return new Promise<boolean>((resolve) => {
         const ticket: SendTicket = { remaining: events.length, settled: false, resolve };
         openTicketsRef.current += 1;
@@ -245,5 +281,5 @@ export function useDirectInput(
     [drain],
   );
 
-  return { send, error, sendAndWait, isSending };
+  return { send, error, deliveryUnknown, sendAndWait, isSending };
 }
