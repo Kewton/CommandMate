@@ -61,6 +61,28 @@ const ROLE_SAVED_LINE = 'Note: the role setting stayed saved.';
 const ROSTER_LINE =
   `Note: instance codex-2 stays in the roster. `
   + `To remove it: commandmate instances ${WT} remove codex-2`;
+const EXISTING_ROLE_INSTANCE = {
+  instanceId: 'codex-2',
+  cliToolId: 'codex' as const,
+  alias: 'Codex 2',
+  supported: true,
+  adapterEnabled: true,
+  stored: { state: 'inherit' as const },
+  application: {
+    effectiveNext: {
+      kind: 'none' as const,
+      source: 'instance' as const,
+      cliToolId: 'codex' as const,
+      repositoryId: null,
+      repositoryIds: [],
+      reason: 'no-default' as const,
+      injectionFingerprint: null,
+    },
+    requested: null,
+    launched: null,
+    restartPending: 'unknown' as const,
+  },
+};
 const AUTO_YES_STAYS_ON =
   'Warning: Auto-Yes stays on (this send did not read it first, so it may have been on already). '
   + `To turn it off: commandmate auto-yes ${WT} --disable --instance codex`;
@@ -127,6 +149,8 @@ const CAPABILITIES_HEADERS = { 'content-type': 'application/json', accept: 'appl
 let tempRootDir = '';
 let agyLogPath = '';
 let server: FakeState;
+let fakeRoleRoster: Array<typeof EXISTING_ROLE_INSTANCE> | null = null;
+let fakeRoleCreateAnswer: SendAnswer | null = null;
 let stdoutText = '';
 let stderrText = '';
 let exitCode: number | undefined;
@@ -253,6 +277,23 @@ function createFakeServer(config: { sendAnswer?: SendAnswer; worktreeInstances?:
               ? 'antigravity'
               : instanceId.split('-')[0];
       return responseOf(200, { cliToolId, instanceId, resolvedBy: 'explicit', conflict: null });
+    }
+    if (url.pathname === `/api/worktrees/${WT}/instances/roles` && method === 'GET' && fakeRoleRoster !== null) {
+      return responseOf(200, {
+        success: true,
+        rosterRevision: 'rev-1',
+        rosterSaved: true,
+        instances: fakeRoleRoster,
+        toolDefaults: [],
+      });
+    }
+    if (url.pathname === `/api/worktrees/${WT}/instances/roles` && method === 'POST' && fakeRoleCreateAnswer !== null) {
+      return responseOf(
+        fakeRoleCreateAnswer.status,
+        fakeRoleCreateAnswer.body,
+        fakeRoleCreateAnswer.raw,
+        fakeRoleCreateAnswer.contentType
+      );
     }
     if (url.pathname === `/api/worktrees/${WT}/instances/roles` && method === 'GET') {
       return responseOf(200, {
@@ -447,6 +488,8 @@ beforeEach(() => {
   setStdinTTY(undefined);
 
   resetCapture();
+  fakeRoleRoster = null;
+  fakeRoleCreateAnswer = null;
   server = createFakeServer();
 
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -701,6 +744,79 @@ describe('Issue #4863: the CLI refusal, its exit code and its cleanup', () => {
     ]);
     expect(server.requests.some((r) => r.method === 'DELETE')).toBe(false);
     expect(server.requests.some((r) => r.method === 'PATCH' && r.path === `/api/worktrees/${WT}`)).toBe(false);
+  });
+
+  it('send --register --role with the roster row already there leaves no notice and no write [先に赤]', async () => {
+    fakeRoleRoster = [EXISTING_ROLE_INSTANCE];
+    server = createFakeServer({ sendAnswer: { status: 409, body: refusalBody() } });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex-2', '--agent', 'codex', '--register', '--role', 'reviewer');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([REFUSAL_LINE]);
+    expect(requestLines()).toEqual([
+      'GET /api/capabilities',
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex-2&cliTool=codex`,
+      'GET /api/roles',
+      `GET /api/worktrees/${WT}/instances/roles`,
+      `POST /api/worktrees/${WT}/send`,
+    ]);
+    expect(
+      server.requests.some((r) => r.method === 'POST' && r.path === `/api/worktrees/${WT}/instances/roles`)
+    ).toBe(false);
+  });
+
+  it('send --register --role that loses instance_exists leaves no notice [先に赤]', async () => {
+    fakeRoleCreateAnswer = { status: 409, body: { error: 'instance_exists' } };
+    server = createFakeServer({ sendAnswer: { status: 409, body: refusalBody() } });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex-2', '--agent', 'codex', '--register', '--role', 'reviewer');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(36);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([REFUSAL_LINE]);
+    expect(requestLines()).toEqual([
+      'GET /api/capabilities',
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex-2&cliTool=codex`,
+      'GET /api/roles',
+      `GET /api/worktrees/${WT}/instances/roles`,
+      `POST /api/worktrees/${WT}/instances/roles`,
+      `POST /api/worktrees/${WT}/send`,
+    ]);
+  });
+
+  it('send --role 503 SESSION_STARTING keeps the full role-saved note and exit 99 [対照]', async () => {
+    server = createFakeServer({
+      sendAnswer: {
+        status: 503,
+        body: {
+          error: 'starting',
+          code: 'SESSION_STARTING',
+          sendOutcome: 'not_sent',
+          roleSettings: { saved: true },
+        },
+      },
+    });
+
+    await runSend(WT, MESSAGE, '--instance', 'codex', '--role', 'reviewer');
+
+    expect(runError).toBeNull();
+    expect(exitCode).toBe(99);
+    expect(stdout()).toEqual([]);
+    expect(stderr()).toEqual([
+      'Note: The role setting stayed saved, so after a restart the message can be sent again without --role.',
+      NOT_SENT_NOTE,
+      'Error: Server error: starting',
+    ]);
+    expect(requestLines()).toEqual([
+      'GET /api/capabilities',
+      `GET /api/worktrees/${WT}/resolve-target?instance=codex`,
+      'GET /api/roles',
+      `POST /api/worktrees/${WT}/send`,
+    ]);
   });
 });
 

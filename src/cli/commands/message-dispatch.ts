@@ -7,10 +7,11 @@
  * modules' internals; what differs per command is passed in as arguments.
  */
 
-import { ExitCode, SendTargetExitCode } from '../types';
+import { ExitCode, ExtraSessionExitCode, SendTargetExitCode } from '../types';
 import { isCliToolId } from '../config/cli-tool-ids';
 import type { ChatMessage, RelayGetResponse } from '../types/api-responses';
 import { ApiClient, ApiError, type WireAnswer } from '../utils/api-client';
+import { EXTRA_SESSION_REFUSED_ERROR_CODE } from '../utils/api-client-errors';
 import { flushClientWarnings, isToolPolicyDenied } from '../utils/tool-policy-failure';
 import {
   applyRelayLookup,
@@ -38,6 +39,9 @@ import {
  * tmux/detection graph in for one string.
  */
 export const PROMPT_WAITING_CODE = 'PROMPT_WAITING';
+
+/** Issue #4863: the request header that marks a `/send` for the extra-session check. */
+const EXTRA_SESSION_MARK_HEADER = 'x-commandmate-refuse-extra-session';
 
 export interface RegisterRelayForMessageInput {
   worktreeId: string;
@@ -112,6 +116,37 @@ export interface PostMessageOptions {
   promptWaitingFallback: string;
   /** The resolved target the send addressed; the hints name it (Issue #3982). */
   target: CommandTarget;
+  /** Issue #4863: omit the extra-session mark header (`--allow-extra-session`). */
+  allowExtraSession?: boolean;
+  /** Issue #4863: the roster row left behind by `--register --role`, reported after the role line. */
+  extraSessionRosterNotice?: string;
+}
+
+/** Issue #4863: the server's error text, as the refusal line and JSON use it. */
+function serverErrorText(error: ApiError): string {
+  const text = error.payload?.error;
+  return typeof text === 'string' ? text : error.message;
+}
+
+/** Issue #4863: the `ask --json` refusal object. */
+export function extraSessionRefusalJson(
+  error: ApiError,
+  worktreeId: string,
+  target: { instanceId?: string | null; cliToolId?: string | null }
+): Record<string, unknown> {
+  const refusal = error.payload?.refusal;
+  const details = refusal && typeof refusal === 'object' && !Array.isArray(refusal) ? refusal : {};
+  return {
+    worktreeId,
+    instanceId: target.instanceId ?? null,
+    cliToolId: target.cliToolId ?? null,
+    sent: false,
+    refusal: {
+      code: EXTRA_SESSION_REFUSED_ERROR_CODE,
+      message: serverErrorText(error),
+      ...details,
+    },
+  };
 }
 
 /**
@@ -273,7 +308,12 @@ export async function postMessage(
   const body = relay?.bound ? { ...sendBody, relayId: relay.id } : sendBody;
   let answered: PostedAnswer;
   try {
-    answered = await postOnce(client, `/api/worktrees/${worktreeId}/send`, body);
+    answered = await postOnce(
+      client,
+      `/api/worktrees/${worktreeId}/send`,
+      body,
+      options.allowExtraSession !== true
+    );
   } catch (error) {
     // No 2xx came: what the request threw is the failure (a refused connection is the one not_sent).
     const settled = await failSend(client, worktreeId, options, error, await resolveBoundSendOutcome(client, relay, classifyFailure(error)));
@@ -302,14 +342,20 @@ interface PostedAnswer {
  * POST once (never resent; redirects are followed by `fetch`, design C2). A 2xx whose
  * body does not parse is still that 2xx (design S4): it comes back with no body.
  */
-async function postOnce(client: ApiClient, path: string, body: Record<string, unknown>): Promise<PostedAnswer> {
+async function postOnce(
+  client: ApiClient,
+  path: string,
+  body: Record<string, unknown>,
+  markExtraSession: boolean
+): Promise<PostedAnswer> {
   let wire: WireAnswer | undefined;
+  const onAnswer = (answer: WireAnswer): void => {
+    wire = answer;
+  };
   try {
-    const sent = await client.post<ChatMessage | undefined>(path, body, {
-      onAnswer: (answer) => {
-        wire = answer;
-      },
-    });
+    const sent = await client.post<ChatMessage | undefined>(path, body, markExtraSession
+      ? { headers: { [EXTRA_SESSION_MARK_HEADER]: '1' }, onAnswer }
+      : { onAnswer });
     return { sent, wire };
   } catch (error) {
     if (wire !== undefined) return { sent: undefined, wire };
@@ -335,8 +381,19 @@ async function failSend(
     return { worktreeId, role: 'user', content: '', sendOutcome: 'sent' };
   }
   const error = exitOnlyAsProven(failure, reading);
+  const extraRefusalError =
+    error instanceof ApiError && error.exitCode === ExtraSessionExitCode.REFUSED ? error : null;
+  if (extraRefusalError) {
+    // Issue #4863: the refusal line is stderr's first line of this refusal, before any cleanup.
+    console.error(`Error [${EXTRA_SESSION_REFUSED_ERROR_CODE}]: ${serverErrorText(extraRefusalError)}`);
+  }
   if (options.onFailure) {
-    await options.onFailure(error, { fact: reading.fact, row: reading.row, relayOwned: reading.relayOwned });
+    try {
+      await options.onFailure(error, { fact: reading.fact, row: reading.row, relayOwned: reading.relayOwned });
+    } catch (cleanupError) {
+      // Issue #4863: a cleanup failure must not skip the remaining refusal reporting or exit 36.
+      if (!extraRefusalError) throw cleanupError;
+    }
   }
   // Issue #4437 (I7d): past the refusal that had to be the first line; the notes that
   // follow come after the client's warnings, as the command's own failure line does.
@@ -344,8 +401,17 @@ async function failSend(
   const undo = undoesFailedSend(reading);
   // A relay whose message never arrived can never be answered; leaving
   // it open would have the requester waiting 24h for a turn that was
-  // never started.
-  if (relayId && undo) {
+  // never started. Issue #4863: the server withdrew a relay refused for extra
+  // sessions; the CLI sends no cancel and only warns when that was unconfirmed.
+  if (extraRefusalError) {
+    const extraRelayId = relayId ?? extraRefusalError.payload?.relayId;
+    if (extraRelayId !== undefined && extraRefusalError.payload?.relayWithdrawn === false) {
+      console.error(
+        `Warning: could not confirm that relay ${extraRelayId} was withdrawn. `
+        + `Check it with: commandmate relays --id ${extraRelayId}`
+      );
+    }
+  } else if (relayId && undo) {
     await cancelRelayQuietly(client, relayId);
   } else if (relayId) {
     // Issue #3992: the relay notice carries the "look before resending" hint.
@@ -357,7 +423,12 @@ async function failSend(
   // Issue #4116: a refusal with no role code of its own (a 400, a 503, a 500), after
   // the role was saved. One with a role code says so in its own sentence.
   if (roleSettingSavedBy(error) && roleFailureFromApi(error) === null) {
-    console.error(`Note: ${ROLE_STAYED_SAVED}`);
+    console.error(extraRefusalError ? 'Note: the role setting stayed saved.' : `Note: ${ROLE_STAYED_SAVED}`);
+  }
+  if (extraRefusalError) {
+    if (options.extraSessionRosterNotice) console.error(options.extraSessionRosterNotice);
+    if (error !== failure) throw error;
+    return null;
   }
   // Issue #3992 / #4535: whether it may be sent again, as the answer proves — not on
   // PROMPT_WAITING, whose own line says to answer the prompt first, not when the
@@ -414,6 +485,11 @@ function resendNoteFor(
  * it (not served as JSON, an ask state that disagrees) is the 99 it would be otherwise.
  */
 function exitOnlyAsProven(error: unknown, reading: SendReading): unknown {
-  if (!(error instanceof ApiError) || error.exitCode !== SendTargetExitCode.CHANGED || reading.row === 'N2') return error;
+  if (!(error instanceof ApiError)) return error;
+  if (error.exitCode === ExtraSessionExitCode.REFUSED) {
+    if (reading.row === 'N1') return error;
+    return new ApiError(error.message, ExitCode.UNEXPECTED_ERROR, error.statusCode, error.payload, error.transportError, error.answer);
+  }
+  if (error.exitCode !== SendTargetExitCode.CHANGED || reading.row === 'N2') return error;
   return new ApiError(error.message, ExitCode.UNEXPECTED_ERROR, error.statusCode, error.payload, error.transportError, error.answer);
 }

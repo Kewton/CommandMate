@@ -74,6 +74,11 @@ export type SendAttemptReason =
    */
   | 'opencode-v2-model-unconfirmed'
   /**
+   * `not-sent`: an open contract task with an env-clean baseline owns this
+   * worktree and the destination was a different, stopped session (#4863).
+   */
+  | 'extra-session-refused'
+  /**
    * `not-sent`: a `--model` launch of OpenCode V2 could not open its TUI on a
    * conversation the server created with that model (the model was not listed
    * in time, the one `POST /api/session` failed or answered another model or an
