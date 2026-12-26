@@ -182,8 +182,8 @@ async function executeTimer(timerId: string): Promise<void> {
 
     if (!result.ok) {
       // [Issue #4534] PR-B: the fence's refusal, classified. The target changed:
-      // the reason carries `[target_changed]` ahead of the stage (C6); a delivery
-      // unknown marker, when present, stays at the very head (Issue #4732).
+      // the reason carries `[target_changed]` in place of the stage (C6); the
+      // delivery-unknown marker, when present, goes before it (Issue #4732).
       const fence = 'fence' in result ? result.fence : undefined;
       reportSendFenceOutcome('timer', fence);
       // [Issue #1107] Persist the failure reason so the detail modal can show
