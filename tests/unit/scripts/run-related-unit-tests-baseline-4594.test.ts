@@ -57,8 +57,14 @@ const BASELINE_REL = path.join('scripts', 'related-durations-baseline.json');
 const FIXTURE = path.join(REPO_ROOT, 'tests/fixtures/related-split-4594/c1-durations.json');
 /** The fixed cost of one file in a group (setup, import, environment), measured on C1. */
 const PER_FILE_MS = 360;
-/** 15 minutes less a margin. */
+/** 15 minutes less a margin, for the 4 groups of #4594. */
 const LIMIT_MS = 800_000;
+/**
+ * The same for the 8 groups of #4963. On this fixture the longest of 8 is 347 s
+ * with the baseline, 492 s once the heaviest 10% of it is lost and 577 s with
+ * none, so 800 s would not notice a broken baseline: 400 s does.
+ */
+const LIMIT_8_GROUPS_MS = 400_000;
 
 function readBaseline(root: string): Baseline {
   if (typeof api.readBaselineDurations !== 'function') return { status: 'absent', durations: new Map() };
@@ -97,12 +103,26 @@ describe('Issue #4594 T1: no record at all — the C1 set splits under 15 minute
     expect(files.length).toBe(1430);
     const baseline = readBaseline(REPO_ROOT);
     const merged = api.mergeDurations(files, new Map(), [], baseline.durations);
-    const plan = api.splitLpt(files, merged.durations, api.MAX_GROUPS);
+    const plan = api.splitLpt(files, merged.durations, 4);
     expect(plan.groups.length).toBe(4);
     // I3: the same files, each once.
     expect(plan.groups.flat().sort()).toEqual(files);
     const loads = trueLoads(plan.groups, real);
     expect(Math.max(...loads), `true loads (ms): ${loads.map(Math.round).join('/')}`).toBeLessThanOrEqual(LIMIT_MS);
+  });
+
+  it('#4963: the same set in the 8 groups main uses: the longest is 400 s or less, and over it without the baseline', () => {
+    const real = truth();
+    const files = [...real.keys()].sort();
+    const longest = (baseline: Durations): number => {
+      const plan = api.splitLpt(files, api.mergeDurations(files, new Map(), [], baseline).durations, api.MAX_GROUPS);
+      expect(plan.groups.length).toBe(8);
+      expect(plan.groups.flat().sort()).toEqual(files);
+      return Math.max(...trueLoads(plan.groups, real));
+    };
+    expect(longest(readBaseline(REPO_ROOT).durations)).toBeLessThanOrEqual(LIMIT_8_GROUPS_MS);
+    // The limit discriminates: the split #4594 fixed is over it.
+    expect(longest(new Map())).toBeGreaterThan(LIMIT_8_GROUPS_MS);
   });
 });
 
