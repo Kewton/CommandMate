@@ -9,7 +9,7 @@
  *    before the fix: the footers of four rows or more that are footer rows throughout.
  *  - the state side (status, reason, dialog, interrupted, turn active) answers as
  *    Issue #4839 PR-3 reads the confirmed box. This table moved with PR-3.
- *  - who asks for the box: `tools/codex/live-region.ts` and `turn-region.ts`.
+ *  - who asks for the box: `submit-composer-read.ts`, `composer-text.ts`, `turn-region.ts`.
  *
  * @vitest-environment node
  */

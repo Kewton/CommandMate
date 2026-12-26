@@ -120,6 +120,30 @@ function quoteWithYesNo(raw: string): string {
   return changed.join('\n');
 }
 
+/** `05-idle-after-turn` with a 45-row draft whose 43rd row is `Continue? (y/n)`. */
+function longDraftWithYesNo(raw: string): string {
+  const rows = raw.split('\n');
+  const placeholder = rows.findIndex((row) => row.includes('Ask Codex to do anything'));
+  expect(placeholder).toBeGreaterThan(0);
+  const original = rows[placeholder];
+  const dimAt = original.indexOf('\x1b[2mAsk Codex to do anything');
+  expect(dimAt).toBeGreaterThan(0);
+  const glyphPrefix = original.slice(0, dimAt);
+  const draft = Array.from({ length: 45 }, (_, index) => {
+    const line = index + 1;
+    if (line === 1) return `${glyphPrefix}first draft line`;
+    if (line === 43) return '  Continue? (y/n)';
+    return `  draft line ${line}`;
+  });
+  expect(draft).toHaveLength(45);
+  expect(draft[42]).toBe('  Continue? (y/n)');
+  expect(draft.filter((row) => row.includes('(y/n)'))).toHaveLength(1);
+  expect(draft.slice(1).every((row) => row.startsWith('  '))).toBe(true);
+  const changed = [...rows.slice(0, placeholder), ...draft, ...rows.slice(placeholder + 1)];
+  expect(changed.length).toBe(rows.length - 1 + 45);
+  return changed.join('\n');
+}
+
 function postPromptSubmit(): void {
   recordAgentEvent(WT, 'codex', 'codex', {
     event: 'user_prompt_submit',
@@ -324,6 +348,13 @@ describe('[#4839] E: Auto-Yes leaves a (y/n) under the confirmed box alone', () 
   it.each(['default', 'legacy'] as const)('quoted continue? (y/n) above the box (%s gate): no answer sent', async (gate) => {
     useGate(gate);
     const raw = quoteWithYesNo(footerCapture('05-idle-after-turn'));
+    expect(await autoYesTick(raw)).toBe('no_prompt');
+    expect(sendPromptAnswer).toHaveBeenCalledTimes(0);
+  });
+
+  it.each(['default', 'legacy'] as const)('45-line draft with Continue? (y/n) on line 43 (%s gate): no answer sent', async (gate) => {
+    useGate(gate);
+    const raw = longDraftWithYesNo(footerCapture('05-idle-after-turn'));
     expect(await autoYesTick(raw)).toBe('no_prompt');
     expect(sendPromptAnswer).toHaveBeenCalledTimes(0);
   });

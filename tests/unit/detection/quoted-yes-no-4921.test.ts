@@ -603,6 +603,10 @@ describe('[#4921] the routes', () => {
     it('two rows: prompt-response refuses it as gone', async () => {
       expect(await answerOver('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(refusedAnswer);
     });
+
+    it('a status-bar-shaped first draft row with (y/n) below it refuses as gone', async () => {
+      expect(await answerOver('codex', foldedCodexDraft('compare a · ~/repo\n  continued (y/n)'))).toEqual(refusedAnswer);
+    });
   });
 });
 
@@ -802,6 +806,11 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
     it('codex=legacy, footer folded to four rows: a two-row draft is no prompt', async () => {
       vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
       expect(await tick('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(noPrompt);
+    });
+
+    it('codex=legacy, footer folded to four rows: a status-bar-shaped first draft row is no prompt', async () => {
+      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+      expect(await tick('codex', foldedCodexDraft('compare a · ~/repo\n  continued (y/n)'))).toEqual(noPrompt);
     });
   });
 });

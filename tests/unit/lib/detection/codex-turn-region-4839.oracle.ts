@@ -135,7 +135,7 @@ export const T1_INTERRUPTED_CHANGED = [
   '62-w40-noanim-warn-interrupt',
 ] as const;
 
-/** `composerEndRow - startRow`, by capture; every unlisted capture is 0. */
+/** `composerEndRow - startRow`, by capture; every unlisted capture is 0. Consecutive blank rows count as one. */
 const T1_BOX_DIFF: Record<string, number> = {
   '03-composer-2line': 1,
   '07-idle-2line': 1,
@@ -144,8 +144,9 @@ const T1_BOX_DIFF: Record<string, number> = {
   '15-interrupt-1st-esc': 2,
   '16-interrupt-after-queue': 2,
   '23-w40-interrupt-queue': 2,
-  '12b-working-draft-blank2': 3,
-  '08-paste-small': 4,
+  '54-nobar-typed-both': 2,
+  '12b-working-draft-blank2': 2,
+  '08-paste-small': 3,
 };
 
 export function frameOfT1(name: string): string {
@@ -158,8 +159,7 @@ export function t1Label(value: unknown): string {
     (T1_STATUS_CHANGED as readonly string[]).includes(name) ||
     (T1_INTERRUPTED_CHANGED as readonly string[]).includes(name) ||
     (T1_TURN_ACTIVE_CHANGED as readonly string[]).includes(name);
-  const limit = name === '54-nobar-typed-both' ? '（限界: 3 行の下書きでも箱の差は 0）' : '';
-  return `${red ? '[先に赤]' : '[対照]'} ${name}${limit}`;
+  return `${red ? '[先に赤]' : '[対照]'} ${name}`;
 }
 
 export function expectedT1(row: Record<string, unknown>): T1Reading {
@@ -223,8 +223,8 @@ const W1_RAW_FULL =
 const DIMLESS_WORKING = `${BOLD}${RULE_SGR}•${RESET} Working (3s • esc to interrupt)`;
 const W1_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} ${DIM}Working${RESET} ${DIM}(58s • ${RESET}${BOLD}esc${RESET}${DIM} to interrupt)${RESET}`;
 const DIMLESS_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} Working (57s • esc to interrupt)`;
-const workingRowWithoutDim = (seconds: number): string =>
-  `${BOLD}${RULE_SGR}•${RESET} Working (${seconds}s • esc to interrupt)`;
+const workingRowWithoutDim = (index: number): string =>
+  `${BOLD}${RULE_SGR}•${RESET} Working (57s • esc to interrupt) row ${index}`;
 
 type FooterId = '0 rows' | '1 row' | '3 rows' | '4 rows' | '5 rows';
 
@@ -388,7 +388,10 @@ export function expectedT2(row: Record<string, unknown>): BoxReading {
   const turnRows = t2TurnRows(scene.turn);
   const draftRows = t2DraftRows(scene.draft);
   const startRow = turnRows.length + 1;
-  const endRow = startRow + draftRows.length - 1;
+  const draftLineCount = draftRows.filter(
+    (row, index) => index === 0 || !(row.trim() === '' && draftRows[index - 1].trim() === '')
+  ).length;
+  const endRow = startRow + draftLineCount - 1;
   const isReady = scene.turn === 'E1' || scene.turn === 'E2' || scene.turn === 'E3' || scene.turn === 'E4';
   return {
     status: isReady ? READY : RUNNING,
@@ -402,16 +405,29 @@ export function expectedT2(row: Record<string, unknown>): BoxReading {
   };
 }
 
-export const T2_ALIKE = alikeEntries(
-  T2_SCENES,
-  [
-    'E2|numbered options|1 row',
-    'E2|numbered options|3 rows',
-    'E2|numbered options|4 rows',
-  ],
-  'T2_ALIKE',
-  'the footer rows confirm the box and do not change the reading'
-);
+export const T2_ALIKE = [
+  ...alikeEntries(
+    T2_SCENES,
+    [
+      'E2|numbered options|1 row',
+      'E2|numbered options|3 rows',
+      'E2|numbered options|4 rows',
+    ],
+    'T2_ALIKE',
+    'the footer rows confirm the box and do not change the reading'
+  ),
+  ...alikeEntries(
+    T2_SCENES,
+    [
+      'E2|two blank rows|0 rows',
+      'E2|two blank rows|1 row',
+      'E2|two blank rows|3 rows',
+      'E2|two blank rows|4 rows',
+    ],
+    'T2_ALIKE',
+    'consecutive blank rows count as one, so this four-row draft ends on the same row as the three-row neutral draft'
+  ),
+];
 
 // ---------------------------------------------------------------------------
 // T3 — W1 working-row shapes, positions and the non-working look-alikes
@@ -983,6 +999,55 @@ function buildT5Scenes(): T5Scene[] {
     )
   );
 
+  // E2 reply and look-alikes, plus a coloured confirmation dialog under the box.
+  const liveBullet = `${BOLD}${RULE_SGR}•${RESET}`;
+  scenes.push(
+    t5(
+      'e2-cut-reconnecting',
+      '[先に赤] E2 with a cut live Reconnecting... waiti… row below -> running',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE, `${liveBullet} Reconnecting... waiti…`],
+      running()
+    ),
+    t5(
+      'e2-cut-compacting',
+      '[先に赤] E2 with a cut live Compacting context (1… row below -> running',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE, `${liveBullet} Compacting context (1…`],
+      running()
+    ),
+    t5(
+      'e2-no-reply',
+      '[対照] E2 with Worked for and no reply yet -> running',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE],
+      running()
+    ),
+    t5(
+      'e2-triangle-not-dim',
+      '[対照] E2 with a non-dim ▸ Worked for 3s row -> running',
+      [SENT_ECHO, '▸ Worked for 3s', REPLY_OK],
+      running()
+    ),
+    t5(
+      'e2-row-between',
+      '[対照] E2 with a row between the sent row and ▸ Worked for -> running',
+      [SENT_ECHO, `${DIM}• ${RESET}Ran ls`, WORKED_FOR_TRIANGLE, REPLY_OK],
+      running()
+    ),
+    t5(
+      'e2-other-mark',
+      '[対照] E2 with one non-bullet-space mark as the reply -> running',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE, `${DIM}✗ failed${RESET}`],
+      running()
+    ),
+    t5(
+      'coloured-dialog-under-box',
+      '[対照] coloured confirmation dialog under the closing rule with E1 -> running, turnActive stays false',
+      [E1_LINE],
+      runningWithInactiveTurn(),
+      DEFAULT_DRAFT,
+      [MODEL, `${BOLD}\u001b[36m› 1. Yes, proceed (y)${RESET}`, '  2. No']
+    )
+  );
+
   // Five footer rows.
   scenes.push(
     t5(
@@ -1234,6 +1299,14 @@ export const LOG_FRAMES = {
   ),
 };
 
+export const LOG_THINKING_FRAMES: readonly string[] = ['3s', '4s', '1m 5s'].map((elapsed) =>
+  fullFrame(
+    [`${BOLD}${RULE_SGR}•${RESET} Thinking (${elapsed} • esc to interrupt)`],
+    DEFAULT_DRAFT,
+    DEFAULT_FOOTER
+  )
+);
+
 export function logCapFrame(index: number): string {
-  return fullFrame([workingRowWithoutDim(100 + index)], DEFAULT_DRAFT, DEFAULT_FOOTER);
+  return fullFrame([workingRowWithoutDim(index)], DEFAULT_DRAFT, DEFAULT_FOOTER);
 }

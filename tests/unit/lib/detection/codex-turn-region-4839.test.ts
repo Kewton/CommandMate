@@ -54,6 +54,7 @@ import {
 import { screenShowsAbandonedHookTurn } from '@/lib/detection/turn-abandoned';
 import {
   LOG_FRAMES,
+  LOG_THINKING_FRAMES,
   T1_CAPTURES,
   T1_INTERRUPTED_CHANGED,
   T1_STATUS_CHANGED,
@@ -152,6 +153,27 @@ function readT6(raw: string): T6Reading {
     turnActive: isCodexTurnActive(rows, 20),
     dialog: getCodexActiveDialog(normalized),
     lifecycle: getCodexLifecycleDialog(normalized),
+  };
+}
+
+function readTurnBox(raw: string) {
+  const status = detectSessionStatus(raw, 'codex');
+  const normalized = normalizeFrame(raw, 'codex');
+  const rows = raw.trimEnd().split('\n');
+  return {
+    status: `${status.status}/${status.reason}`,
+    turnActive: isCodexTurnActive(rows, 20),
+    interrupted: screenShowsAbandonedHookTurn('codex', raw),
+    startRow: normalized.liveRegion.startRow,
+    composerEndRow: normalized.liveRegion.composerEndRow ?? null,
+  };
+}
+
+function readBoxRows(raw: string) {
+  const normalized = normalizeFrame(raw, 'codex');
+  return {
+    startRow: normalized.liveRegion.startRow,
+    composerEndRow: normalized.liveRegion.composerEndRow ?? null,
   };
 }
 
@@ -279,6 +301,74 @@ defineTableTest<T6Reading>({
 });
 
 // ---------------------------------------------------------------------------
+// The confirmed box's head and end, and sequential reads
+// ---------------------------------------------------------------------------
+
+describe('Issue #4839 PR-3: the confirmed box head and end come from the rules', () => {
+  it('hands the head and end in hand-written row numbers', () => {
+    const baseline = T5_SCENES.find((scene) => scene.key === 'e1-baseline') as T5Scene;
+    const baselineRows = baseline.frame.split('\n');
+    expect(baselineRows).toHaveLength(6);
+    const draftPrefix = baselineRows[2].slice(
+      0,
+      baselineRows[2].indexOf('\x1b[2mAsk Codex to do anything')
+    );
+    expect(draftPrefix.length).toBeGreaterThan(0);
+    const threeLineDraft = [
+      ...baselineRows.slice(0, 2),
+      `${draftPrefix}first line`,
+      '  › note to self',
+      '  last line',
+      ...baselineRows.slice(3),
+    ].join('\n');
+    expect(readBoxRows(threeLineDraft)).toEqual({ startRow: 2, composerEndRow: 4 });
+
+    const confirmation = T5_SCENES.find((scene) => scene.key === 'confirmation|› pick') as T5Scene;
+    expect(readBoxRows(confirmation.frame)).toEqual({ startRow: 2, composerEndRow: 2 });
+  });
+});
+
+describe('Issue #4839 PR-3: two screens read in a row keep their own answers', () => {
+  it('reads a capture pair and a single-character pair A, B, A, B', () => {
+    const captureA = {
+      status: 'ready/input_prompt',
+      turnActive: false,
+      interrupted: false,
+      startRow: 16,
+      composerEndRow: 16,
+    };
+    const captureB = {
+      status: 'running/thinking_indicator',
+      turnActive: true,
+      interrupted: false,
+      startRow: 32,
+      composerEndRow: 32,
+    };
+    const captures = [frameOfT1('05-idle-after-turn'), frameOfT1('11-working-early')];
+    const captureExpected = [captureA, captureB, captureA, captureB];
+    const captureOrder = [captures[0], captures[1], captures[0], captures[1]];
+    for (const [index, raw] of captureOrder.entries()) {
+      expect(readTurnBox(raw), `capture read ${index + 1}`).toEqual(captureExpected[index]);
+    }
+
+    const baseline = (T5_SCENES.find((scene) => scene.key === 'e1-baseline') as T5Scene).frame;
+    const lower = baseline.replace('Worked for', 'worked for');
+    expect(lower).not.toBe(baseline);
+    expect([...lower].filter((char, index) => char !== baseline[index])).toHaveLength(1);
+    const e1Expected = [
+      { status: 'ready/input_prompt', turnActive: false, interrupted: false, startRow: 2, composerEndRow: 2 },
+      { status: 'running/thinking_indicator', turnActive: true, interrupted: false, startRow: 2, composerEndRow: 2 },
+      { status: 'ready/input_prompt', turnActive: false, interrupted: false, startRow: 2, composerEndRow: 2 },
+      { status: 'running/thinking_indicator', turnActive: true, interrupted: false, startRow: 2, composerEndRow: 2 },
+    ];
+    const e1Order = [baseline, lower, baseline, lower];
+    for (const [index, raw] of e1Order.entries()) {
+      expect(readTurnBox(raw), `single-character read ${index + 1}`).toEqual(e1Expected[index]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Structure: one place looks for the box
 // ---------------------------------------------------------------------------
 
@@ -391,6 +481,12 @@ describe('Issue #4839 PR-3: a working-shaped row without dim is logged once', ()
     } finally {
       consoleLog.mockRestore();
     }
+  });
+
+  it('logs once across the elapsed seconds of a non-dim Thinking row', () => {
+    for (const frame of LOG_THINKING_FRAMES) detectSessionStatus(frame, 'codex');
+    const warns = loggerMock.warn.mock.calls.filter((call) => call[0] === WORKING_ROW_LOG);
+    expect(warns).toHaveLength(1);
   });
 
   it('bounds the remembered lines', () => {
