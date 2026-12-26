@@ -17,8 +17,10 @@ import React, { memo, useState, useCallback, useRef } from 'react';
 import { useTranslations } from 'next-intl';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { Spinner } from '@/components/ui/Spinner';
+import { useToast } from '@/components/common/Toast';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage, isHandoffPageOperationRefused } from '@/lib/handoff/page-owner';
+import { isUnknownDeliveryReply, keySendUnknownNotice } from '@/lib/prompt-response-outcome';
 import { newSendOperationKey } from '@/types/send-operation-key';
 
 export interface InterruptButtonProps {
@@ -64,6 +66,7 @@ export const InterruptButton = memo(function InterruptButton({
   onInterrupt,
 }: InterruptButtonProps) {
   const t = useTranslations('worktree');
+  const { showToast } = useToast();
   // Issue #4345 1c 再指示 1: the worktree page's registration holder (none outside a worktree page).
   const handoffOwner = useHandoffPageOwner();
   const [isLoading, setIsLoading] = useState(false);
@@ -78,6 +81,16 @@ export const InterruptButton = memo(function InterruptButton({
     lastClickTimeRef.current = now;
 
     setIsLoading(true);
+    let responseReceived = false;
+    const showUnknownNotice = (): void => {
+      const notice = keySendUnknownNotice(worktreeId, cliToolId, instanceId);
+      showToast(
+        t(notice.messageKey, notice.messageParams),
+        notice.type,
+        undefined,
+        { onceKey: notice.onceKey },
+      );
+    };
     try {
       // Issue #901: include instanceId so interrupt targets only this split's
       // session. The primary instance (`=== cliToolId` or omitted) sends no
@@ -96,10 +109,25 @@ export const InterruptButton = memo(function InterruptButton({
         },
         body: JSON.stringify(body),
       });
+      responseReceived = true;
 
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        console.error('[InterruptButton] Failed to send interrupt:', errorData.error || response.statusText);
+        // Issue #4794: read the body once; an unreadable body is null (never thrown out of here).
+        let parsed: unknown = null;
+        try {
+          parsed = await response.json();
+        } catch {
+          parsed = null;
+        }
+        const errorData: Record<string, unknown> =
+          typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : {};
+        console.error(
+          '[InterruptButton] Failed to send interrupt:',
+          (errorData.error as string | undefined) || response.statusText,
+        );
+        if (isUnknownDeliveryReply(response.status, parsed)) showUnknownNotice();
       } else {
         onInterrupt?.();
       }
@@ -107,10 +135,13 @@ export const InterruptButton = memo(function InterruptButton({
       // Issue #4345 1c 再指示 2 (K1): not sent (the page's gate refused it) — nothing happened.
       if (isHandoffPageOperationRefused(error)) return;
       console.error('[InterruptButton] Error sending interrupt:', error);
+      // Issue #4794: only a rejected fetch (no reply at all) is delivery unknown; an answer was
+      // already received when the reply was handled or `onInterrupt` threw.
+      if (!responseReceived) showUnknownNotice();
     } finally {
       setIsLoading(false);
     }
-  }, [worktreeId, cliToolId, instanceId, onInterrupt, handoffOwner]);
+  }, [worktreeId, cliToolId, instanceId, onInterrupt, handoffOwner, showToast, t]);
 
   return (
     <button

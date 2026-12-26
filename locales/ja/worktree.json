@@ -724,6 +724,10 @@
     "close": "直接入力を終了",
     "error": "送信できませんでした。セッションの状態を確認してください。"
   },
+  "keySend": {
+    "mayHaveArrived": "{target}: 応答がありませんでした。操作が届いた可能性があります。画面を確認してから操作してください。",
+    "directInputMayHaveArrived": "応答がありませんでした。操作が届いた可能性があります。画面を確認してから操作してください。"
+  },
   "directInputKeyboard": {
     "menuItem": "直接入力",
     "unavailableTab": "ターミナルタブで使えます",
