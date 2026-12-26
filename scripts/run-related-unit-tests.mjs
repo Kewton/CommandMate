@@ -4,7 +4,7 @@
  *
  * Used by `/orchestrate` verify gate `unit-related` (Issue #2639).
  * Runs only tests affected by the diff plus tests that scan repository files:
- * their union once, split into at most 4 groups by recorded duration (LPT) and
+ * their union once, split into at most 8 groups by recorded duration (LPT) and
  * run at the same time, each group a serial `vitest run <files>` (Issue #4577).
  * The durations come from this script's own store (every group's json report,
  * written after the run: #4594) and vitest's results cache of this worktree,
@@ -180,8 +180,8 @@ export function traceableFiles(files, root) {
  * CI=true), all groups at once, each in its own short TMPDIR.
  */
 
-/** Groups run at once. CI runs its unit tests as 12 shards. */
-export const MAX_GROUPS = 4;
+/** Groups run at once (#4963: 4 -> 8; the longest single file, about 5 minutes, bounds what more would save). CI runs its unit tests as 12 shards. */
+export const MAX_GROUPS = 8;
 
 /**
  * Base of each group's TMPDIR. Short on purpose: the real-tmux tests put a
