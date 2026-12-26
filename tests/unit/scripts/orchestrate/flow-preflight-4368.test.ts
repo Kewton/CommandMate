@@ -22,6 +22,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
+import { main as productMain } from '../../../../scripts/orchestrate/flow-preflight.mjs';
 import {
   type LimitName,
   type LimitObservation,
@@ -112,6 +113,7 @@ const NO_LIMIT: Limit = {
 };
 
 async function loadMain(file: string): Promise<Main | null> {
+  if (file === PRODUCT) return productMain as Main;
   if (!fs.existsSync(file)) return null;
   const loaded = (await import(/* @vite-ignore */ pathToFileURL(file).href)) as { main: Main };
   return loaded.main;
