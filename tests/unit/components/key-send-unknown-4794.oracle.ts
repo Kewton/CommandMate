@@ -2,7 +2,7 @@
  * The table of Issue #4794: what each of the seven send readers shows and does for each reply, and
  * the words of the two new notices — the oracle of `key-send-unknown-4794.test.tsx`.
  *
- * Hand-written from the spec (`spec-4794.md` §1〜§4), not read off the product:
+ * Hand-written from Issue #4794 (§1〜§4), not read off the product:
  *
  *  - §1: an unanswered 500 (`sendOutcome: 'unknown'`, no `code`), a non-JSON 5xx, a 409
  *    `SEND_OPERATION_IN_PROGRESS`, and a rejected fetch (not the page gate) are all "delivery
@@ -16,12 +16,13 @@
  *    and gate refusal stay as they were; one notice per (worktree, target) replaces the previous one.
  *
  * This file imports nothing — neither the product nor another test.
+ * It also holds the hand-written rows of the boundary table for `isUnknownDeliveryReply` (nine rows).
  *
  * Not a test file: vitest collects `*.test.*` only.
  */
 
 // ---------------------------------------------------------------------------------------------
-// The words (spec §2, ja and en verbatim)
+// The words (Issue #4794 §2, ja and en verbatim)
 
 export const NEW_MESSAGES = {
   ja: {
@@ -34,7 +35,7 @@ export const NEW_MESSAGES = {
   },
 } as const;
 
-/** The words an unknown-delivery notice must never contain (spec §4). */
+/** The words an unknown-delivery notice must never contain (Issue #4794 §4). */
 export const FORBIDDEN_RESEND_WORDS = [
   'もう一度',
   '再試行',
@@ -59,7 +60,7 @@ export function keySendMayHaveArrived(target: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The readers (spec §3 J1: 承認 3・plan review・直接入力・特殊キー・中断)
+// The readers (Issue #4794 §3 J1: 承認 3・plan review・直接入力・特殊キー・中断)
 
 export const READERS = [
   { id: 'approval-phone-screen', label: '承認・質問の答え(スマホ画面 /prompt-response)', kind: 'approval' },
@@ -75,7 +76,7 @@ export type ReaderSpec = (typeof READERS)[number];
 export type ReaderId = ReaderSpec['id'];
 
 // ---------------------------------------------------------------------------------------------
-// The replies (spec §4: every reply kind on the axis)
+// The replies (Issue #4794 §4: every reply kind on the axis)
 
 export type ReplyId =
   | 'answered-200'
@@ -99,7 +100,7 @@ export type ReplySpec =
   | { readonly kind: 'reject' }
   | { readonly kind: 'gate' };
 
-/** The order of the reply axis (spec §4). */
+/** The order of the reply axis (Issue #4794 §4). */
 export const REPLY_IDS: readonly ReplyId[] = [
   'answered-200',
   'unknown-500',
@@ -125,7 +126,7 @@ export const REPLIES: Readonly<Record<ReplyId, ReplySpec>> = {
     status: 500,
     body: { error: 'The request ended with no answer', sendOutcome: 'unknown' },
   },
-  // A 500 that carries `code` is NOT read as unknown (#4684 pins its 409 sibling; spec §1 "今のまま").
+  // A 500 that carries `code` is NOT read as unknown (#4684 pins its 409 sibling; Issue #4794 §1 "今のまま").
   'unknown-500-with-code': {
     kind: 'json',
     status: 500,
@@ -151,7 +152,7 @@ export const REPLIES: Readonly<Record<ReplyId, ReplySpec>> = {
   'non-json-404': { kind: 'text', status: 404, text: 'Not Found' },
 };
 
-/** Replies read as "delivery unknown" (spec §1). */
+/** Replies read as "delivery unknown" (Issue #4794 §1). */
 const UNKNOWN_REPLIES: readonly ReplyId[] = [
   'unknown-500',
   'in-progress-409',
@@ -159,6 +160,29 @@ const UNKNOWN_REPLIES: readonly ReplyId[] = [
   'non-json-500',
   'non-json-502',
   'non-json-504',
+];
+
+/**
+ * The hand-written boundary rows of `isUnknownDeliveryReply(status, body)`: the status, the parsed
+ * body (null when it could not be read) and the expected reading.
+ */
+export interface DeliveryBoundaryRow {
+  readonly name: string;
+  readonly status: number;
+  readonly body: unknown;
+  readonly expected: boolean;
+}
+
+export const DELIVERY_BOUNDARY_ROWS: readonly DeliveryBoundaryRow[] = [
+  { name: '境目: 503・読めない本文 → 不明', status: 503, body: null, expected: true },
+  { name: '境目: 500・JSON の配列 → 不明', status: 500, body: [], expected: true },
+  { name: '境目: 500・JSON の文字列 → 不明', status: 500, body: 'x', expected: true },
+  { name: '境目: 500・JSON の数 → 不明', status: 500, body: 1, expected: true },
+  { name: '境目: 502・object で sendOutcome unknown → 今のまま', status: 502, body: { error: 'x', sendOutcome: 'unknown' }, expected: false },
+  { name: '境目: 503・object で sendOutcome unknown → 今のまま', status: 503, body: { error: 'x', sendOutcome: 'unknown' }, expected: false },
+  { name: '境目: 503・object → 今のまま', status: 503, body: { error: 'x' }, expected: false },
+  { name: '境目: 404・JSON の配列 → 今のまま', status: 404, body: [], expected: false },
+  { name: '境目: 200・読めない本文 → 今のまま', status: 200, body: null, expected: false },
 ];
 
 /** Row-name labels; the replies that were green before the fix carry 対照 in their name. */

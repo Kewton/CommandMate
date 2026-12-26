@@ -25,9 +25,13 @@
  * or closing, special keys with a named instance (`claude-2`) and across two targets, direct-input
  * clearing on the next keystroke and on an ordinary 500, the J6 refresh timing on a failed answer
  * whose body never resolves, and the real ja/en dictionary checks.
+ * Added: the boundary table for `isUnknownDeliveryReply` (nine rows) and the rows where a throw
+ * after a 2xx, or a mixed target spelling (omitted vs the primary name), must not split the notice.
  *
  * The page's gate (`fetchForHandoffPage`) is the real one, wrapped: a `gate-refused` row rejects
- * with the real `HandoffPageOperationRefusedError` before `fetch` (nothing leaves).
+ * with the real `HandoffPageOperationRefusedError` before `fetch` (nothing leaves). The same
+ * wrapper counts its calls and can throw synchronously on the n-th call for one row (reset for
+ * every other row before and after it).
  *
  * @vitest-environment jsdom
  */
@@ -43,9 +47,11 @@ import {
   type StructuredPromptFacts,
 } from '@/lib/session/structured-prompt';
 import type { AgentInstance } from '@/lib/cli-tools/types';
+import { isUnknownDeliveryReply } from '@/lib/prompt-response-outcome';
 import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
 import { defineTableTest } from '@tests/helpers/table-test';
 import {
+  DELIVERY_BOUNDARY_ROWS,
   FORBIDDEN_RESEND_WORDS,
   NEW_MESSAGES,
   READERS,
@@ -65,7 +71,7 @@ beforeAll(() => installRadixJsdomPolyfills());
 const { useTerminalPanePollingMock, useSplitMessagesMock, gate } = vi.hoisted(() => ({
   useTerminalPanePollingMock: vi.fn(),
   useSplitMessagesMock: vi.fn(),
-  gate: { refuses: false },
+  gate: { refuses: false, calls: 0, throwSyncOnCall: 0 },
 }));
 
 vi.mock('next/navigation', () => ({
@@ -158,6 +164,10 @@ vi.mock('@/lib/handoff/page-owner', async (importOriginal) => {
   return {
     ...actual,
     fetchForHandoffPage: (...args: Parameters<typeof actual.fetchForHandoffPage>) => {
+      gate.calls += 1;
+      if (gate.throwSyncOnCall > 0 && gate.calls === gate.throwSyncOnCall) {
+        throw new Error('fetchForHandoffPage threw synchronously');
+      }
       if (gate.refuses) return Promise.reject(new registration.HandoffPageOperationRefusedError());
       return actual.fetchForHandoffPage(...args);
     },
@@ -666,6 +676,8 @@ describe('[#4794] the table (reader × reply)', () => {
     window.sessionStorage.clear();
     window.history.replaceState({}, '', `/worktrees/${WORKTREE_ID}`);
     gate.refuses = false;
+    gate.calls = 0;
+    gate.throwSyncOnCall = 0;
     clearPrompt.mockClear();
     refresh.mockClear();
     refresh.mockImplementation(() => Promise.resolve());
@@ -679,6 +691,8 @@ describe('[#4794] the table (reader × reply)', () => {
     vi.useRealTimers();
     cleanup();
     gate.refuses = false;
+    gate.calls = 0;
+    gate.throwSyncOnCall = 0;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.history.replaceState({}, '', '/');
@@ -694,11 +708,11 @@ describe('[#4794] the table (reader × reply)', () => {
         alike: [
           {
             value: READERS[1],
-            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（spec §2・J1）',
+            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（Issue #4794 §2・J1）',
           },
           {
             value: READERS[2],
-            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（spec §2・J1）',
+            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（Issue #4794 §2・J1）',
           },
         ],
       },
@@ -714,7 +728,16 @@ describe('[#4794] the table (reader × reply)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// Extra rows (spec §4): one notice per (worktree, target), replaced in place
+// The boundary of isUnknownDeliveryReply itself (no screen, the predicate called directly)
+
+describe('[#4794] 判定の境目（isUnknownDeliveryReply）', () => {
+  it.each(DELIVERY_BOUNDARY_ROWS)('$name', ({ status, body, expected }) => {
+    expect(isUnknownDeliveryReply(status, body)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Extra rows (Issue #4794 §4): one notice per (worktree, target), replaced in place
 
 function stubUnknownPosts(): string[] {
   const posted: string[] = [];
@@ -752,12 +775,14 @@ function SpecialKeysAndInterrupt({
   worktreeId,
   cliToolId,
   instanceId,
+  interruptInstanceId,
   onKeysSent,
   onInterrupt,
 }: {
   worktreeId: string;
   cliToolId: 'claude';
   instanceId?: string;
+  interruptInstanceId?: string;
   onKeysSent: () => void;
   onInterrupt: () => void;
 }) {
@@ -768,7 +793,7 @@ function SpecialKeysAndInterrupt({
       <InterruptButton
         worktreeId={worktreeId}
         cliToolId={cliToolId}
-        instanceId={instanceId}
+        instanceId={interruptInstanceId ?? instanceId}
         onInterrupt={onInterrupt}
       />
     </>
@@ -777,12 +802,18 @@ function SpecialKeysAndInterrupt({
 
 describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）', () => {
   beforeEach(() => {
+    gate.refuses = false;
+    gate.calls = 0;
+    gate.throwSyncOnCall = 0;
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
   afterEach(() => {
     vi.useRealTimers();
     cleanup();
+    gate.refuses = false;
+    gate.calls = 0;
+    gate.throwSyncOnCall = 0;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -1140,6 +1171,114 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     expect(posted).toHaveLength(2);
     expect(onKeysSent).not.toHaveBeenCalled();
   });
+
+  it('中断が 200 で、onInterrupt が投げる → 不明と言わない', async () => {
+    const posted: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          posted.push(String(input));
+          return replyFor('answered-200');
+        }
+        return new Promise(() => {});
+      }),
+    );
+    const onInterrupt = vi.fn((): void => {
+      throw new Error('onInterrupt failed');
+    });
+    render(
+      <ToastProvider>
+        <InterruptButton worktreeId={WORKTREE_ID} cliToolId="claude" onInterrupt={onInterrupt} />
+      </ToastProvider>,
+    );
+    await pressThenAdvance(() => fireEvent.click(screen.getByTestId('interrupt-button')), SETTLE_MS);
+    expect({ toasts: readToasts(), posts: posted.length, onInterrupt: onInterrupt.mock.calls.length }).toEqual({
+      toasts: [],
+      posts: 1,
+      onInterrupt: 1,
+    });
+  });
+
+  it('直接入力が 200 の後に、次の送りが投げる → 字は directInput.error', async () => {
+    const posted: string[] = [];
+    let settleFirst: ((response: Response) => void) | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          posted.push(String(input));
+          if (posted.length === 1) {
+            return new Promise<Response>((resolve) => {
+              settleFirst = resolve;
+            });
+          }
+          return replyFor('answered-200');
+        }
+        return new Promise(() => {});
+      }),
+    );
+    const onKeysSent = vi.fn();
+    render(
+      <ToastProvider>
+        <DirectInputBar
+          worktreeId={WORKTREE_ID}
+          cliToolId="claude"
+          onKeysSent={onKeysSent}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    const input = screen.getByTestId('direct-input-capture');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    gate.calls = 0;
+    gate.throwSyncOnCall = 2;
+    fireEvent.keyDown(input, { key: 'a' }); // 1 打目: 答えを保留したまま
+    fireEvent.keyDown(input, { key: 'b' }); // 2 打目: 列に入る
+    await act(async () => {
+      settleFirst?.(jsonReply(200, { success: true })); // 1 打目に 200 → 次の送りが 2 回目で同期に投げる
+      await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    });
+    expect({
+      inline: directInputSentence(),
+      toasts: readToasts(),
+      posts: posted.length,
+    }).toEqual({
+      inline: localeWorktreeText('ja', 'directInput.error'),
+      toasts: [],
+      posts: 1,
+    });
+  });
+
+  it('宛先を省いた特殊キーと、主の名を渡した中断が同時に不明 → 1 つ', async () => {
+    const posted = stubUnknownPosts();
+    const onKeysSent = vi.fn();
+    const onInterrupt = vi.fn();
+    render(
+      <ToastProvider>
+        <SpecialKeysAndInterrupt
+          worktreeId={WORKTREE_ID}
+          cliToolId="claude"
+          interruptInstanceId="claude"
+          onKeysSent={onKeysSent}
+          onInterrupt={onInterrupt}
+        />
+      </ToastProvider>,
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(screen.getByTestId('special-press'));
+    fireEvent.click(screen.getByTestId('interrupt-button'));
+    await advance(SETTLE_MS);
+    expect({
+      toasts: readToasts(),
+      posts: posted.length,
+      refreshes: onKeysSent.mock.calls.length + onInterrupt.mock.calls.length,
+    }).toEqual({
+      toasts: [{ type: 'warning', text: keySendMayHaveArrived('claude') }],
+      posts: 2,
+      refreshes: 1,
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1149,6 +1288,9 @@ describe('[#4794] J6: useSpecialKeys keeps the same function and refreshes when 
   afterEach(() => {
     vi.useRealTimers();
     cleanup();
+    gate.refuses = false;
+    gate.calls = 0;
+    gate.throwSyncOnCall = 0;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
