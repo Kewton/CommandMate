@@ -39,6 +39,7 @@ vi.mock('util', async (importOriginal) => {
 
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import ts from 'typescript';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { CODEX_UPDATE_DIALOG_ENV_VAR } from '@/config/codex-update-dialog-config';
@@ -571,5 +572,359 @@ describe('Issue #4918: the status reading the real sender asks for sees no open 
 
   it('[対照] an approval that is open is seen', () => {
     expect(detectSessionStatus(CODEX_APPROVAL_PANE, 'codex').hasActivePrompt).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The structure: every key is chosen from the one reading
+// ---------------------------------------------------------------------------
+
+const PRODUCT_FILE = 'src/lib/cli-tools/codex.ts';
+const READER = 'readCodexEntryScreen';
+const READER_CALLS = 5;
+const RECHECKS = 5;
+const RAW_READERS: readonly string[] = ['isCodexPromptReady', 'getCodexActiveDialog', 'getCodexLifecycleDialog'];
+const LAUNCH_DIALOGS: readonly string[] = ['update', 'press-enter', 'trust'];
+
+type AnswerField = 'ready' | 'hooks' | 'dialog';
+type NamedFunction = ts.FunctionDeclaration | ts.MethodDeclaration;
+
+function bare(node: ts.Expression): ts.Expression {
+  if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isNonNullExpression(node)) {
+    return bare(node.expression);
+  }
+  return node;
+}
+
+function isCallOf(node: ts.Node, name: string): node is ts.CallExpression {
+  if (!ts.isCallExpression(node)) return false;
+  const callee = node.expression;
+  return (ts.isIdentifier(callee) && callee.text === name) || (ts.isPropertyAccessExpression(callee) && callee.name.text === name);
+}
+
+/** Every node under `root`; with `ownOnly`, not those of the functions nested in it. */
+function nodesUnder(root: ts.Node, ownOnly = false): ts.Node[] {
+  const found: ts.Node[] = [];
+  const visit = (node: ts.Node): void => {
+    found.push(node);
+    if (ownOnly && ts.isFunctionLike(node)) return;
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(root, visit);
+  return found;
+}
+
+/** The value a `const` in scope was given; null for a parameter, a `let` or an unknown name. */
+function constValue(use: ts.Identifier): ts.Expression | null {
+  for (let scope: ts.Node | undefined = use.parent; scope !== undefined; scope = scope.parent) {
+    if (ts.isFunctionLike(scope)) {
+      if (scope.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === use.text)) return null;
+      continue;
+    }
+    if (!ts.isBlock(scope) && !ts.isSourceFile(scope)) continue;
+    for (const statement of scope.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      const declared = statement.declarationList.declarations.find(
+        (d) => ts.isIdentifier(d.name) && d.name.text === use.text
+      );
+      if (declared === undefined) continue;
+      const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      return isConst ? (declared.initializer ?? null) : null;
+    }
+  }
+  return null;
+}
+
+/** Whether `node` is what `capturePane` returned, directly or through `const`s that only hold it. */
+function isRawCapture(node: ts.Expression): boolean {
+  const value = bare(node);
+  if (isCallOf(value, 'capturePane')) return true;
+  if (!ts.isIdentifier(value)) return false;
+  const held = constValue(value);
+  return held !== null && isRawCapture(held);
+}
+
+/** The reading `node` is the `field` of, followed through `const`s; null when it is anything else. */
+function readingOf(node: ts.Expression, field: AnswerField): ts.CallExpression | null {
+  const value = bare(node);
+  if (ts.isIdentifier(value)) {
+    const held = constValue(value);
+    return held === null ? null : readingOf(held, field);
+  }
+  if (!ts.isPropertyAccessExpression(value) || value.name.text !== field) return null;
+  let source: ts.Expression | null = bare(value.expression);
+  while (source !== null && ts.isIdentifier(source)) {
+    const held = constValue(source);
+    source = held === null ? null : bare(held);
+  }
+  return source !== null && isCallOf(source, READER) ? source : null;
+}
+
+/** Whether `condition` cannot be true unless `needed` holds of one of its parts. */
+function requires(condition: ts.Expression, needed: (part: ts.Expression) => boolean): boolean {
+  const value = bare(condition);
+  if (ts.isBinaryExpression(value)) {
+    const operator = value.operatorToken.kind;
+    if (operator === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return requires(value.left, needed) || requires(value.right, needed);
+    }
+    if (operator === ts.SyntaxKind.BarBarToken) return requires(value.left, needed) && requires(value.right, needed);
+  }
+  return needed(value);
+}
+
+/** The `if` whose `then` side holds `node`, up to the function around it. */
+function guardOf(node: ts.Node): ts.IfStatement | null {
+  for (let at = node; at.parent !== undefined && !ts.isFunctionLike(at); at = at.parent) {
+    if (ts.isIfStatement(at.parent) && at.parent.thenStatement === at) return at.parent;
+  }
+  return null;
+}
+
+function isInLoop(node: ts.Node): boolean {
+  for (let at = node.parent; at !== undefined && !ts.isFunctionLike(at); at = at.parent) {
+    if (ts.isIterationStatement(at, false)) return true;
+  }
+  return false;
+}
+
+/**
+ * Where `source` chooses a key from something other than the one reading, one
+ * line each, led by the rule it breaks. `shape` means this check could not find
+ * what it judges, which is a failure too. It catches a call added by accident,
+ * not one that is hidden on purpose.
+ */
+function entryScreenViolations(source: string): string[] {
+  const file = ts.createSourceFile(PRODUCT_FILE, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const nodes = nodesUnder(file);
+  const functions = new Map<string, NamedFunction>();
+  for (const node of nodes) {
+    if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) {
+      functions.set(node.name.text, node);
+    }
+  }
+  const missing = [READER, 'isActiveDialogStill', 'waitForReady', 'waitForPrompt'].filter(
+    (name) => functions.get(name)?.body === undefined
+  );
+  if (missing.length > 0) return missing.map((name) => `shape: no function ${name}`);
+
+  const violations: string[] = [];
+  const functionAround = (node: ts.Node): string => {
+    for (let at = node.parent; at !== undefined; at = at.parent) {
+      if ((ts.isFunctionDeclaration(at) || ts.isMethodDeclaration(at)) && at.name) return at.name.getText(file);
+    }
+    return 'the module';
+  };
+
+  // The raw readers are values in the one reading only. A type or an import is not a use.
+  const isUse = (node: ts.Node): node is ts.Identifier =>
+    ts.isIdentifier(node) && RAW_READERS.includes(node.text) && !ts.isImportSpecifier(node.parent) && !ts.isTypeQueryNode(node.parent);
+  const uses = nodes.filter(isUse).map((node) => ({ name: node.text, where: functionAround(node) }));
+  for (const name of RAW_READERS) {
+    if (!uses.some((use) => use.name === name && use.where === READER)) violations.push(`shape: ${READER} does not ask ${name}`);
+  }
+  for (const { name, where } of uses) {
+    if (where !== READER) violations.push(`single-reader: ${name} in ${where}`);
+  }
+
+  // The reading is given the capture itself: without its colours the composer's box is never confirmed.
+  const readings = nodes.filter((node): node is ts.CallExpression => isCallOf(node, READER));
+  if (readings.length !== READER_CALLS) {
+    violations.push(`raw-capture: ${readings.length} calls of ${READER}, not ${READER_CALLS}`);
+  }
+  for (const reading of readings) {
+    if (reading.arguments.length !== 1 || !isRawCapture(reading.arguments[0])) {
+      violations.push(`raw-capture: ${functionAround(reading)} reads something other than the capture`);
+    }
+  }
+
+  // Each read right before a key returns what the reading answered, compared.
+  const returnsComparison = (fn: ts.Node, body: ts.ConciseBody | undefined): boolean => {
+    if (body === undefined) return false;
+    const returned = ts.isBlock(body)
+      ? nodesUnder(fn, true).filter(ts.isReturnStatement).map((statement) => statement.expression)
+      : [body];
+    return returned.length > 0 && returned.every((value) => value !== undefined && requires(value, isComparison));
+  };
+  const isComparison = (value: ts.Expression): boolean => {
+    if (isCallOf(value, 'isActiveDialogStill')) {
+      const method = functions.get('isActiveDialogStill');
+      return method !== undefined && returnsComparison(method, method.body);
+    }
+    if (!ts.isBinaryExpression(value) || value.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return false;
+    const answered = (side: ts.Expression): boolean =>
+      readingOf(side, 'dialog') !== null || readingOf(side, 'hooks') !== null;
+    return answered(value.left) !== answered(value.right);
+  };
+  const locked = nodes.filter((node): node is ts.CallExpression => isCallOf(node, 'answerUnderInstanceInputLock'));
+  if (locked.length !== RECHECKS) violations.push(`recheck: ${locked.length} checks under the lock, not ${RECHECKS}`);
+  for (const call of locked) {
+    const check = call.arguments[2];
+    const isFunction = check !== undefined && (ts.isArrowFunction(check) || ts.isFunctionExpression(check));
+    if (!isFunction || !returnsComparison(check, check.body)) {
+      violations.push(`recheck: ${functionAround(call)} does not return a comparison of the reading`);
+    }
+  }
+
+  // The two waits: the hooks screen, the way out and the dialog come from the reading of that poll.
+  for (const name of ['waitForReady', 'waitForPrompt']) {
+    const own = nodesUnder(functions.get(name) as NamedFunction, true);
+    const sources = new Set<ts.CallExpression>();
+    const comesFrom = (value: ts.Expression | undefined, field: AnswerField): boolean => {
+      const reading = value === undefined ? null : readingOf(value, field);
+      if (reading !== null) sources.add(reading);
+      return reading !== null;
+    };
+
+    const answers = own.filter((node): node is ts.CallExpression => isCallOf(node, 'answerCodexHooksScreen'));
+    if (answers.length !== 1) violations.push(`shape: ${answers.length} hooks answers in ${name}, not 1`);
+    for (const answer of answers) {
+      const guard = guardOf(answer);
+      const guarded =
+        guard !== null &&
+        requires(
+          guard.expression,
+          (part) =>
+            ts.isBinaryExpression(part) &&
+            part.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+            part.right.kind === ts.SyntaxKind.NullKeyword &&
+            comesFrom(part.left, 'hooks')
+        );
+      if (!comesFrom(answer.arguments[1], 'hooks') || !guarded) {
+        violations.push(`wait: ${name} answers a hooks screen the reading did not name`);
+      }
+    }
+
+    const exits = own.filter(ts.isReturnStatement);
+    if (exits.length === 0) violations.push(`shape: no way out of ${name}`);
+    for (const exit of exits) {
+      const guard = guardOf(exit);
+      if (guard === null || !requires(guard.expression, (part) => comesFrom(part, 'ready'))) {
+        violations.push(`wait: ${name} ends on something other than ready`);
+      }
+    }
+
+    if (name === 'waitForReady') {
+      const compared = own.filter(
+        (node): node is ts.BinaryExpression =>
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+          ts.isStringLiteral(node.right) &&
+          LAUNCH_DIALOGS.includes(node.right.text)
+      );
+      for (const dialog of LAUNCH_DIALOGS) {
+        if (!compared.some((node) => (node.right as ts.StringLiteral).text === dialog)) {
+          violations.push(`shape: ${name} has no branch for ${dialog}`);
+        }
+      }
+      for (const node of compared) {
+        if (!comesFrom(node.left, 'dialog')) violations.push(`wait: ${name} takes a dialog the reading did not name`);
+      }
+    } else {
+      const kept: ReadonlyArray<readonly [string, AnswerField]> = [
+        ['lastDialog', 'dialog'],
+        ['lastHooksScreen', 'hooks'],
+      ];
+      for (const [variable, field] of kept) {
+        const writes = own.filter(
+          (node): node is ts.BinaryExpression =>
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(node.left) &&
+            node.left.text === variable
+        );
+        if (writes.length === 0) violations.push(`shape: ${name} never sets ${variable}`);
+        for (const write of writes) {
+          if (!comesFrom(write.right, field)) violations.push(`wait: ${name} sets ${variable} from something else`);
+        }
+      }
+    }
+
+    if (sources.size > 1 || [...sources].some((reading) => !isInLoop(reading))) {
+      violations.push(`wait: ${name} does not judge each poll by one reading of its own`);
+    }
+  }
+  return violations;
+}
+
+describe('Issue #4918: every key is chosen from the one reading of the pane', () => {
+  const product = readFileSync(join(process.cwd(), PRODUCT_FILE), 'utf8');
+
+  /** The product with one place changed, so a control that no longer applies fails by itself. */
+  function broken(from: string, to: string): string {
+    const parts = product.split(from);
+    expect(parts, `places that read: ${from}`).toHaveLength(2);
+    return parts.join(to);
+  }
+
+  const RECHECK_READ = "readCodexEntryScreen(again).dialog === 'trust'";
+  const RECHECK_RETURN = `return (
+                ${RECHECK_READ} && readCodexEnterConfirmedCursor(stripAnsi(again)) === 1
+              );`;
+
+  it('[対照] the product breaks no rule', () => {
+    expect(entryScreenViolations(product)).toEqual([]);
+  });
+
+  it('[対照] a branch of the send wait that asks a raw reader is seen', () => {
+    const source = broken(
+      '} else if (entryScreen.ready) {',
+      '} else if (isCodexPromptReady(output)) {\n          return;\n        } else if (entryScreen.ready) {'
+    );
+    expect(entryScreenViolations(source)).toEqual([
+      'single-reader: isCodexPromptReady in waitForPrompt',
+      'wait: waitForPrompt ends on something other than ready',
+    ]);
+  });
+
+  it('[対照] a trust check that asks a raw reader again is seen', () => {
+    const source = broken(RECHECK_READ, "getCodexActiveDialog(stripAnsi(again)) === 'trust'");
+    expect(entryScreenViolations(source)).toEqual([
+      'single-reader: getCodexActiveDialog in waitForReady',
+      'raw-capture: 4 calls of readCodexEntryScreen, not 5',
+      'recheck: waitForReady does not return a comparison of the reading',
+    ]);
+  });
+
+  it('[対照] a trust check that reads the capture without its colours is seen', () => {
+    const source = broken(RECHECK_READ, "readCodexEntryScreen(stripAnsi(again)).dialog === 'trust'");
+    expect(entryScreenViolations(source)).toEqual([
+      'raw-capture: waitForReady reads something other than the capture',
+    ]);
+  });
+
+  it('[対照] the same through a variable is seen', () => {
+    const source = broken(
+      RECHECK_RETURN,
+      `const plain = stripAnsi(again);
+              return readCodexEntryScreen(plain).dialog === 'trust' && readCodexEnterConfirmedCursor(plain) === 1;`
+    );
+    expect(entryScreenViolations(source)).toEqual([
+      'raw-capture: waitForReady reads something other than the capture',
+    ]);
+  });
+
+  it('[対照] a trust check that reads the pane and drops the answer is seen', () => {
+    const source = broken(
+      RECHECK_RETURN,
+      `readCodexEntryScreen(again);
+              return readCodexEnterConfirmedCursor(stripAnsi(again)) === 1;`
+    );
+    expect(entryScreenViolations(source)).toEqual([
+      'recheck: waitForReady does not return a comparison of the reading',
+    ]);
+  });
+
+  it('[対照] a launch that ends on something other than ready is seen', () => {
+    const source = broken(
+      "if (entryScreen.ready) {\n          logger.info('codex-prompt-detected');",
+      "if (output.includes('›')) {\n          logger.info('codex-prompt-detected');"
+    );
+    expect(entryScreenViolations(source)).toEqual(['wait: waitForReady ends on something other than ready']);
+  });
+
+  it('[対照] a product this check cannot find its functions in fails', () => {
+    const source = broken('private async waitForPrompt(', 'private async waitForComposer(');
+    expect(entryScreenViolations(source)).toEqual(['shape: no function waitForPrompt']);
   });
 });
