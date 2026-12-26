@@ -17,7 +17,8 @@
  * R1・R2・R5 are green since S14 #2 t1, and R3 since #4638 unit #3 (its 2xx is read by the canon:
  * every R3 cell is a real row, `TODO_R3` is empty). R4's non-2xx and transport cells are real rows
  * since #4638 unit #4 (red until `sendText` reads them by the canon; `TODO_R4` is empty); a test checks
- * the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
+ * the todo list is exactly today's disagreements. R6 is a real row: each ticket state maps by the
+ * route's rule to the failed answer, and the canonical `classifySendAnswer` reads it as the timer oracle does.
  * #4638's own row (the terminal pane, k1 step 5) is a real row since S15: the R2 rows read unknown are the
  * pane table's (`TerminalSplitPaneContent-send-unknown-4638.test.tsx`, every row and Enter's representatives).
  *
@@ -32,7 +33,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
+import { classifySendAnswer, type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import { worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
@@ -48,6 +49,7 @@ import {
 } from './send-answer-rows';
 import { SEND_POST_SITES, readersOfSites, type AllowedSendPostSite, type SendReaderId } from './send-post-sites-k1';
 import { D_ROWS, EXTRA_ROWS, ROWS, canon, expected, type Row } from './send-answer-table-k1';
+import { isDeliveryUnknownTicket, timerTableOracle } from '../timer-send-unknown-4732.oracle';
 
 // ---------------------------------------------------------------------------
 // Rows
@@ -317,10 +319,62 @@ describe('[#4638 K1] the todo cells are exactly today’s disagreements (move a 
 });
 
 describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s result)', () => {
-  it.todo(
-    'R6: an `indeterminate` result of sendUserMessage (timer-manager.ts `!result.ok`) is stored as failed today; '
-    + 'expected: told apart as "may have arrived" (unknown) and asked before the timer is made again — unit undecided (k1 Q2)',
-  );
+  // timer の本物の動きは `timer-send-unknown-4732` が見る。
+  it('R6: each ticket state maps to the failed answer by the route rule, and classifySendAnswer reads it as the timer oracle does', () => {
+    const cases = [
+      { state: 'not-sent', ticket: 'untouched' },
+      { state: 'indeterminate', ticket: 'body-started' },
+    ] as const;
+    const observed = cases.map(({ state, ticket }) => {
+      // route.ts: a failed send is `not_sent` only for `not-sent`; anything else is `unknown`.
+      const sendOutcome = state === 'not-sent' ? 'not_sent' : 'unknown';
+      const classified = classifySendAnswer({
+        kind: 'response',
+        status: 500,
+        contentType: 'application/json',
+        bodyText: JSON.stringify({ error: 'Failed to send message', sendOutcome }),
+      });
+      return {
+        state,
+        sendOutcome,
+        classified: {
+          fact: classified.fact,
+          row: classified.row,
+          relayOwned: classified.relayOwned,
+          consultRelay: classified.consultRelay,
+        },
+        oracle: {
+          reading: isDeliveryUnknownTicket(ticket) ? 'unknown' : 'not_sent',
+          record: timerTableOracle({ ending: 'result-not-ok', ticket, fence: 'none' }),
+        },
+      };
+    });
+    expect(observed).toStrictEqual([
+      {
+        state: 'not-sent',
+        sendOutcome: 'not_sent',
+        classified: { fact: 'not_sent', row: 'N1', relayOwned: true, consultRelay: false },
+        oracle: {
+          reading: 'not_sent',
+          record: { status: 'failed', error: '[send] send failed', sentAtPresent: false, sends: 1 },
+        },
+      },
+      {
+        state: 'indeterminate',
+        sendOutcome: 'unknown',
+        classified: { fact: 'unknown', row: 'U1', relayOwned: true, consultRelay: false },
+        oracle: {
+          reading: 'unknown',
+          record: {
+            status: 'failed',
+            error: '[delivery_unknown] [send] send failed',
+            sentAtPresent: false,
+            sends: 1,
+          },
+        },
+      },
+    ]);
+  });
 });
 
 describe('[#4638] the terminal pane: after an unknown answer, the same text is not sent again unasked', () => {
