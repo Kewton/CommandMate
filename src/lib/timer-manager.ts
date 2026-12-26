@@ -23,10 +23,18 @@ import {
 import { CLIToolManager } from './cli-tools/manager';
 import { getDbInstance } from '@/lib/db/db-instance';
 import { createLogger } from '@/lib/logger';
-import { TIMER_CLEANUP_RETENTION_DAYS, TIMER_STATUS } from '@/config/timer-constants';
+import {
+  TIMER_CLEANUP_RETENTION_DAYS,
+  TIMER_DELIVERY_UNKNOWN_PREFIX,
+  TIMER_STATUS,
+} from '@/config/timer-constants';
 import { sendUserMessage } from '@/lib/session/send-user-message';
 import { runWithSendTicket, type SendTicketHandle } from '@/lib/session/terminal-fence';
-import { classifySendFenceOutcome, reportSendFenceOutcome } from '@/lib/session/send-fence-outcome';
+import {
+  classifySendFenceOutcome,
+  ownTicketState,
+  reportSendFenceOutcome,
+} from '@/lib/session/send-fence-outcome';
 import { timerSendTicketInit } from '@/lib/session/send-target-names';
 import type { CLIToolType } from './cli-tools/types';
 import { getOrInitGlobal } from './global-state';
@@ -69,6 +77,20 @@ function getState(): TimerManagerState {
 // =============================================================================
 // Timer Execution [DP-004/CON-MF-001]
 // =============================================================================
+
+/**
+ * The recorded failure reason for a timer send (Issue #4732): the reason as
+ * assembled, with the delivery-unknown marker at its head only when this send's
+ * own ticket says the body started or a dispatch may have gone out. A missing
+ * ticket (threw before the send began) or a `not-sent` ticket leaves the reason
+ * unchanged. Decided by the ticket alone, never by the error text.
+ */
+function timerFailureReason(reason: string, ticket: SendTicketHandle | null): string {
+  if (ticket === null) return reason;
+  return ownTicketState(ticket) === 'indeterminate'
+    ? `${TIMER_DELIVERY_UNKNOWN_PREFIX}${reason}`
+    : reason;
+}
 
 /**
  * Execute a timer: resolve session name via CLIToolManager, send keys via tmux.
@@ -160,12 +182,16 @@ async function executeTimer(timerId: string): Promise<void> {
 
     if (!result.ok) {
       // [Issue #4534] PR-B: the fence's refusal, classified. The target changed:
-      // the reason says so in its head (C6) instead of the stage.
+      // the reason carries `[target_changed]` in place of the stage (C6); the
+      // delivery-unknown marker, when present, goes before it (Issue #4732).
       const fence = 'fence' in result ? result.fence : undefined;
       reportSendFenceOutcome('timer', fence);
       // [Issue #1107] Persist the failure reason so the detail modal can show
       // it (previously logged server-side only).
-      const reason = `[${fence?.kind === 'target-changed' ? 'target_changed' : result.stage}] ${result.error}`;
+      const reason = timerFailureReason(
+        `[${fence?.kind === 'target-changed' ? 'target_changed' : result.stage}] ${result.error}`,
+        ticket,
+      );
       updateTimerStatus(db, timerId, 'failed', undefined, reason);
       logger.error('timer:send-failed', { timerId, stage: result.stage, error: result.error });
       return;
@@ -178,8 +204,12 @@ async function executeTimer(timerId: string): Promise<void> {
     const fence = classifySendFenceOutcome(error, ticket);
     reportSendFenceOutcome('timer', fence);
     const thrown = error instanceof Error ? error.message : String(error);
-    // [Issue #4534] C6: a refusal of the timer's own fence says so in its head.
-    const msg = fence?.kind === 'target-changed' ? `[target_changed] ${thrown}` : thrown;
+    // [Issue #4534] C6: a refusal of the timer's own fence carries `[target_changed]`
+    // ahead of the error; the delivery unknown marker, when present, precedes it (Issue #4732).
+    const msg = timerFailureReason(
+      fence?.kind === 'target-changed' ? `[target_changed] ${thrown}` : thrown,
+      ticket,
+    );
     try {
       // [Issue #1107] Persist the thrown error message as the failure reason.
       updateTimerStatus(db, timerId, 'failed', undefined, msg);

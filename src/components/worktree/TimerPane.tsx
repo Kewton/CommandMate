@@ -22,6 +22,7 @@ import {
   MAX_TIMERS_PER_WORKTREE,
   TIMER_LIST_POLL_INTERVAL_MS,
   DEFAULT_TIMER_HISTORY_LIMIT,
+  isTimerDeliveryUnknown,
 } from '@/config/timer-constants';
 import { formatTimeRemaining } from '@/config/auto-yes-config';
 import type { CLIToolType, AgentInstance } from '@/lib/cli-tools/types';
@@ -319,7 +320,9 @@ export const TimerPane = memo(function TimerPane({ worktreeId, instances }: Time
                     {resolvedInstances.find((inst) => inst.id === timer.instanceId)?.alias ?? timer.cliToolId}
                   </span>
                   <span className={getStatusColor(timer.status)}>
-                    {t(`timer.status.${timer.status}`)}
+                    {isTimerDeliveryUnknown(timer.status, timer.error)
+                      ? t('timer.deliveryUnknown.status')
+                      : t(`timer.status.${timer.status}`)}
                   </span>
                   {timer.status === 'pending' && (
                     <span className="text-muted-foreground">

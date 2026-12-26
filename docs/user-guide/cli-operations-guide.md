@@ -470,7 +470,7 @@ fail-open で、「人間が答えた」を示すイベントが届かない事�
 - `sendOutcome: not_sent`（本文の入力が始まっておらず、結果の分からない dispatch も残っていないときに止めた。dispatch の前か、最初の POST が 4xx で確実に断られた後）: **exit 34**。名簿を読み直してから送り直せます
 - `sendOutcome: unknown`（本文の入力が始まった後か、結果の分からない dispatch が残っているときに止めた）: exit 99 のまま。本文が届いているかもしれないので、先に `commandmate capture <worktree-id> --pane` で確かめます。結び付けた relay は取り下げません
 - stdout には何も足しません。stderr には今の再送の注意の行の後に `Error: <サーバーの文>` が 1 行出ます
-- `lastSend.reason` は `target-changed`。timer の失敗の理由は `[target_changed] …` で始まります。起動の途中で止めたときは、起動失敗の通知を出しません
+- `lastSend.reason` は `target-changed`。timer の失敗の理由は `[target_changed] …` で始まります（届いたか分からないときは、その前に `[delivery_unknown]` が付きます）。起動の途中で止めたときは、起動失敗の通知を出しません
 - relay の予約の喪失（500・`code` 無し）・`PROMPT_WAITING`・`roster_changed`（exit 31）・`TOOL_POLICY_DENIED`（exit 33）の答えは変わりません
 
 ### worktree ID の調べ方
