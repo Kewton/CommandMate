@@ -5,13 +5,13 @@
  * the raw row boundaries. `readCodexTurnScreen` decides status, turnActive and
  * interrupted once from those rows and the footer under the closing rule.
  *
- * This module must stay a leaf beside `composer-text.ts`: it imports only
- * `composer-text`, `ansi` and the logger; the other codex readers will import
- * it in turn (P10, no import cycle).
+ * It imports `composer-text`, `cli-patterns`, `ansi` and the logger; the other
+ * codex readers import it in turn (P10, no import cycle).
  */
 
 import { createLogger } from '@/lib/logger';
 import { stripAnsi } from '../../ansi';
+import { isStaleComposerRow } from './cli-patterns';
 import {
   findCodexInputBox,
   findCodexRuleClosingRow,
@@ -188,6 +188,7 @@ function locateWithRows(raw: string): { region: CodexTurnRegion; rows: ScannedRo
   const rawRows = raw.split('\n');
   const box = findCodexInputBox(rawRows);
   if (box === null) return null;
+  if (isStaleComposerRow(rawRows, box.firstRow)) return null;
   const fenceBottom = findCodexRuleClosingRow(rawRows, box.firstRow);
   if (fenceBottom < 0) return null;
   const fenceTop = box.firstRow - 1;

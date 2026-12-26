@@ -7,11 +7,13 @@
  *   first, the stripped last content row otherwise). Before #3183 those were two
  *   separate readings in two files; they are now the two halves of one marker.
  *   Measured: `codex-dialogs-0157/quoted-approval-idle.txt` L997 (composer) under
- *   the quotation at L40-L49.
+ *   the quotation at L40-L49. A confirmed box ({@link locateCodexTurnRegion})
+ *   answers true; {@link isCodexComposerAtBottom} is asked only when the box is
+ *   not confirmed.
  * - **composer end** — the composer's last row (Issue #3205). A composer holding
  *   several lines draws its continuation rows under the `›` row, so the bottom
  *   content row is then the composer's last line, not the `›` row. The extent is
- *   `composer-text.ts`'s {@link findCodexInputBox} (the #1890 reading), mapped
+ *   `turn-region.ts`'s {@link findCodexComposerRows} (the #1890 reading), mapped
  *   onto `contentLines` by {@link findCodexComposerEndRow}.
  * - **dialog top** — not declared. codex removes its composer while a dialog is
  *   open and the dialog takes the bottom of the pane (`codex-dialogs-0157/
@@ -26,7 +28,7 @@ import {
   findCodexComposerRow,
 } from '../../cli-patterns';
 import { isCodexComposerAtBottom } from './cli-patterns';
-import { findCodexInputBox } from '../../composer-text';
+import { findCodexComposerRows, locateCodexTurnRegion } from './turn-region';
 import { stripAnsi } from '../../ansi';
 import { lastContentRow } from '../live-region';
 import type { LiveRegionHit, LiveRegionSpec } from '../types';
@@ -66,15 +68,13 @@ export function findCodexContentEnd(contentLines: readonly string[]): number {
  * Index into `contentLines` of the composer's last row, given its `›` row
  * (Issue #3205).
  *
- * The rows are counted on the RAW capture by {@link findCodexInputBox}, which
- * is what reads the composer's text for `send` (#1890). Both answer with the same
- * rows, except with four rows or more under the closing rule: there `send` confirms
- * the box over a wrapped footer and this does not (`'three-rows'`), so the state side
- * answers as before. #4839 PR-3 makes the two agree. `contentLines` has had its
- * blank rows compacted, so the raw index cannot be used as it is; the composer
- * block holds no blank row, though, so its row count carries over once its first
- * row is the same text as `composerRow`. Anything else — no input box found, or a different first row —
- * answers `composerRow`: the one-row composer every rule read before #3205.
+ * The rows are counted on the RAW capture by {@link findCodexComposerRows},
+ * which is what reads the composer's text for `send` (#1890). Both answer with
+ * the same rows after #4839 PR-3. `contentLines` has had its blank rows
+ * compacted, so the raw index cannot be used as it is; the composer block holds
+ * no blank row, though, so its row count carries over once its first row is the
+ * same text as `composerRow`. Anything else — no input box found, or a different
+ * first row — answers `composerRow`: the one-row composer every rule read before #3205.
  */
 export function findCodexComposerEndRow(
   raw: string,
@@ -83,7 +83,7 @@ export function findCodexComposerEndRow(
   contentEnd: number,
 ): number {
   const rawLines = raw.split('\n');
-  const box = findCodexInputBox(rawLines, 'three-rows');
+  const box = findCodexComposerRows(rawLines);
   if (box === null) return composerRow;
   if (stripAnsi(rawLines[box.firstRow]).trim() !== contentLines[composerRow]?.trim()) return composerRow;
   const end = Math.min(composerRow + (box.lastRow - box.firstRow), contentEnd - 1);
@@ -94,7 +94,9 @@ export const CODEX_LIVE_REGION: LiveRegionSpec = {
   composer: {
     locate({ raw, contentLines }): LiveRegionHit | null {
       const contentEnd = findCodexContentEnd(contentLines);
-      const atBottom = isCodexComposerAtBottom(raw, contentLines, contentEnd);
+      const atBottom = locateCodexTurnRegion(raw) !== null
+        ? true
+        : isCodexComposerAtBottom(raw, contentLines, contentEnd);
       const row = findCodexComposerRow(contentLines);
       if (row >= 0) {
         return { start: row, end: findCodexComposerEndRow(raw, contentLines, row, contentEnd), atBottom };

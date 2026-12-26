@@ -7,9 +7,9 @@
  *    and the state side. Red before the fix: 26 and 27, nothing else.
  *  - composed frames: what is under the closing rule x what the composer holds. Red
  *    before the fix: the footers of four rows or more that are footer rows throughout.
- *  - the state side (status, reason, dialog, interrupted, turn active) answers as it did
- *    before the fix. Green before and after; it moves with PR-3.
- *  - who asks for the state side's limit: only `tools/codex/live-region.ts`.
+ *  - the state side (status, reason, dialog, interrupted, turn active) answers as
+ *    Issue #4839 PR-3 reads the confirmed box. This table moved with PR-3.
+ *  - who asks for the box: `tools/codex/live-region.ts` and `turn-region.ts`.
  *
  * @vitest-environment node
  */
@@ -170,13 +170,13 @@ defineTableTest<SendReading>({
 
 const STATE_ALIKE = 'the record: the state side does not tell this row from the neutral one';
 defineTableTest<StateReading>({
-  name: 'Issue #4839: the state side answers as before the fix',
+  name: 'Issue #4839: the state side after PR-3',
   axes: {
     footer: {
       values: STATE_FOOTERS,
       neutral: NEUTRAL_FOOTER,
       label: id,
-      alike: ['5 rows, footer', '4 rows, default colour: Approve this change?'].map((value) => ({ value, reason: STATE_ALIKE })),
+      alike: ['3 rows, footer', '5 rows, footer'].map((value) => ({ value, reason: STATE_ALIKE })),
     },
     content: {
       values: CONTENT_IDS,
@@ -187,6 +187,7 @@ defineTableTest<StateReading>({
         'one line',
         'two lines',
         'one blank row',
+        'two blank rows',
         'press enter to confirm',
         '(y/n)',
         'numbered options',
@@ -200,7 +201,6 @@ defineTableTest<StateReading>({
       values: ABOVE_IDS,
       neutral: 'idle',
       label: id,
-      alike: [{ value: 'interrupted', reason: STATE_ALIKE }],
     },
   },
   oracle: expectedState,
@@ -348,7 +348,7 @@ describe('Issue #4839: a send into the 30-column screen that was refused (captur
 });
 
 // ---------------------------------------------------------------------------
-// Who passes the state side's limit
+// Who asks for the box, and with which arguments
 // ---------------------------------------------------------------------------
 
 const REPO = path.resolve(__dirname, '../../../..');
@@ -389,7 +389,7 @@ function usesUnder(root: string): Record<string, string[]> {
   return found;
 }
 
-describe('Issue #4839: only the state side keeps the limit of three rows', () => {
+describe('Issue #4839: no caller passes a footer limit', () => {
   let tmp = '';
   afterEach(() => {
     if (tmp !== '') rmSync(tmp, { recursive: true, force: true });
@@ -406,12 +406,11 @@ describe('Issue #4839: only the state side keeps the limit of three rows', () =>
     'lib/detection/composer-text.ts': [
       'findCodexInputBox default',
       'findCodexInputBox default',
-      // Inside `findCodexInputBox`, which hands on what it was given.
+      // Inside `findCodexInputBox`: one climb shared by every row it asks for.
+      'findCodexRuleClosingRow climb',
+      'findCodexRuleClosingRow climb',
       'findCodexRuleClosingRow default',
-      'findCodexRuleClosingRow footerLimit, climb',
-      'findCodexRuleClosingRow footerLimit, climb',
     ],
-    'lib/detection/tools/codex/live-region.ts': ["findCodexInputBox 'three-rows'"],
     'lib/detection/tools/codex/turn-region.ts': [
       'findCodexInputBox default',
       'findCodexInputBox default',

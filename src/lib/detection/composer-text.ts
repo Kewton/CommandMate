@@ -261,17 +261,6 @@ const CODEX_RULE = /^\u2500{8,}$/;
 /** How many footer rows may sit under the composer's closing rule (two measured, plus one). */
 const CODEX_RULE_FOOTER_MAX_ROWS = 3;
 
-/**
- * How many rows under the closing rule still confirm the box (Issue #4839).
- *
- * - `'wrapped-footer'` (what a caller gets by naming none): three rows of anything,
- *   or any number, with no upper limit, that are codex's footer
- *   ({@link isCodexFooterRows}): a status bar wrapped by a narrow pane.
- * - `'three-rows'`: three rows and no more. Only the state side asks for it
- *   (`tools/codex/live-region.ts`), until #4839 PR-3 changes what it answers there.
- */
-export type CodexFooterLimit = 'wrapped-footer' | 'three-rows';
-
 /** One key hint of codex's footer, whole: a key of up to 12 code points without a blank, then what it does. */
 const CODEX_FOOTER_HINT = /^\S{1,12} (?:for agents|for shortcuts|to interrupt|twice to interrupt|to queue|to queue message)$/u;
 
@@ -420,7 +409,6 @@ function isCodexFooterRow(chars: AttributedChar[], ruleColour: string | null, hi
  *
  * @param rows - Captured pane lines, ANSI intact, down to the bottom of the frame
  * @param firstRow - Index of the composer's `\u203A` row
- * @param footerLimit - See {@link CodexFooterLimit}; left out by every reader of the send
  * @param climb - Kept by a caller that asks for several `firstRow`s of one frame: the way up
  *   from the bottom is the same for all of them, and is as long as the footer
  * @returns The closing rule's index, or -1 when the row above `firstRow` is not a
@@ -430,25 +418,22 @@ function isCodexFooterRow(chars: AttributedChar[], ruleColour: string | null, hi
 export function findCodexRuleClosingRow(
   rows: string[],
   firstRow: number,
-  footerLimit: CodexFooterLimit = 'wrapped-footer',
   climb: { rule?: number } = {}
 ): number {
   const opening = rows[firstRow - 1];
   if (!isCodexRuleRow(opening)) return -1;
-  climb.rule ??= climbToCodexRule(rows, footerLimit);
+  climb.rule ??= climbToCodexRule(rows);
   return climb.rule > firstRow && isCodexRulePair(rows, firstRow - 1, climb.rule) ? climb.rule : -1;
 }
 
 /**
- * The rule reached from the bottom of the frame over nothing but footer rows
- * ({@link CodexFooterLimit}), or -1. A blank row, a composer row and the top of the
- * frame end the climb.
+ * The rule reached from the bottom of the frame over nothing but footer rows,
+ * or -1. A blank row, a composer row and the top of the frame end the climb.
  */
-function climbToCodexRule(rows: string[], footerLimit: CodexFooterLimit): number {
+function climbToCodexRule(rows: string[]): number {
   let end = rows.length - 1;
   while (end >= 0 && isBlankRow(rows[end])) end--;
-  const maxRows = footerLimit === 'three-rows' ? CODEX_RULE_FOOTER_MAX_ROWS : Infinity;
-  for (let i = end; i >= 0 && end - i <= maxRows; i--) {
+  for (let i = end; i >= 0; i--) {
     // `includes` first: the climb may be as long as the frame.
     if (rows[i].includes('\u2500') && isCodexRuleRow(rows[i])) {
       return end - i <= CODEX_RULE_FOOTER_MAX_ROWS || isCodexFooterRows(rows, i, end) ? i : -1;
@@ -634,13 +619,9 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  * the row it took is the composer instead, read to the end of the frame.
  *
  * @param lines - Captured pane lines, ANSI-bearing; trailing blank rows are tolerated
- * @param footerLimit - See {@link CodexFooterLimit}; left out by every reader of the send
  * @returns The composer's row span, or null when no composer is on screen
  */
-export function findCodexInputBox(
-  lines: string[],
-  footerLimit: CodexFooterLimit = 'wrapped-footer'
-): CodexInputBox | null {
+export function findCodexInputBox(lines: string[]): CodexInputBox | null {
   // The bottom-most live row under a rule whose closing rule is not confirmed.
   let unclosed = -1;
   const climb = {};
@@ -649,7 +630,7 @@ export function findCodexInputBox(
     if (isBlankRow(lines[first])) continue;
     if (isBlankRow(lines[first + 1]) && ++blocks > CODEX_TRAILING_BLOCK_SCAN) break;
     if (!isCodexRuledComposerRow(lines, first)) continue;
-    const closing = findCodexRuleClosingRow(lines, first, footerLimit, climb);
+    const closing = findCodexRuleClosingRow(lines, first, climb);
     if (closing >= 0) return { firstRow: first, lastRow: Math.min(closing - 1, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
     if (unclosed < 0) unclosed = first;
   }
@@ -660,7 +641,7 @@ export function findCodexInputBox(
   const block = findCodexBlockBox(lines);
   for (let first = (block?.firstRow ?? unclosed) - 1; first > 0; first--) {
     if (!isCodexRuledComposerRow(lines, first)) continue;
-    const closing = findCodexRuleClosingRow(lines, first, footerLimit, climb);
+    const closing = findCodexRuleClosingRow(lines, first, climb);
     let end = closing >= 0 ? closing - 1 : lines.length - 1;
     while (end > first && isBlankRow(lines[end])) end--;
     return { firstRow: first, lastRow: Math.min(end, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };

@@ -7,6 +7,7 @@ import type { NormalizedFrame } from '../types';
 import { stripAnsi } from '../../ansi';
 import { THINKING_TAIL_LINE_COUNT } from '@/config/thinking-constants';
 import { readCodexGlyphRowKind } from './cli-patterns';
+import { readCodexTurnScreen } from './turn-region';
 
 /**
  * Codex activity-marker pattern
@@ -136,6 +137,8 @@ const CODEX_COMPOSER_SEARCH_ROWS = 8;
  * @returns True while Codex is still generating
  */
 export function isCodexTurnActive(lines: string[], tailLineCount: number): boolean {
+  const reading = readCodexTurnScreen(lines.join('\n'));
+  if (reading !== null) return reading.turnActive;
   const tailWindow = stripAnsi(lines.slice(Math.max(0, lines.length - tailLineCount)).join('\n'));
 
   // 1. Live status line — unambiguous, never survives the end of a turn.

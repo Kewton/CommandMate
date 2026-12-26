@@ -1000,6 +1000,36 @@ function buildT5Scenes(): T5Scene[] {
       running(),
       DEFAULT_DRAFT,
       footerRows('5 rows')
+    ),
+    t5(
+      'stale-box-plain-dialog-indented',
+      '[対照] stale box with an indented plain › 1. under the status bar -> waiting/prompt_detected',
+      [E1_LINE],
+      {
+        status: WAITING_PROMPT,
+        activePrompt: true,
+        turnActive: false,
+        interrupted: false,
+        atBottom: false,
+        dialog: null,
+      },
+      DEFAULT_DRAFT,
+      [MODEL, '  › 1. Yes, proceed (y)', '  2. No']
+    ),
+    t5(
+      'stale-box-plain-dialog-column0',
+      '[対照] stale box with a column-0 plain › 1. under the status bar -> waiting/prompt_detected',
+      [E1_LINE],
+      {
+        status: WAITING_PROMPT,
+        activePrompt: true,
+        turnActive: false,
+        interrupted: false,
+        atBottom: false,
+        dialog: null,
+      },
+      DEFAULT_DRAFT,
+      [MODEL, '› 1. Yes, proceed (y)', '  2. No']
     )
   );
 
