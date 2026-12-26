@@ -22,7 +22,7 @@ import { appendFileSync, existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { ExitCode, getErrorMessage, type UpdateOptions } from '../types';
 import { CLILogger } from '../utils/logger';
-import { getPackageJsonPath } from '../utils/paths';
+import { getPackageJsonPath, getServerLogPath } from '../utils/paths';
 import { ensureConfigDir, isGlobalInstall, isNpxExecution } from '../utils/install-context';
 import { getEnvPath } from '../utils/env-setup';
 import { getDaemonManagerFactory } from '../utils/daemon-factory';
@@ -35,6 +35,7 @@ import {
 import { warmNpxLatest, spawnNpxDaemon } from '../utils/npx-runner';
 import { compareVersions, isComparableVersion } from '../utils/semver';
 import { waitForReady } from '../utils/health-check';
+import { reportStartFailure, scheduleStillStartingNotices } from '../utils/start-outcome';
 import { listRunningWorktreeServers } from '../utils/worktree-servers';
 import { confirm, isInteractive, closeReadline } from '../utils/prompt';
 import { resolveAuthToken } from '../utils/api-client';
@@ -254,7 +255,8 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
     logger.info('Restarting the server...');
     // The daemon spawns `npm run start` with cwd = getPackageRoot()
     // (daemon.ts:102-107), so the restarted server uses the updated dist.
-    await daemonManager.start({ dev: false });
+    const startCalledAt = Date.now();
+    const pid = await daemonManager.start({ dev: false });
 
     // (a) PID liveness is a precondition for the HTTP probe
     if (!(await daemonManager.isRunning())) {
@@ -276,7 +278,22 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
 
     // (c) poll until readiness is proven
     logger.info('Waiting for the server to become ready...');
-    const readiness = await waitForReady(baseUrl, { token: resolveAuthToken() });
+    const logPath = getServerLogPath();
+    const stopWaitingNotices = scheduleStillStartingNotices(Date.now(), {
+      serverLabel: 'Main server',
+      pid,
+      logPath,
+      includeCtrlC: false,
+    });
+    let readiness: Awaited<ReturnType<typeof waitForReady>> = 'timeout';
+    try {
+      readiness = await waitForReady(baseUrl, {
+        token: resolveAuthToken(),
+        isRunning: () => daemonManager.isRunning(),
+      });
+    } finally {
+      stopWaitingNotices();
+    }
 
     if (readiness === 'ready') {
       logger.success(`CommandMate v${installedVersion} is ready at ${baseUrl}`);
@@ -296,6 +313,18 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
       );
       printPostUpdateNotes();
       process.exit(ExitCode.SUCCESS);
+      return;
+    }
+
+    if (readiness === 'exited') {
+      reportStartFailure({
+        serverLabel: 'Main server',
+        pid,
+        logPath,
+        startCalledAt,
+      });
+      printManualRestartGuidance();
+      process.exit(ExitCode.START_FAILED);
       return;
     }
 

@@ -1623,6 +1623,62 @@ describe('start --daemon の理由・合言葉・生存の見方（Issue #5002�
       withinTolerance: expectedOffsetsMs.map(() => true),
     });
   });
+
+  it('起こした後の生存の確かめが例外を投げても、子を止めずに失敗として返す', async () => {
+    const world = freshWorld('opens-now');
+    const livenessError = 'LIVENESS_CHECK_FAILED_5002';
+    const originalIsRunning = DaemonManager.prototype.isRunning;
+    let isRunningCalls = 0;
+    const isRunningSpy = vi
+      .spyOn(DaemonManager.prototype, 'isRunning')
+      .mockImplementation(function (this: DaemonManager): Promise<boolean> {
+        isRunningCalls += 1;
+        if (isRunningCalls === 2) {
+          return Promise.reject(new Error(livenessError));
+        }
+        return originalIsRunning.call(this);
+      });
+    try {
+      const { result } = await startDaemonUnderModel({ daemon: true });
+      const observation = world.observe(result.exitCode);
+      const pidText = existsSync(world.mainPidFile)
+        ? readFileSync(world.mainPidFile, 'utf8')
+        : '';
+      const startFailedOnStderr = world.stderr
+        .flatMap((text) => stripAnsi(text).split('\n'))
+        .filter((line) => line.includes(`Start failed: ${livenessError}`)).length;
+      const summary = {
+        ok: result.ok,
+        exitCode: result.exitCode,
+        saidSuccess: observation.saidSuccess,
+        saidReady: observation.saidReady,
+        saidStillStarting: observation.saidStillStarting,
+        startFailedOnStderr,
+        stopCalls: world.stopCalls,
+        stoppedBySignal: world.stoppedBySignal,
+        pidFileRecorded: existsSync(world.mainPidFile),
+        recordedPid: pidText === '' ? null : parseInt(pidText.split('\n')[0], 10),
+        securityFailureCount: world.securityEvents.filter(
+          (event) => event.action === 'failure'
+        ).length,
+      };
+      expect(summary).toStrictEqual({
+        ok: false,
+        exitCode: ExitCode.UNEXPECTED_ERROR,
+        saidSuccess: false,
+        saidReady: false,
+        saidStillStarting: false,
+        startFailedOnStderr: 1,
+        stopCalls: 0,
+        stoppedBySignal: false,
+        pidFileRecorded: true,
+        recordedPid: world.currentPid,
+        securityFailureCount: 1,
+      });
+    } finally {
+      isRunningSpy.mockRestore();
+    }
+  });
 });
 
 describe('update の起動の見分け（Issue #5002）', () => {

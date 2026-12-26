@@ -704,7 +704,7 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
   );
 
   logger.info('Starting the CommandMate server...');
-  const started = await runStart({ daemon: true, port: options.port });
+  const started = await runStart({ daemon: true, port: options.port }, { wait: false });
   if (!started.ok) {
     consumePairingHandoff(pairing.filePath);
     restoreEnv();

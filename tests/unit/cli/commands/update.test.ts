@@ -19,6 +19,7 @@ vi.mock('dotenv', () => ({
 vi.mock('../../../../src/cli/utils/paths', () => ({
   getPackageJsonPath: vi.fn(() => '/mock/global/commandmate/package.json'),
   getPackageRoot: vi.fn(() => '/mock/global/commandmate'),
+  getServerLogPath: vi.fn(() => '/mock/home/.commandmate/logs/server.log'),
 }));
 vi.mock('../../../../src/cli/utils/install-context', () => ({
   isGlobalInstall: vi.fn(() => true),
@@ -162,7 +163,7 @@ async function runWithTimers(options: UpdateOptions): Promise<void> {
   vi.useFakeTimers();
   try {
     const promise = updateCommand(options);
-    await vi.advanceTimersByTimeAsync(35_000);
+    await vi.advanceTimersByTimeAsync(305_000);
     await promise;
   } finally {
     vi.useRealTimers();
