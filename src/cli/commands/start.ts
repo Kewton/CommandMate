@@ -20,6 +20,7 @@ import { REVERSE_PROXY_WARNING } from '../config/security-messages';
 import { validateIssueNoResult } from '../utils/input-validators';
 import { PortAllocator } from '../utils/port-allocator';
 import { DbPathResolver } from '../utils/resource-resolvers';
+import { reportStartFailure, waitForStartOutcome, type StartOutcome } from '../utils/start-outcome';
 import { generateToken, hashToken, parseDuration } from '../../lib/security/auth';
 
 const logger = new CLILogger();
@@ -65,6 +66,14 @@ export interface StartResult {
   pid?: number;
   /** Foreground mode exits from the child 'close' handler, so the caller must not exit */
   foreground?: boolean;
+  /** Set only after a daemon child was spawned and watched (not when waiting is skipped) */
+  outcome?: StartOutcome;
+}
+
+/** Optional behavior of a start run, passed as the second argument of runStart. */
+export interface StartWaitOptions {
+  /** false: return right after spawning without watching listening or liveness (remote) */
+  wait?: boolean;
 }
 
 /**
@@ -74,7 +83,10 @@ export interface StartResult {
  * Issue #136: Support --issue and --auto-port flags for worktree servers
  * Issue #331: Support --auth, --auth-expire, --https, --cert, --key, --allow-http
  */
-export async function runStart(options: StartOptions): Promise<StartResult> {
+export async function runStart(
+  options: StartOptions,
+  waitOptions: StartWaitOptions = {}
+): Promise<StartResult> {
   try {
     // Issue #136: Validate issue number if provided
     if (options.issue !== undefined) {
@@ -230,8 +242,10 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
         process.env.CM_TRUST_PROXY = 'true';
       }
 
+      const startCalledAt = Date.now();
+      let pid: number;
       try {
-        const pid = await daemonManager.start({
+        pid = await daemonManager.start({
           dev: options.dev,
           port: port,
           // Issue #136: Pass DB path for worktree servers
@@ -243,35 +257,6 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
           key: options.key,
           allowHttp: options.allowHttp,
         });
-
-        logger.success(`${serverLabel} started in background (PID: ${pid})`);
-
-        // dotenv never overrides a pre-existing process.env, but daemon.ts hands the child
-        // {...process.env, ...parsed}. Resolve with the same precedence or the reported URL
-        // points at whatever CM_PORT the shell exported instead of the port the server is on.
-        const effectiveEnv = {
-          ...process.env,
-          ...(mainEnvResult.parsed || {}),
-          ...(envResult.parsed || {}),
-        };
-        const actualPort = port || parseInt(effectiveEnv.CM_PORT || '3000', 10);
-        const bind = effectiveEnv.CM_BIND || '127.0.0.1';
-        const url = `${protocol}://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${actualPort}`;
-        logger.info(`URL: ${url}`);
-
-        // Issue #331: Show token to user (shown once, not persisted)
-        if (authToken) {
-          displayAuthToken(authToken);
-        }
-
-        logSecurityEvent({
-          timestamp: new Date().toISOString(),
-          command: 'start',
-          action: 'success',
-          details: `Daemon started (PID: ${pid})${options.issue !== undefined ? ` (Issue #${options.issue})` : ''}${options.auth ? ' [auth enabled]' : ''}`,
-        });
-
-        return { ok: true, exitCode: ExitCode.SUCCESS, url, pid };
       } catch (error) {
         const message = getErrorMessage(error);
         logger.error(`Failed to start daemon: ${message}`);
@@ -285,6 +270,106 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 
         return { ok: false, exitCode: ExitCode.START_FAILED };
       }
+
+      // dotenv never overrides a pre-existing process.env, but daemon.ts hands the child
+      // {...process.env, ...parsed}. Resolve with the same precedence or the reported URL
+      // points at whatever CM_PORT the shell exported instead of the port the server is on.
+      const effectiveEnv = {
+        ...process.env,
+        ...(mainEnvResult.parsed || {}),
+        ...(envResult.parsed || {}),
+      };
+      const actualPort = port || parseInt(effectiveEnv.CM_PORT || '3000', 10);
+      const bind = effectiveEnv.CM_BIND || '127.0.0.1';
+      const url = `${protocol}://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${actualPort}`;
+
+      const reportListeningSuccess = (): void => {
+        logger.success(`${serverLabel} started in background (PID: ${pid})`);
+        logger.info(`URL: ${url}`);
+
+        // Issue #331: Show token to user (shown once, not persisted)
+        if (authToken) {
+          displayAuthToken(authToken);
+        }
+
+        logSecurityEvent({
+          timestamp: new Date().toISOString(),
+          command: 'start',
+          action: 'success',
+          details: `Daemon started (PID: ${pid})${options.issue !== undefined ? ` (Issue #${options.issue})` : ''}${options.auth ? ' [auth enabled]' : ''}`,
+        });
+      };
+
+      if (waitOptions.wait === false) {
+        reportListeningSuccess();
+        return { ok: true, exitCode: ExitCode.SUCCESS, url, pid };
+      }
+
+      // Wait for the listening check from the same env layering daemon.ts gives the child:
+      // process.env, then the main .env, then --port.
+      const waitEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(mainEnvResult.parsed || {}),
+      };
+      if (port) {
+        waitEnv.CM_PORT = String(port);
+      }
+      const rawWaitPort =
+        waitEnv.CM_PORT !== undefined ? waitEnv.CM_PORT : waitEnv.MCBD_PORT;
+      const rawWaitBind =
+        waitEnv.CM_BIND !== undefined ? waitEnv.CM_BIND : waitEnv.MCBD_BIND;
+      const waitPort = parseInt(rawWaitPort || '3000', 10);
+      const waitBind = rawWaitBind || '127.0.0.1';
+      const waitHost = waitBind === '0.0.0.0' ? '127.0.0.1' : waitBind;
+
+      const outcome = await waitForStartOutcome({
+        host: waitHost,
+        port: waitPort,
+        pid,
+        serverLabel,
+        getLogPath: () => getServerLogPath(options.issue),
+        isRunning: () => daemonManager.isRunning(),
+      });
+
+      if (outcome === 'listening') {
+        reportListeningSuccess();
+        return { ok: true, exitCode: ExitCode.SUCCESS, url, pid, outcome };
+      }
+
+      const logPath = getServerLogPath(options.issue);
+
+      if (outcome === 'exited') {
+        reportStartFailure({
+          serverLabel,
+          pid,
+          logPath,
+          startCalledAt,
+        });
+        logSecurityEvent({
+          timestamp: new Date().toISOString(),
+          command: 'start',
+          action: 'failure',
+          details: `Daemon exited before listening (PID: ${pid})${options.issue !== undefined ? ` (Issue #${options.issue})` : ''}${options.auth ? ' [auth enabled]' : ''}`,
+        });
+        return { ok: false, exitCode: ExitCode.START_FAILED, url, pid, outcome };
+      }
+
+      logger.warn(
+        `${serverLabel} is still starting (PID: ${pid}). It has NOT been confirmed to be usable yet.`
+      );
+      logger.info(`URL: ${url}`);
+      logger.info(`Server log: ${logPath}`);
+      logger.info('Check the server with "commandmate status".');
+      if (authToken) {
+        displayAuthToken(authToken);
+      }
+      logSecurityEvent({
+        timestamp: new Date().toISOString(),
+        command: 'start',
+        action: 'warning',
+        details: `Daemon still starting (PID: ${pid})${options.issue !== undefined ? ` (Issue #${options.issue})` : ''}${options.auth ? ' [auth enabled]' : ''}`,
+      });
+      return { ok: true, exitCode: ExitCode.SUCCESS, url, pid, outcome };
     }
 
     // Foreground mode (default)
