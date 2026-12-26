@@ -5,9 +5,9 @@
  * `deps.spawnSync` that answers with the raw text of the real command (`git worktree list --porcelain`,
  * `gh pr list --json`, `commandmate ls --json`, `tmux list-sessions`, `ps`), so the count of flow-wip.mjs
  * is the real one. Nothing reaches GitHub, a server, tmux or the process table; every file is under
- * os.tmpdir(). Only B16 starts a child, with an empty PATH and a HOME of its own.
+ * os.tmpdir(). Only B16, B42 and B50 start a child, with a PATH that holds no real command and a HOME of its own.
  *
- * Each row carries one mark: `[先に赤]` calls the product and is red until it exists, by the value it
+ * Each row up to B35 carries one mark: `[先に赤]` calls the product and is red until it exists, by the value it
  * observes and not by a failed import; `[対照]` checks the test's own tools and is green from the start.
  *
  * In the report, `now` and `add` of `heavy` are runs and its `limit` is the minutes left.
@@ -22,7 +22,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { main as productMain } from '../../../../scripts/orchestrate/flow-preflight.mjs';
+import { CLI_TOOL_IDS } from '@/lib/cli-tools/types';
+import { TOOLS, main as productMain } from '../../../../scripts/orchestrate/flow-preflight.mjs';
 import {
   type LimitName,
   type LimitObservation,
@@ -63,7 +64,9 @@ interface Limit extends LimitObservation {
 interface Report {
   exit: number | null;
   limits: Limit[];
+  namespace: string | null;
   seats: Seat[] | null;
+  unmerged: string[] | null;
   notCounted: { primary: number | null; otherServers: number | null };
   heavy: {
     running: number | null;
@@ -86,6 +89,8 @@ interface Run {
   missing: boolean;
   code: number | null;
   json: Report;
+  /** The lines of stdout. */
+  out: string[];
   err: string;
   calls: Call[];
   fsCalls: string[];
@@ -95,7 +100,9 @@ interface Run {
 const NO_REPORT: Report = {
   exit: null,
   limits: [],
+  namespace: '(no report)',
   seats: [],
+  unmerged: ['(no report)'],
   notCounted: { primary: null, otherServers: null },
   heavy: { running: null, planned: null, minutesEach: null, needed: null, left: null, formula: '(no report)' },
   lanes: null,
@@ -118,6 +125,9 @@ async function loadMain(file: string): Promise<Main | null> {
   const loaded = (await import(/* @vite-ignore */ pathToFileURL(file).href)) as { main: Main };
   return loaded.main;
 }
+
+/** The line for people that belongs to one limit. */
+const lineOf = (run: Run, name: LimitName): string => run.err.split('\n').find((line) => line.startsWith(`${name}:`)) ?? '(no such line)';
 
 const limitOf = (run: Run, name: LimitName): Limit => run.json.limits.find((limit) => limit.name === name) ?? NO_LIMIT;
 
@@ -149,6 +159,10 @@ interface Tree {
 }
 interface World {
   root: string;
+  /** Where the product is run from. */
+  cwd: string;
+  /** The real path of a place; `null` when it cannot be read. A place under /work that is not here is itself. */
+  realpaths: Record<string, string | null>;
   /** Worktree branches with commits of their own: each is counted. */
   branches: number;
   /** Worktree branches whose tip is still develop's: flow-wip reads them as merged. */
@@ -231,6 +245,8 @@ function makeWorld({
   fs.writeFileSync(path.join(root, '.commandmate', 'flow.yaml'), yaml);
   return {
     root,
+    cwd: '/work/thing',
+    realpaths: {},
     branches: 0,
     uncommitted: 0,
     trees: [PRIMARY, ...seatedTrees(seats)],
@@ -320,10 +336,25 @@ function fakeSpawn(world: World, calls: Call[]) {
   };
 }
 
-/** The real fs, with the name of every function that is called. */
-function recordingFs(names: string[]): typeof fs {
+function realpathIn(world: World, at: string): string {
+  if (at in world.realpaths) {
+    const real = world.realpaths[at];
+    if (real === null) throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${at}'`), { code: 'ENOENT' });
+    return real;
+  }
+  return at.startsWith('/work/') ? at : fs.realpathSync(at);
+}
+
+/** The real fs, with the name of every function that is called; the real paths are the world's. */
+function recordingFs(world: World, names: string[]): typeof fs {
   return new Proxy(fs, {
     get(target, key) {
+      if (key === 'realpathSync') {
+        return (at: string): string => {
+          names.push('realpathSync');
+          return realpathIn(world, at);
+        };
+      }
       const value: unknown = Reflect.get(target, key);
       if (typeof value !== 'function') return value;
       return (...args: unknown[]): unknown => {
@@ -334,26 +365,26 @@ function recordingFs(names: string[]): typeof fs {
   });
 }
 
-async function run(world: World, argv: string[], file = PRODUCT): Promise<Run> {
+async function run(world: World, argv: string[], file = PRODUCT, json = true): Promise<Run> {
   const main = await loadMain(file);
   const calls: Call[] = [];
   const fsCalls: string[] = [];
-  if (main === null) return { missing: true, code: null, json: NO_REPORT, err: '', calls, fsCalls };
+  if (main === null) return { missing: true, code: null, json: NO_REPORT, out: [], err: '', calls, fsCalls };
   const out: string[] = [];
   const err: string[] = [];
-  const code = main([...argv, '--json'], {
+  const code = main(json ? [...argv, '--json'] : argv, {
     spawnSync: fakeSpawn(world, calls),
     monoNow: () => 0,
     wallNow: () => NOW,
-    cwd: world.root,
+    cwd: world.cwd,
     env: {},
-    fs: recordingFs(fsCalls),
+    fs: recordingFs(world, fsCalls),
     selfPid: SELF_PID,
     stdout: (line: string) => out.push(line),
     stderr: (line: string) => err.push(line),
   });
-  const json = out.length === 0 ? NO_REPORT : (JSON.parse(out.join('\n')) as Report);
-  return { missing: false, code, json, err: err.join('\n'), calls, fsCalls };
+  const report = out.length === 0 ? NO_REPORT : (JSON.parse(out.join('\n')) as Report);
+  return { missing: false, code, json: report, out, err: err.join('\n'), calls, fsCalls };
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +635,31 @@ describe('the worker seats (#4368)', () => {
     expect(limitOf(r, 'heavy').answer).toBe('ok');
   });
 
+  const LS_BROKEN: { title: string; world: () => World; says: string }[] = [
+    { title: 'a row has no state of its seats', world: lastWith('sessionStatusByInstance', undefined), says: '席の状態が無い行' },
+    { title: 'two rows have one place', world: lastWith('path', '/work/thing'), says: '同じ場所の作業木が 2 つ' },
+    {
+      title: 'the tool of a seat that is up is told by neither the roster nor its id',
+      world: lsAnswer((rows) =>
+        rows.map((row, i) =>
+          i === rows.length - 1 ? { ...row, agentInstances: [], sessionStatusByInstance: { mystery: { isRunning: true } } } : row
+        )
+      ),
+      says: '起きている席の道具が分からない',
+    },
+    {
+      title: 'no row has a namespace',
+      world: lsAnswer((rows) => rows.map((row) => ({ ...row, tmuxSession: `mcbd-claude-${String(row.id)}` }))),
+      says: '名前空間が 1 つに決まらない',
+    },
+  ];
+  it.each(LS_BROKEN)('B48 $title: unreadable, with its own reason', async ({ world, says }) => {
+    const r = await run(world(), request());
+    expect(r.code).toBe(61);
+    expect(limitOf(r, 'workers')).toMatchObject({ now: null, answer: 'unreadable' });
+    expect(limitOf(r, 'workers').reason).toContain(says);
+  });
+
   it('[先に赤] B7 resting seats and other repositories count; the main checkout and a seat tmux has not do not', async () => {
     const world = makeWorld({
       trees: [
@@ -738,7 +794,7 @@ describe('the worker seats (#4368)', () => {
     ];
 
     it('[先に赤] B24 the place decides the worktree, and the longer tool name is read first', async () => {
-      const r = await run(makeWorld({ trees, tmux }), request());
+      const r = await run(makeWorld({ cwd: '/work/x', trees, tmux }), request());
       expect(r.code).toBe(0);
       expect(seatsOf(r)).toStrictEqual([
         { tool: 'opencode-v2', worktree: 'x-issue-1', session: 'mcbd-0a1b2c3d-opencode-v2-x-issue-1', lsSaysStopped: false },
@@ -750,7 +806,7 @@ describe('the worker seats (#4368)', () => {
     it('[先に赤] B24 the same name in a place the list does not know is unreadable, not a seat of the main checkout', async () => {
       const known = [tree('x', [instance('claude', 'claude')], '/work/x'), trees[1]];
       const moved = tmux.map((line) => (line.includes('x-issue-9') ? `mcbd-${OWN}-claude-x-issue-9:/work/x-issue-9` : line));
-      const r = await run(makeWorld({ trees: known, tmux: moved }), request());
+      const r = await run(makeWorld({ cwd: '/work/x', trees: known, tmux: moved }), request());
       expect(r.code).toBe(61);
       expect(limitOf(r, 'workers')).toMatchObject({ now: null, answer: 'unreadable' });
       expect(seatsOf(r)).toBeNull();
@@ -1072,6 +1128,262 @@ describe('it only reads (#4368)', () => {
     });
     expect(child.status).toBe(2);
     expect(child.stderr).toContain('--lane');
+  });
+});
+
+describe('where it is run from, and whose list it reads (#4368)', () => {
+  it('B36 the list of another server, while our own seats are in tmux: unreadable, not zero seats; and no reason shows a whole path', async () => {
+    const far = [tree('far', [instance('claude', 'claude')], '/far/far', '/far/far'), tree('far-issue-1', [], '/far/far', '/far/far-issue-1')];
+    const rows = far.map((entry) => ({ ...lsRow(entry), tmuxSession: `mcbd-deadbeef-claude-${entry.id}` }));
+    const world = makeWorld({ seats: 1, cwd: '/work/thing/docs', answer: failing('commandmate', ok(JSON.stringify(rows))) });
+    const r = await run({ ...world, tmux: [...world.tmux, 'mcbd-deadbeef-claude-far:/far/far'] }, request());
+    expect(r.code).toBe(61);
+    expect(limitOf(r, 'workers')).toMatchObject({ now: null, answer: 'unreadable' });
+    expect(limitOf(r, 'workers').reason).toContain('CM_PORT');
+    expect(limitOf(r, 'workers').reason).toContain('流した場所（docs）');
+    expect(r.json.namespace).toBe('deadbeef');
+    expect(lineOf(r, 'workers')).toContain('数えた名前空間 deadbeef');
+    expect(r.json.seats).toBeNull();
+    expect(limitOf(r, 'wip')).toMatchObject({ now: 0, answer: 'ok' });
+    expect(limitOf(r, 'heavy')).toMatchObject({ now: 0, answer: 'ok' });
+    expect(limitOf(r, 'workers').reason).not.toContain('/work');
+    expect(r.err).not.toContain('/work');
+
+    // What a child says, and what is left of it: the last name of a path, and all that is not a path.
+    const said = "cannot open '/private/tmp/tmux-501/default' or /work/thing/x.json: feature/1 https://api.github.com/repos/x";
+    const kept = "cannot open 'default' or x.json: feature/1 https://api.github.com/repos/x";
+    const broken: Answer = { status: 1, stdout: '', stderr: `${said}\n` };
+    const samePlace = [PRIMARY, tree('thing-issue-1', [instance('claude', 'claude')], '/work/thing', '/work/thing')];
+    const cases: { world: World; limit: LimitName; says: string }[] = [
+      { world: makeWorld({ trees: samePlace }), limit: 'workers', says: '同じ場所の作業木が 2 つ在る（thing）' },
+      { world: makeWorld({ answer: failing('commandmate', broken) }), limit: 'workers', says: kept },
+      { world: makeWorld({ answer: failing('tmux', broken) }), limit: 'workers', says: kept },
+      { world: makeWorld({ answer: failing('ps', broken) }), limit: 'heavy', says: kept },
+      {
+        world: makeWorld({ answer: (cmd, args) => (cmd === 'gh' && args.includes('open') ? broken : undefined) }),
+        limit: 'wip',
+        says: kept,
+      },
+    ];
+    for (const { world: failed, limit, says } of cases) {
+      const shown = await run(failed, request());
+      expect(shown.code).toBe(61);
+      expect(limitOf(shown, limit).reason).toContain(says);
+      expect(`${shown.err}\n${shown.out.join('\n')}`).not.toMatch(/\/work|\/private/);
+    }
+
+    const printed: string[] = [];
+    const crashing = makeWorld();
+    const code = (productMain as Main)(request(), {
+      spawnSync: fakeSpawn(crashing, []),
+      monoNow: () => 0,
+      wallNow: () => {
+        throw new Error("no clock at '/private/tmp/clock'");
+      },
+      cwd: crashing.cwd,
+      env: {},
+      fs: recordingFs(crashing, []),
+      selfPid: SELF_PID,
+      stdout: (line: string) => printed.push(line),
+      stderr: (line: string) => printed.push(line),
+    });
+    expect(code).toBe(1);
+    expect(printed.join('\n')).toContain("unexpected error: no clock at 'clock'");
+    expect(printed.join('\n')).not.toMatch(/\/work|\/private/);
+  });
+
+  type Start = { title: string; cwd: string; realpaths: Record<string, string | null> };
+  const INSIDE: Start[] = [
+    { title: 'a folder in a worktree', cwd: '/work/thing-issue-1/src/lib', realpaths: {} },
+    { title: 'the root of a worktree', cwd: '/work/thing-issue-1', realpaths: {} },
+    { title: 'a symlink into a worktree', cwd: '/links/here', realpaths: { '/links/here': '/work/thing-issue-1/docs' } },
+    { title: 'a folder in the main checkout', cwd: '/work/thing/docs', realpaths: {} },
+  ];
+  it.each(INSIDE)('B37 run from $title: the seats are counted as ever', async ({ cwd, realpaths }) => {
+    const r = await run(makeWorld({ seats: 1, cwd, realpaths }), request());
+    expect(r.code).toBe(0);
+    expect(limitOf(r, 'workers')).toMatchObject({ now: 1, answer: 'ok' });
+    expect(seatsOf(r)).toStrictEqual([
+      { tool: 'claude', worktree: 'thing-issue-1', session: 'mcbd-0a1b2c3d-claude-thing-issue-1', lsSaysStopped: false },
+    ]);
+  });
+
+  const OUTSIDE: Start[] = [
+    { title: 'only shares its beginning with a worktree', cwd: '/work/thing-issue-10', realpaths: {} },
+    { title: 'has no real path', cwd: '/work/thing-issue-1', realpaths: { '/work/thing-issue-1': null } },
+  ];
+  it.each(OUTSIDE)('B38 the place it is run from $title: unreadable', async ({ cwd, realpaths }) => {
+    const world = makeWorld({ cwd, realpaths, trees: seatedTrees(1), tmux: seatedLines(1) });
+    const r = await run(world, request());
+    expect(r.code).toBe(61);
+    expect(limitOf(r, 'workers')).toMatchObject({ now: null, answer: 'unreadable' });
+    expect(limitOf(r, 'workers').reason).toContain('流した場所');
+    expect(limitOf(r, 'workers').reason).not.toContain('/work');
+  });
+
+  it('B39 the namespace that was counted is in the line and in the report', async () => {
+    const r = await run(makeWorld(), request());
+    expect(r.code).toBe(0);
+    expect(r.json.namespace).toBe('0a1b2c3d');
+    expect(lineOf(r, 'workers')).toContain('数えた名前空間 0a1b2c3d');
+  });
+
+  it('B39 when the list cannot be read, the namespace is not known', async () => {
+    const r = await run(makeWorld({ answer: failing('commandmate', FAILED) }), request());
+    expect(r.code).toBe(61);
+    expect(r.json.namespace).toBeNull();
+    expect(lineOf(r, 'workers')).toContain('数えた名前空間 不明');
+  });
+});
+
+describe('the lines for people (#4368)', () => {
+  const NEXT_STEP = '始めない。対応は docs/orchestrate/exit-codes.md の flow-preflight の節';
+
+  it('B43 at 0 there is no next step', async () => {
+    const r = await run(makeWorld(), request());
+    expect(r.code).toBe(0);
+    expect(r.err).not.toContain('始めない');
+  });
+
+  it.each([
+    { code: 60, world: () => makeWorld({ branches: 9 }) },
+    { code: 61, world: () => makeWorld({ answer: failing('commandmate', FAILED) }) },
+  ])('B43 at $code the last line is the next step', async ({ code, world }) => {
+    const r = await run(world(), request());
+    expect(r.code).toBe(code);
+    expect(r.err.split('\n').pop()).toBe(NEXT_STEP);
+  });
+
+  it.each([
+    { title: 'two', world: () => makeWorld({ branches: 2 }), text: '数えた枝: feature/1、feature/2', unmerged: ['feature/1', 'feature/2'] },
+    { title: 'none', world: () => makeWorld(), text: '数えた枝: 無し', unmerged: [] },
+    { title: 'unreadable', world: () => makeWorld({ branches: 2, answer: githubDown }), text: '数えた枝: 読めない', unmerged: null },
+  ])('B44 the branches that were counted are named: $title', async ({ world, text, unmerged }) => {
+    const r = await run(world(), request());
+    expect(lineOf(r, 'wip')).toContain(text);
+    expect(r.json.unmerged).toStrictEqual(unmerged);
+  });
+
+  it('B45 what became of each override is said in the line of its own limit', async () => {
+    const world = makeWorld({ branches: 9, answer: failing('commandmate', FAILED) });
+    const overrides = ['wip=PM approved the ninth', 'workers=PM counted by hand', 'heavy=PM thought it was long'];
+    const r = await run(world, request({ overrides }));
+    expect(r.code).toBe(0);
+    expect(lineOf(r, 'wip')).toContain('overridden: PM approved the ninth');
+    expect(lineOf(r, 'workers')).toContain('overridden: PM counted by hand');
+    expect(lineOf(r, 'heavy')).toContain('heavy の上書きは使われなかった（PM thought it was long）');
+    expect(lineOf(r, 'heavy')).not.toContain('overridden');
+  });
+
+  it('B46 it says it is advice, and repeats what every lane declared', async () => {
+    const lanes = [lane('alpha', { branches: 1, workers: 2, heavy: 3 }), lane('beta', { subagents: null })];
+    const r = await run(makeWorld(), request({ lanes }));
+    const lines = r.err.split('\n');
+    expect(lines).toContain('flow-preflight: 着手前の検査（全レーンの合計）。助言で、許可・予約ではない');
+    expect(lines).toContain('レーン alpha: branches 1・workers 2・heavy 3・subagents 0');
+    expect(lines).toContain('レーン beta: branches 0・workers 0・heavy 0・subagents 申告なし');
+  });
+
+  it.each([
+    { code: 0, branches: 0 },
+    { code: 60, branches: 9 },
+  ])('B47 without --json stdout is empty and all else is the same: $code', async ({ code, branches }) => {
+    const world = makeWorld({ branches, seats: 1 });
+    const withJson = await run(world, request());
+    const without = await run(world, request(), PRODUCT, false);
+    expect([withJson.code, without.code]).toEqual([code, code]);
+    expect(withJson.out).toHaveLength(1);
+    expect(without.out).toEqual([]);
+    expect(without.err).toBe(withJson.err);
+    expect(without.err).toContain('flow-preflight: exit');
+  });
+});
+
+describe('more of the arguments (#4368)', () => {
+  it.each([
+    { title: 'ESC', char: '\u001b' },
+    { title: 'VT', char: '\u000b' },
+    { title: 'FF', char: '\u000c' },
+    { title: 'NEL', char: '\u0085' },
+    { title: 'NUL', char: '\u0000' },
+  ])('B40 a reason with $title: 2, and nothing is read', async ({ char }) => {
+    const r = await run(makeWorld(), request({ overrides: [`wip=approved${char}wip ok`] }));
+    expect(r.code).toBe(2);
+    expect(r.calls).toEqual([]);
+    expect(r.fsCalls).toEqual([]);
+  });
+
+  it.each([
+    { title: 'ESC', char: '\u001b' },
+    { title: 'NEL', char: '\u0085' },
+  ])('B40 a lane name with $title: 2, nothing is read, and the character is not printed', async ({ char }) => {
+    const r = await run(makeWorld(), request({ lanes: [lane(`al${char}pha`)] }));
+    expect(r.code).toBe(2);
+    expect(r.calls).toEqual([]);
+    expect(r.fsCalls).toEqual([]);
+    expect(r.err).not.toContain(char);
+  });
+
+  it.each([
+    { title: '--until twice', argv: [...request(), '--until', until(60)] },
+    { title: '--urgent twice', argv: [...request(), '--urgent', 'none'] },
+    { title: 'a day the month does not have', argv: ['--lane', lane('a'), '--until', '2026-02-30T18:00:00+09:00', '--urgent', 'none'] },
+    { title: 'an urgent Issue without its mark', argv: request({ urgent: '4918' }) },
+    { title: 'an unknown argument', argv: [...request(), '--force'] },
+  ])('B49 $title: 2, and nothing is read', async ({ argv }) => {
+    const r = await run(makeWorld(), argv);
+    expect(r.code).toBe(2);
+    expect(r.calls).toEqual([]);
+    expect(r.fsCalls).toEqual([]);
+  });
+
+  it('B41 the tools it can read are those CommandMate has', () => {
+    expect([...TOOLS].sort()).toEqual([...CLI_TOOL_IDS].sort());
+    expect(new Set(TOOLS).size).toBe(TOOLS.length);
+  });
+});
+
+describe('as a real child (#4368)', () => {
+  /** Only what is in `bin` can be found, and the home is empty: nothing real is reached. */
+  function start(file: string, argv: string[], bin: string) {
+    return spawnSync(process.execPath, [file, ...argv], {
+      cwd: home,
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: { NODE_ENV: 'test', HOME: home, PATH: bin },
+    });
+  }
+
+  it.each([
+    { title: 'the file', target: PRODUCT, inside: '' },
+    { title: 'its folder', target: TOOLS_DIR, inside: 'flow-preflight.mjs' },
+  ])('B42 started through a symlink to $title it still runs: 2, not a silent 0', ({ target, inside }) => {
+    const link = path.join(mkTemp('preflight-4368-link-'), 'linked.mjs');
+    fs.symlinkSync(target, link);
+    const child = start(path.join(link, inside), ['--until', until(120), '--urgent', 'none'], lockRoot);
+    expect(child.status).toBe(2);
+    expect(child.stderr).toContain('--lane');
+  });
+
+  const PAST = ['--until', '2020-01-01T00:00:00+09:00', '--urgent', 'none'];
+
+  it('B50 with its own defaults and no command to find: 61', () => {
+    const child = start(PRODUCT, ['--lane', lane('alpha'), ...PAST, '--json'], mkTemp('preflight-4368-bin-'));
+    expect(child.status).toBe(61);
+    const report = JSON.parse(child.stdout) as Report;
+    expect(report.limits.map((limit) => limit.answer)).toEqual(['unreadable', 'unreadable', 'unreadable']);
+  });
+
+  it('B50 with its own defaults, a process table that holds it, and no time left: 60', () => {
+    const bin = mkTemp('preflight-4368-bin-');
+    // The parent of the script is the product itself.
+    fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\necho "$PPID 1 node node flow-preflight.mjs"\n', { mode: 0o755 });
+    const argv = ['--lane', lane('alpha', { heavy: 1 }), ...PAST, '--override', 'wip=no git here', '--override', 'workers=no seats here', '--json'];
+    const child = start(PRODUCT, argv, bin);
+    expect(child.status).toBe(60);
+    const report = JSON.parse(child.stdout) as Report;
+    expect(report.limits.map((limit) => limit.answer)).toEqual(['unreadable', 'unreadable', 'over']);
+    expect(report.heavy).toMatchObject({ running: 0, planned: 1, needed: 30, left: 0 });
   });
 });
 

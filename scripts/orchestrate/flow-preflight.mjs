@@ -13,18 +13,23 @@
  * `unreadable`, never zero, and one limit that fails does not stop the reading of the others.
  * `--override` names one limit and lets that one pass; its answer stays `over` / `unreadable`.
  *
+ * It is run from inside a worktree of the repository: when `commandmate ls` does not list the place it is
+ * run from, the list is another server's (`CM_PORT`), and the seats are `unreadable`.
+ *
  * It is advice, not a permit or a reservation: two runs at once can both see the same room. It only
  * reads: `flow-wip.mjs check`, `commandmate ls --json`, `tmux list-sessions` and `ps`. It writes no file,
  * starts nothing and sends nothing. No other tool calls it.
  *
  * What it cannot see: a branch without a commit (flow-wip reads it as merged, so it is declared in
  * `branches`), the subagents and the runs waiting in the queue (declared), a verify started from the
- * screen, and the seats of another CommandMate server (their number is shown, not counted).
+ * screen, the seats of another CommandMate server (their number is shown, not counted), and a tmux that
+ * answers with nothing while the list says no seat is up (read as no seats).
  *
  * Exit: 0 every limit fits or is overridden · 60 over · 61 unreadable (also with an `over`) · 2 usage ·
  * 1 unexpected.
  */
 import { spawnSync as nodeSpawnSync } from 'node:child_process';
+import nodeFs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -45,8 +50,11 @@ const PS_CAP_MS = 10_000;
 const MS_PER_MINUTE = 60_000;
 const DETAIL_CHARS = 300;
 
-/** Every id of `CLI_TOOL_IDS` (src/lib/cli-tools/types.ts), longest first: `opencode-v2` before `opencode`. */
-const TOOLS = ['claude', 'codex', 'gemini', 'vibe-local', 'opencode', 'copilot', 'antigravity', 'command-code', 'opencode-v2'].sort(
+/**
+ * Every id of `CLI_TOOL_IDS` (src/lib/cli-tools/types.ts), longest first: `opencode-v2` before `opencode`.
+ * Exported for the test that holds the two lists together.
+ */
+export const TOOLS = ['claude', 'codex', 'gemini', 'vibe-local', 'opencode', 'copilot', 'antigravity', 'command-code', 'opencode-v2'].sort(
   (a, b) => b.length - a.length
 );
 const SESSION_PREFIX = 'mcbd-';
@@ -57,7 +65,9 @@ const LANE_KEYS = [...REQUIRED_KEYS, 'subagents'];
 const LANE_NAME = /^[^\s:,=]+$/;
 const TIME = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const ISSUES = /^#[1-9]\d*(?:,#[1-9]\d*)*$/;
-const LINE_BREAK = /[\r\n\u2028\u2029]/;
+/** What could move the cursor or start a line of its own where the output is read. */
+const CONTROL = /[\p{Cc}\u2028\u2029]/u;
+const NEXT_STEP = '始めない。対応は docs/orchestrate/exit-codes.md の flow-preflight の節';
 
 const USAGE = `usage: flow-preflight.mjs --lane <name>:branches=N,workers=N,heavy=N,subagents=N [--lane …]
          --until <ISO time with an offset> --urgent <#N[,#N]|none>
@@ -70,10 +80,16 @@ const USAGE = `usage: flow-preflight.mjs --lane <name>:branches=N,workers=N,heav
 /** @typedef {{ name: string, now: number | null, add: number | null, limit: number | null,
  *   answer: 'ok' | 'over' | 'unreadable', reason: string | null, override: string | null, used: boolean }} Limit */
 
-/** Text from outside on one line of the output: a line break in it could draw a line of its own. */
-const oneLine = (value) => String(value).replace(/\s+/g, ' ').trim();
+/** Text from outside on one line of the output: a line break or a control character in it could draw a line of its own. */
+const oneLine = (value) => String(value).replace(/[\s\p{Cc}]+/gu, ' ').trim();
+/**
+ * An absolute path in words from outside (`file://` too), not a branch, a URL or `repos/Owner/Thing`.
+ * Limit: a path with a space in it cannot be told from the words around it, so what follows the space stays.
+ */
+const ABSOLUTE_PATH = /(?:file:\/\/|(?<![A-Za-z0-9_.~/-]))(?:\/(?!\/)|(?<!:)\/{2,})[^\s'"`()（）、:]+/g;
+/** Words from outside for a reason. The output is pasted into plans, so of a path only the last name is kept. */
 const brief = (value) => {
-  const text = oneLine(value);
+  const text = oneLine(value).replace(ABSOLUTE_PATH, (found) => path.basename(found));
   return text.length > DETAIL_CHARS ? `${text.slice(0, DETAIL_CHARS)}…` : text;
 };
 const messageOf = (err) => (err instanceof Error ? err.message : String(err));
@@ -92,7 +108,7 @@ const sum = (values) => values.reduce((total, value) => total + value, 0);
 function parseLane(text) {
   const colon = text.indexOf(':');
   const name = colon < 0 ? '' : text.slice(0, colon);
-  if (!LANE_NAME.test(name)) return { error: `--lane needs <name>:<key>=<number>,… (${text})` };
+  if (!LANE_NAME.test(name) || CONTROL.test(name)) return { error: `--lane needs <name>:<key>=<number>,… (${text})` };
   const values = new Map();
   for (const part of text.slice(colon + 1).split(',')) {
     const equals = part.indexOf('=');
@@ -172,7 +188,7 @@ export function parseArgs(argv) {
       if (!LIMITS.includes(name)) return { error: `--override names one of ${LIMITS.join(', ')} (${name})` };
       if (overrides.has(name)) return { error: `--override ${name} is given twice` };
       if (reason.trim() === '') return { error: `--override ${name} needs a reason` };
-      if (LINE_BREAK.test(reason)) return { error: `--override ${name}: the reason must be one line` };
+      if (CONTROL.test(reason)) return { error: `--override ${name}: the reason must be one line without control characters` };
       overrides.set(name, reason.trim());
     }
   }
@@ -220,7 +236,7 @@ function readCommand(io, cmd, args, capMs) {
  * The unmerged branches and their limit, as flow-wip.mjs counts them. Its own verdict is not used: 60 is
  * "no room for one more", and here what is added is known.
  * @param {Record<string, any>} deps
- * @returns {{ now: number, total: number } | { reason: string }}
+ * @returns {{ unmerged: string[], total: number } | { reason: string }}
  */
 function readWip(deps) {
   /** @type {string[]} */
@@ -251,7 +267,7 @@ function readWip(deps) {
   if (!Array.isArray(unmerged) || !unmerged.every(isText) || !Number.isInteger(total) || total < 1) {
     return { reason: 'flow-wip: 答えの形が違う' };
   }
-  return { now: unmerged.length, total };
+  return { unmerged, total };
 }
 
 /** The tool a name (without `mcbd-` and the namespace) starts with, or null. */
@@ -275,11 +291,14 @@ function instanceTool(row, instance) {
 
 /**
  * The worktrees of `commandmate ls --json` by their place, and the namespace of this server's sessions.
+ * A failure still names the namespace when it was read before it.
  * @param {string} text
- * @returns {{ namespace: string, places: Map<string, Place> } | { reason: string }}
+ * @returns {{ namespace: string, places: Map<string, Place> } | { namespace: string | null, reason: string }}
  */
 function parseWorktrees(text) {
-  const bad = (what) => ({ reason: `commandmate ls: ${what}` });
+  /** @type {string | null} */
+  let read = null;
+  const bad = (what) => ({ namespace: read, reason: `commandmate ls: ${what}` });
   let rows;
   try {
     rows = JSON.parse(text);
@@ -297,12 +316,13 @@ function parseWorktrees(text) {
   }
   const [namespace] = namespaces;
   if (namespaces.size !== 1 || namespace === null) return bad('席の名の名前空間が 1 つに決まらない');
+  read = namespace;
 
   /** @type {Map<string, Place>} */
   const places = new Map();
   for (const row of rows) {
     if (!isObject(row.sessionStatusByInstance)) return bad(`席の状態が無い行が在る（${brief(row.id)}）`);
-    if (places.has(row.path)) return bad(`同じ場所の作業木が 2 つ在る（${brief(row.path)}）`);
+    if (places.has(row.path)) return bad(`同じ場所の作業木が 2 つ在る（${brief(path.basename(row.path))}）`);
     const instances = [];
     for (const [instance, status] of Object.entries(row.sessionStatusByInstance)) {
       const running = status?.isRunning;
@@ -370,15 +390,42 @@ function countSeats(text, { namespace, places }) {
 }
 
 /**
- * @param {{ spawnSync: Function, cwd: string }} io
- * @returns {{ seats: Seat[], notCounted: NotCounted } | { reason: string }}
+ * Why `cwd` is in no worktree of the list, or null when it is in one. The real path and each folder above
+ * it are compared whole with the places. Only the last name is said: the output is pasted into plans.
+ * @param {{ cwd: string, fs: typeof nodeFs }} io
+ * @param {Map<string, Place>} places
+ * @returns {string | null}
+ */
+function strayFrom(io, places) {
+  let at;
+  try {
+    at = io.fs.realpathSync(io.cwd);
+  } catch (err) {
+    return `流した場所（${brief(path.basename(io.cwd))}）の実体の道を読めない: ${brief(err?.code ?? 'error')}`;
+  }
+  const name = path.basename(at) || at;
+  for (;;) {
+    if (places.has(at)) return null;
+    const parent = path.dirname(at);
+    if (parent === at) break;
+    at = parent;
+  }
+  return `流した場所（${brief(name)}）が \`commandmate ls\` の作業木に無い。別のサーバーを読んでいないか（\`CM_PORT\`）`;
+}
+
+/**
+ * @param {{ spawnSync: Function, cwd: string, fs: typeof nodeFs }} io
+ * @returns {{ namespace: string, seats: Seat[], notCounted: NotCounted } | { namespace: string | null, reason: string }}
  */
 function readSeats(io) {
   const ls = readCommand(io, 'commandmate', ['ls', '--json'], LS_CAP_MS);
   const tmux = readCommand(io, 'tmux', ['list-sessions', '-F', '#{session_name}:#{session_path}'], TMUX_CAP_MS);
-  const worktrees = ls.ok ? parseWorktrees(ls.text) : { reason: ls.reason };
-  if ('reason' in worktrees) return { reason: tmux.ok ? worktrees.reason : `${worktrees.reason}、${tmux.reason}` };
-  return tmux.ok ? countSeats(tmux.text, worktrees) : { reason: tmux.reason };
+  const worktrees = ls.ok ? parseWorktrees(ls.text) : { namespace: null, reason: ls.reason };
+  const { namespace } = worktrees;
+  // The seats of a list that is not ours are not worth naming: where it was run from is the cause.
+  const problem = 'reason' in worktrees ? worktrees.reason : strayFrom(io, worktrees.places);
+  if (problem !== null) return { namespace, reason: tmux.ok ? problem : `${problem}、${tmux.reason}` };
+  return { namespace, ...(tmux.ok ? countSeats(tmux.text, worktrees) : { reason: tmux.reason }) };
 }
 
 /**
@@ -448,16 +495,18 @@ const seatText = ({ tool, worktree, session, lsSaysStopped }) =>
   `${tool} ${oneLine(worktree)}（${oneLine(session)}）${lsSaysStopped ? ' `ls` は止まっていると言う' : ''}`;
 
 /** The lines for people, to be pasted into the plan. */
-function reportLines({ exit, limits, seats, notCounted, heavy, lanes, urgent }) {
+function reportLines({ exit, limits, namespace, seats, notCounted, unmerged, heavy, lanes, urgent }) {
   const [wip, workers, heavyLimit] = limits;
   const counts = ({ now, add, limit }) => `今 ${numberText(now)}・足す分 ${numberText(add)}・上限 ${numberText(limit)}`;
   const skipped = (count) => (count === null ? '不明' : String(count));
   const seatList = seats === null ? '読めない' : seats.map(seatText).join('、') || '無し';
+  const branchList = unmerged === null ? '読めない' : unmerged.map(oneLine).join('、') || '無し';
   return [
     'flow-preflight: 着手前の検査（全レーンの合計）。助言で、許可・予約ではない',
-    `wip: ${counts(wip)} ${answerText(wip)} / コミットの無い枝は今の数に入らない。branches に入れて申告する`,
+    `wip: ${counts(wip)} ${answerText(wip)} / コミットの無い枝は今の数に入らない。branches に入れて申告する / 数えた枝: ${branchList}`,
     `workers: ${counts(workers)} ${answerText(workers)} / 数えた席: ${seatList}` +
-      ` / 別のサーバーの席 ${skipped(notCounted.otherServers)}（数えていない）・primary の席 ${skipped(notCounted.primary)}（数えていない）`,
+      ` / 別のサーバーの席 ${skipped(notCounted.otherServers)}（数えていない）・primary の席 ${skipped(notCounted.primary)}（数えていない）` +
+      ` / 数えた名前空間 ${namespace ?? '不明'}`,
     `heavy: 今 ${numberText(heavy.running)}・足す分 ${heavy.planned}・上限 残り ${minutesText(heavy.left)} 分 ${answerText(heavyLimit)} / 式: ${heavy.formula}`,
     `急ぐ Issue: ${urgent.join('、') || '無し'}（出すだけで、番号に効かない）`,
     ...lanes.map(
@@ -465,6 +514,7 @@ function reportLines({ exit, limits, seats, notCounted, heavy, lanes, urgent }) 
         `レーン ${lane.name}: branches ${lane.branches}・workers ${lane.workers}・heavy ${lane.heavy}・subagents ${lane.subagents ?? '申告なし'}`
     ),
     `flow-preflight: exit ${exit}`,
+    ...(exit === 0 ? [] : [NEXT_STEP]),
   ];
 }
 
@@ -481,7 +531,7 @@ export function main(argv, deps = {}) {
   try {
     return runMain(argv, deps, stdout, stderr);
   } catch (err) {
-    stderr(`flow-preflight: unexpected error: ${oneLine(messageOf(err))}`);
+    stderr(`flow-preflight: unexpected error: ${brief(messageOf(err))}`);
     return 1;
   }
 }
@@ -493,7 +543,7 @@ function runMain(argv, deps, stdout, stderr) {
     return EXIT_USAGE;
   }
   const { lanes, untilMs, urgent, overrides, json } = parsed.options;
-  const io = { spawnSync: deps.spawnSync ?? nodeSpawnSync, cwd: deps.cwd ?? process.cwd() };
+  const io = { spawnSync: deps.spawnSync ?? nodeSpawnSync, cwd: deps.cwd ?? process.cwd(), fs: deps.fs ?? nodeFs };
 
   // All three are read before any is judged.
   const wipRead = readWip(deps);
@@ -502,7 +552,8 @@ function runMain(argv, deps, stdout, stderr) {
   const left = Math.max(0, (untilMs - (deps.wallNow ?? Date.now)()) / MS_PER_MINUTE);
 
   const branches = sum(lanes.map((lane) => lane.branches));
-  const unmerged = 'reason' in wipRead ? null : wipRead.now;
+  const names = 'reason' in wipRead ? null : wipRead.unmerged;
+  const unmerged = names === null ? null : names.length;
   const total = 'reason' in wipRead ? null : wipRead.total;
   const wip = judge(
     'wip',
@@ -562,8 +613,10 @@ function runMain(argv, deps, stdout, stderr) {
   const report = {
     exit: exitOf(limits),
     limits,
+    namespace: seatsRead.namespace,
     seats,
     notCounted,
+    unmerged: names,
     heavy: { running, planned, minutesEach: HEAVY_RUN_MINUTES, needed, left, formula },
     lanes,
     urgent,
@@ -573,5 +626,15 @@ function runMain(argv, deps, stdout, stderr) {
   return report.exit;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+/** Whether this file is what was started. By real paths: started through a symlink it must not end 0 in silence. */
+function startedHere() {
+  if (!process.argv[1]) return false;
+  try {
+    return nodeFs.realpathSync(process.argv[1]) === nodeFs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+const isMain = startedHere();
 if (isMain) process.exitCode = main(process.argv.slice(2));
