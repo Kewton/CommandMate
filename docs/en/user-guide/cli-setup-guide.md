@@ -685,8 +685,8 @@ Version 75 added the `operation_keys` column (send operation keys) to `chat_mess
 
 There are two ways back:
 
-- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files).
-- (b) Drop only the column: the records remain and only the send operation keys are lost.
+- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files). Restore the database of the server you stopped. A server started with `--issue <N>` uses `~/.commandmate/data/cm-<N>.db`, so in the linked steps replace `commandmate stop`, `DB=`, the name of the copy, and the start command with the ones for that server (copied as they are, the steps restore the main `cm.db`).
+- (b) Drop only the column: the records remain and only the send operation keys are lost. This takes the database back only to version 74, so use it only when going back to v0.62.0 through v0.64.0. To go back further, use (a) with a copy taken while that version was running.
 
 Steps for (b):
 

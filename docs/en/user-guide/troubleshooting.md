@@ -113,6 +113,7 @@ commandmate stop
 
 # 2. Pick the copy to restore (global install: ~/.commandmate/data/cm.db,
 #    or the value of CM_DB_PATH if you set one)
+#    A server started with --issue <N>: ~/.commandmate/data/cm-<N>.db
 DB=~/.commandmate/data/cm.db
 ls -l "$(dirname "$DB")/db-backups/"
 

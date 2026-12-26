@@ -113,6 +113,7 @@ commandmate stop
 
 # 2. 戻す複製を選ぶ（DB の場所: グローバルインストールは ~/.commandmate/data/cm.db、
 #    CM_DB_PATH を設定していればその値）
+#    --issue <N> のサーバーは ~/.commandmate/data/cm-<N>.db
 DB=~/.commandmate/data/cm.db
 ls -l "$(dirname "$DB")/db-backups/"
 
