@@ -36,6 +36,7 @@ vi.mock('@/lib/db', () => ({
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => ({}) }));
 const broadcastMessage = vi.fn();
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: (...a: unknown[]) => broadcastMessage(...a) }));
+vi.mock('@/lib/relay/relay-triggers', () => ({ onRelayTurnCompleted: vi.fn() }));
 const { mockLogger } = vi.hoisted(() => {
   const mockLogger = {
     debug: vi.fn(),
@@ -154,6 +155,13 @@ async function startServer(): Promise<void> {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data: isPermission ? pendingPermissions : [] }));
       });
+      return;
+    }
+    const sessionMatch = /^\/api\/session\/([^/]+)$/.exec(url.pathname);
+    if (sessionMatch) {
+      // No id means the usage read stops here; /message reads count only history's.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: {} }));
       return;
     }
     const match = /^\/api\/session\/([^/]+)\/message$/.exec(url.pathname);

@@ -31,6 +31,7 @@ vi.mock('@/lib/db', () => ({
 }));
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => ({}) }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
+vi.mock('@/lib/relay/relay-triggers', () => ({ onRelayTurnCompleted: vi.fn() }));
 
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { opencodeV2AuthorizationHeader } from '@/lib/hooks/sources/opencode-v2/client';
@@ -108,6 +109,12 @@ async function startServer(onStream: (res: ServerResponse) => void = () => {}): 
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       streams.push(res);
       onStream(res);
+      return;
+    }
+    if (url.pathname === `/api/session/${SESSION}`) {
+      // No id means the usage read stops here; /message reads count only history's.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: {} }));
       return;
     }
     if (url.pathname === `/api/session/${SESSION}/message`) {

@@ -36,6 +36,7 @@ vi.mock('@/lib/db', () => ({
 }));
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => ({}) }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
+vi.mock('@/lib/relay/relay-triggers', () => ({ onRelayTurnCompleted: vi.fn() }));
 const { mockLogger } = vi.hoisted(() => {
   const mockLogger = {
     debug: vi.fn(),
@@ -143,6 +144,11 @@ async function startServer(): Promise<void> {
       return;
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === `/api/session/${SESSION}`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: { id: SESSION } }));
+      return;
+    }
     if (url.pathname === `/api/session/${SESSION}/message`) {
       if (messagesStatus !== 200) {
         res.writeHead(messagesStatus);
