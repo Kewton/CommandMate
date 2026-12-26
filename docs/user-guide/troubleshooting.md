@@ -108,12 +108,13 @@ commandmate start --daemon
 **戻すと、複製を取った後の更新（会話の履歴・設定の変更など）は失われます。** 戻す手順:
 
 ```bash
-# 1. サーバーを止める
+# 1. 同じインストールか、この DB を使うサーバーを（--issue のサーバーも）すべて止める
 commandmate stop
 
 # 2. 戻す複製を選ぶ（DB の場所: グローバルインストールは ~/.commandmate/data/cm.db、
 #    CM_DB_PATH を設定していればその値）
-#    --issue <N> のサーバーは ~/.commandmate/data/cm-<N>.db
+#    --issue <N> のサーバーの DB は、既定の場所の cm.db と同じディレクトリの cm-<N>.db
+#    複製は、名前の頭が $DB のファイル名と同じで、v<元の版> が、戻す CommandMate の開ける版以下の物を選ぶ
 DB=~/.commandmate/data/cm.db
 ls -l "$(dirname "$DB")/db-backups/"
 

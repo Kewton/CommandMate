@@ -108,12 +108,13 @@ When the database still has one or more migrations (schema updates) to apply at 
 **Restoring loses every update made after the copy was taken (conversation history, settings changes, and so on).** To restore:
 
 ```bash
-# 1. Stop the server
+# 1. Stop all servers that run from the same install or use this database (including --issue servers)
 commandmate stop
 
 # 2. Pick the copy to restore (global install: ~/.commandmate/data/cm.db,
 #    or the value of CM_DB_PATH if you set one)
-#    A server started with --issue <N>: ~/.commandmate/data/cm-<N>.db
+#    The database of an --issue <N> server is cm-<N>.db, in the same directory as cm.db in its default place
+#    Choose a copy whose name starts with the file name of $DB and whose v<from> is no newer than what the CommandMate you go back to can open
 DB=~/.commandmate/data/cm.db
 ls -l "$(dirname "$DB")/db-backups/"
 
