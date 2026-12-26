@@ -71,6 +71,8 @@ stdin で読む形に戻さないこと。ループを使わずに 1 件ずつ�
   起動のメッセージが exit 99（initialization timeout / prompt not ready / composer-not-empty）なら、`MODEL_READS` × `MODEL_READ_INTERVAL_SEC` の範囲で `capture --json` の model を読み、読めれば `.err` に「プロンプト到達を確認して続行」と残して先へ進む（読めなければ従来どおり 1 回起動し直し、なお読めなければ exit 41）。先へ進んでも、契約を送るのは入力欄が空と 2 回続けて読めたときだけ（#4476。読めなければ `send-init-*.err` に `composer NOT CLEAN` を残し、セッションを止めずに exit 1）。99 以外の失敗はその exit code を返し、モデルは確かめない。契約の send の失敗は従来どおり
 - **単独で使うとき**: `launch-worker.mjs set-model --worktree <path> --model <opus|sonnet>`、
   `launch-worker.mjs check-model --wt <WT> --model <opus|sonnet>`（0 / 40 / 41）
+- **起動の最初の一言だけに `--allow-extra-session`**: `launch-worker.mjs` は起動の最初の一言（`send-init`）にだけ `--allow-extra-session` を付ける。開いている契約タスクがある作業木で、そのタスクのセッションではない止まったセッションを起こすと exit 36 で断られるため。契約の送信には付けない（契約のタスクのセッションへ送るのが目的で、別のセッションを許さない）
+- **取り込んだ後は `npm run build:cli`**: develop を取り込んだら、CLI を組み直してから（`npm run build:cli`）launch-worker を使う。古い CLI は `--allow-extra-session` を知らず、最初の一言が引数の誤りで止まる。契約は送られないが、セッションの停止と Auto-Yes を切る所までは済んでいる
 
 ## 3-1 send とワーカーの起動の exit code
 
@@ -84,11 +86,14 @@ stdin で読む形に戻さないこと。ループを使わずに 1 件ずつ�
 | 2 | `ExitCode.CONFIG_ERROR` | 引数の誤り | 呼び出しを直す |
 | 31 | `RoleExitCode.CONFLICT` | 名簿やロールが読んだ後に動いた（`roster_changed` など）。本文は打っていない。ふつうは保存もしていないが、`--contract --role` で保存の応答からツールの変更に気づいたときは、設定を保存したまま 31 を返す（出力に `roleSettings.saved: true`） | `instances <WT>` で今の名簿と設定を確かめてから送り直す |
 | 32 | `RoleExitCode.NOT_SENT` | `--role` などの条件が成り立たない、またはロールが原因で起動を断られた。本文は打っていない | ロールの状態を読み、セッションを止めて送り直す |
+| 36 | `ExtraSessionExitCode.REFUSED` | 開いている契約タスクのセッションではない止まったセッションを起こそうとした。何も起動せず、本文も打っていない（`ask --headless` は対象外） | そのタスクのセッションへ `--agent <道具> --instance <id>` で送るか、`--allow-extra-session` を付けて送り直す |
 | 99 | `ExitCode.UNEXPECTED_ERROR` | 送れていない（冷間起動など） | docs/orchestrate/exit-codes.md の「3-1 冷間起動の失敗」 |
 
 **依頼文を `/` で始めない。** 依頼文のパスは相対で書くか、文の途中に置く。
 
 送信の結果: 本文の最初の語が空白を含まない `/…`（または `!…`）だと、CommandMate はそれを slash コマンドとして扱う（`src/lib/session/session-boundary.ts` の `isSlashCommandBody`）。brief を付けず、セッションの境界も消費せずに、本文をそのまま相手の CLI へ打つ（`session-brief.ts` の `plan()`。`tests/unit/lib/session/session-boundary-slash-4224.test.ts` が固定）。絶対パスで始めた依頼も同じ扱いになり、相手の CLI はコマンドとして読むので、依頼としては届かない。`send` の exit code はこの区別をしない。何が起きたかは相手の CLI と画面によって違うので、exit code で判断せず `capture` で画面を見る。
+
+`consistency-review.mjs` の自動の起動も、送り先の作業木に env-clean の基準を持つ開いている契約タスクが残っていると exit 36 で断られ、`start-failed`（exit 1）になる。依頼は送られず、理由は `.start.err` に残る。先に `commandmate task list <worktree-id>` でその作業木のタスクを見る。
 
 ### `launch-worker.mjs send`
 

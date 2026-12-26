@@ -86,6 +86,13 @@ import {
 } from './send-session-start';
 import { resolveSendImagePath } from './send-image-path';
 import { answerSendFailure } from './send-failure';
+import {
+  extraSessionNeedsLaunchWait,
+  hasExtraSessionRefusalMark,
+  judgeExtraSessionBeforeSend,
+  refuseEarlyExtraSession,
+  rereadRunningAfterExtraSessionLaunch,
+} from './send-extra-session';
 import { preflightSendOutcome, weakerSendOutcome, type PreflightSendState } from './send-preflight-outcome';
 import { findToolPolicyDenial, toolPolicyDeniedResponse } from './send-tool-policy';
 import {
@@ -243,6 +250,7 @@ function preflightState(relay: RouteRelayState, ask: RouteAskState): PreflightSe
  * Issue #4437: withdraw a bound relay the tool policy refused the send of. Never throws.
  * Issue #4498: whether it is withdrawn now — this call cancelled it, or it already was
  * cancelled; false for a write that failed, a relay being delivered, or one gone.
+ * Issue #4863: also withdraws a bound relay refused for an extra session.
  */
 function withdrawRefusedRelay(relayId: string): boolean {
   try {
@@ -364,6 +372,7 @@ async function handleSend(
     if (!validated.ok) return validated.response;
     const { trimmedContent, requestedCliToolId, instanceId, target } = validated.value;
     const cliToolId = target.cliToolId;
+    const extraSessionMarked = hasExtraSessionRefusalMark(request);
     // Issue #4673 (design §2-3): the operation key, taken here — after the body and its
     // destination, before the pin, the reservations, the records and every wait. No `await`
     // between the look and the take.
@@ -522,6 +531,19 @@ async function handleSend(
         ? refuseModelOnRunningSession(body.model, cliToolId, await cliTool.isRunning(id, instanceId))
         : null;
       if (earlyModel) return earlyModel;
+      if (extraSessionMarked) {
+        const earlyExtraSession = await refuseEarlyExtraSession({
+          db,
+          worktreeId: id,
+          sessionName,
+          cliTool,
+          instanceId,
+          recordNotSent,
+          relay,
+          ask,
+        });
+        if (earlyExtraSession) return earlyExtraSession;
+      }
     }
 
     // Issue #4116: what the waits above may have moved is read again first.
@@ -568,6 +590,23 @@ async function handleSend(
       running = await cliTool.isRunning(id, instanceId);
       if (running && (await settleSessionLaunch(sessionName, cliTool.name))) {
         running = await cliTool.isRunning(id, instanceId);
+      }
+      if (extraSessionMarked) {
+        const extraSessionContext = {
+          db,
+          worktreeId: id,
+          sessionName,
+          cliTool,
+          instanceId,
+          recordNotSent,
+          relay,
+          ask,
+        };
+        if (extraSessionNeedsLaunchWait(extraSessionContext, running)) {
+          running = await rereadRunningAfterExtraSessionLaunch(extraSessionContext);
+        }
+        const extraSessionResponse = judgeExtraSessionBeforeSend(extraSessionContext, running);
+        if (extraSessionResponse) return extraSessionResponse;
       }
     } catch (error: unknown) {
       if (!isSessionStartTimeoutError(error)) throw error;

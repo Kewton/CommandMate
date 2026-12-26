@@ -41,8 +41,8 @@
  */
 
 import { Command } from 'commander';
-import { ExitCode, WaitExitCode } from '../types';
-import { ApiClient, isDeadlineExceeded, isValidWorktreeId } from '../utils/api-client';
+import { ExitCode, ExtraSessionExitCode, WaitExitCode } from '../types';
+import { ApiClient, ApiError, isDeadlineExceeded, isValidWorktreeId } from '../utils/api-client';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import type { ChatMessage, PromptMessageResponse } from '../types/api-responses';
 import {
@@ -78,7 +78,7 @@ import {
   REPLY_TO_OPTION_DESCRIPTION,
   type RegisteredRelay,
 } from './relays';
-import { postMessage, registerRelayForMessage } from './message-dispatch';
+import { extraSessionRefusalJson, postMessage, registerRelayForMessage } from './message-dispatch';
 import {
   ANTIGRAVITY_GUARD_HELP,
   flushClientWarnings,
@@ -146,6 +146,8 @@ interface AskOptions {
   replyTo?: string;
   /** Issue #2377: permit a relay opened while answering a relayed message. */
   allowRelayChain?: boolean;
+  /** Issue #4863: allow starting a session that is not an open task's session. */
+  allowExtraSession?: boolean;
   /** Issue #4698: run agy's official headless mode here instead of typing into a session. */
   headless?: boolean;
   /** Issue #4698: agy's `--mode` (`--headless` only). */
@@ -492,6 +494,7 @@ export function createAskCommand(): Command {
     )
     .option('--reply-to <target>', REPLY_TO_OPTION_DESCRIPTION)
     .option('--allow-relay-chain', ALLOW_RELAY_CHAIN_DESCRIPTION)
+    .option('--allow-extra-session', 'Allow starting a session other than an open contract task\'s session (ignored with --headless)')
     .option('--token <token>', TOKEN_WARNING)
     .option('--headless', 'antigravity only: run agy -p here (once, in the worktree) instead of typing into its session')
     .option('--mode <mode>', 'With --headless: agy\'s --mode, plan or accept-edits')
@@ -551,6 +554,11 @@ Exit codes (wait's, unchanged; --async always exits 0 once the relay exists):
        confirmed) and the message was not delivered (sendOutcome=not_sent).
        Read the roster again, then ask again. sendOutcome=unknown is 99:
        check the pane before asking again
+  36   refused only when an open contract task's session owns this worktree and
+       the destination is a stopped session other than that task's session;
+       nothing was typed. Send to that task's session with --agent <tool>
+       --instance <id> (the refusal line names it), or pass --allow-extra-session
+       to start a different session (ask --headless ignores --allow-extra-session)
   124  timed out. Look with \`capture <id> --instance <id> --pane --tail 80\`.
        When the send itself returned past the deadline, the message WAS sent
        (stderr says so); do not send it again
@@ -695,6 +703,7 @@ whole group stopped); 129/130/143 on SIGHUP/SIGINT/SIGTERM (the group stopped).
           onFailure: async (error) => {
             if (isToolPolicyDenied(error)) throw error;
           },
+          allowExtraSession: options.allowExtraSession === true,
           promptWaitingFallback: `${worktreeId} is waiting on a prompt; the message was not sent.`,
           target: commandTarget,
         });
@@ -811,6 +820,15 @@ whole group stopped); 129/130/143 on SIGHUP/SIGINT/SIGTERM (the group stopped).
         printAskReply(worktreeId, instanceId, agent, outcome, options, overlap !== null);
         process.exit(ExitCode.SUCCESS);
       } catch (error) {
+        // Issue #4863: the refusal line and cleanup notices were already printed.
+        if (error instanceof ApiError && error.exitCode === ExtraSessionExitCode.REFUSED) {
+          flushClientWarnings();
+          if (options.json) {
+            console.log(JSON.stringify(extraSessionRefusalJson(error, worktreeId, refusedTarget), null, 2));
+          }
+          process.exit(error.exitCode);
+          return;
+        }
         // Issue #4437: the send or the --async relay refused by the tool policy: exit 33,
         // and with --json the refusal object (design §3.4).
         if (isToolPolicyDenied(error)) {

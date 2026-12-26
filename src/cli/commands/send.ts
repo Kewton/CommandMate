@@ -4,7 +4,7 @@
  */
 
 import { Command } from 'commander';
-import { ExitCode } from '../types';
+import { ExitCode, ExtraSessionExitCode } from '../types';
 import type { SendOptions } from '../types';
 import type { AutoYesContractPolicy, AutoYesSetResult } from '../types/api-responses';
 import { ApiClient, ApiError } from '../utils/api-client';
@@ -108,6 +108,7 @@ export function createSendCommand(): Command {
     .argument('<worktree-id>', 'Worktree ID')
     .argument('[message]', 'Message to send (omit when using --contract)')
     .option('--instance <id>', `${INSTANCE_OPTION_DESCRIPTION} ${INSTANCE_ALIAS_HELP_SUFFIX}`)
+    .option('--allow-extra-session', 'Allow starting a session that is not an open contract task\'s session in this worktree (skips the extra-session refusal)')
     .option('--agent <agent>', AGENT_OPTION_DESCRIPTION)
     .option('--register', 'Register the --instance session into the agent-instance roster (needs --agent unless the instance id is itself a CLI tool id)')
     .option('--role <role>', 'Role ID or name this instance must hold: saved for it, and a condition of this send (see below)')
@@ -247,7 +248,11 @@ tool policy (antigravity, above; nothing typed, do not send it again); 34 the ta
 (the instance's tool, the worktree, OpenCode's dispatch target) changed or could not be
 confirmed while sending and the message was not delivered (sendOutcome=not_sent): read
 the roster again, then send it again. Stopped that way after part of it may have gone in
-(sendOutcome=unknown) is 99: check the pane before resending.
+(sendOutcome=unknown) is 99: check the pane before resending. 36 refuses only when an open
+contract task with an env-clean baseline owns this worktree and the destination is a stopped
+session other than that task's session (nothing was typed): send to that task's session with
+--agent <tool> --instance <id> (the refusal line names it), or pass --allow-extra-session to
+start a different session anyway.
 
 Whether a failed send went in (Issue #4535) is read from its own answer only: not sent
 on a typed sendOutcome=not_sent, a code the server answers before sending, an auth or IP
@@ -337,8 +342,9 @@ undoes them.
           relayEndpoints = await resolveRelayEndpoints(client, { ...relayTarget, replyTo: endpointsReplyTo });
         }
 
+        let roleRowCreated = false;
         if (roleRegistration !== null) {
-          await registerInstanceWithRole(
+          roleRowCreated = await registerInstanceWithRole(
             client, worktreeId, roleRegistration.instanceId,
             registerToolOr(options.agent, roleRegistration.instanceId), roleRegistration.role,
             relayEndpoints?.from, options.autoYes
@@ -496,6 +502,29 @@ undoes them.
         const sent = await postMessage(client, worktreeId, sendBody, {
           relay,
           onFailure: async (error, reading) => {
+            // Issue #4863: an extra-session refusal still cleans up everything this send
+            // took; a cleanup failure must not skip the remaining steps or exit 36.
+            if (error instanceof ApiError && error.exitCode === ExtraSessionExitCode.REFUSED) {
+              try {
+                await failTask();
+              } catch {
+                // Keep cleaning up; the refusal still exits 36.
+              }
+              const undoExtra = undoesFailedSend(reading);
+              try {
+                await withdrawAutoYes(undoExtra);
+              } catch {
+                // Keep cleaning up; the refusal still exits 36.
+              }
+              if (noteItemId && noteAuthor && undoExtra) {
+                try {
+                  await closeSendNote(client, noteAuthor, noteItemId);
+                } catch {
+                  // Keep cleaning up; the refusal still exits 36.
+                }
+              }
+              return;
+            }
             await failTask();
             // Issue #4535: undone only when nothing went in and the relay is this send's.
             const undo = undoesFailedSend(reading);
@@ -514,6 +543,11 @@ undoes them.
               console.error(`Note: whether the role setting was saved is not known. Check it with: commandmate instances ${worktreeId}`);
             }
           },
+          allowExtraSession: options.allowExtraSession === true,
+          extraSessionRosterNotice: roleRowCreated && roleRegistration !== null
+            ? `Note: instance ${roleRegistration.instanceId} stays in the roster. `
+              + `To remove it: commandmate instances ${worktreeId} remove ${roleRegistration.instanceId}`
+            : undefined,
           promptWaitingFallback: promptWaitingFallback(worktreeId, commandTarget),
           target: commandTarget,
         });
@@ -540,6 +574,11 @@ undoes them.
           await enableAutoYesAfterSend(client, worktreeId, options, autoYesDurationMs, agent, instanceId, contractPolicy, boundTaskId);
         }
       } catch (error) {
+        // Issue #4863: the refusal line and every cleanup notice were already printed.
+        if (error instanceof ApiError && error.exitCode === ExtraSessionExitCode.REFUSED) {
+          process.exit(error.exitCode);
+          return;
+        }
         handleSendFailure(error, options, worktreeId);
       }
     });

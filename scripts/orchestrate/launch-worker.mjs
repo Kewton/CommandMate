@@ -979,6 +979,7 @@ export function main(argv, deps = {}) {
         INIT_MESSAGE,
         '--instance', o.instance,
         ...(opencodeV2 && v2Model?.variant ? ['--model', o.model] : []),
+        '--allow-extra-session',
       ]);
       log(`start exit=${init.status} issue=${workItem} (${init.name}, no contract, no Auto-Yes)`);
       // 99 = the message was not delivered (initialization timeout / prompt not ready / composer-not-empty), but the

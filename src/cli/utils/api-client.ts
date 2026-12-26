@@ -326,7 +326,8 @@ export class ApiClient {
    */
   async post<T>(path: string, body?: unknown, init?: PostInit): Promise<T> {
     const stamped = postBodyStamp ? postBodyStamp(path, body) : body;
-    return sendWithBody<T>(this.baseUrl, 'POST', this.getHeaders(), path, stamped, this.startDeadline(), init?.onAnswer);
+    const headers = init?.headers ? { ...this.getHeaders(), ...init.headers } : this.getHeaders();
+    return sendWithBody<T>(this.baseUrl, 'POST', headers, path, stamped, this.startDeadline(), init?.onAnswer);
   }
 
   /**
