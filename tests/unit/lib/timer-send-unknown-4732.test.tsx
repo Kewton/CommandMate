@@ -403,6 +403,40 @@ describe('[#4732] 足す行: 1 つの timer の記録と復旧', () => {
     });
   });
 
+  it('対照: 段 prompt_waiting の失敗は [prompt_waiting] <文> のまま印なし', async () => {
+    addClaudePane();
+    sendUserMessageMock.mockImplementation(async () => ({
+      ok: false,
+      stage: 'prompt_waiting',
+      error: 'waiting for a prompt',
+    }));
+    const timerId = createClaudeTimer();
+    await fireTimer(timerId);
+    expect(observationOf(timerId)).toStrictEqual({
+      status: 'failed',
+      error: '[prompt_waiting] waiting for a prompt',
+      sentAtPresent: false,
+      sends: 1,
+    });
+  });
+
+  it('対照: 段 foreign_session の失敗は [foreign_session] <文> のまま印なし', async () => {
+    addClaudePane();
+    sendUserMessageMock.mockImplementation(async () => ({
+      ok: false,
+      stage: 'foreign_session',
+      error: 'session owned by another server',
+    }));
+    const timerId = createClaudeTimer();
+    await fireTimer(timerId);
+    expect(observationOf(timerId)).toStrictEqual({
+      status: 'failed',
+      error: '[foreign_session] session owned by another server',
+      sentAtPresent: false,
+      sends: 1,
+    });
+  });
+
   it(
     '2 つの timer が重なって走り片方だけ本文を始めて失敗: 不明の印はその 1 つだけ',
     async () => {
@@ -585,6 +619,23 @@ describe('[#4732] 画面: 一覧の行と詳細', () => {
     oracle: screenTableOracle,
     run: (row) =>
       observeScreen(row.row as ScreenRowId, row.place as ScreenPlace, row.lang as ScreenLang),
+  });
+
+  it('スマホの幅 375 の詳細: 不明（印が先頭）の行が FullScreenModal で同じ観測を出す', async () => {
+    Object.defineProperty(window, 'innerWidth', { value: 375, configurable: true, writable: true });
+    try {
+      const observation = await observeScreen('delivery-unknown', 'detail', 'ja');
+      const surface = {
+        fullScreenModal: screen.queryByTestId('full-screen-modal') !== null,
+        pcModal: screen.queryByTestId('modal-panel') !== null,
+      };
+      expect({ observation, surface }).toStrictEqual({
+        observation: screenTableOracle({ row: 'delivery-unknown', place: 'detail', lang: 'ja' }),
+        surface: { fullScreenModal: true, pcModal: false },
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: originalInnerWidth, configurable: true, writable: true });
+    }
   });
 });
 

@@ -17,8 +17,9 @@
  * R1・R2・R5 are green since S14 #2 t1, and R3 since #4638 unit #3 (its 2xx is read by the canon:
  * every R3 cell is a real row, `TODO_R3` is empty). R4's non-2xx and transport cells are real rows
  * since #4638 unit #4 (red until `sendText` reads them by the canon; `TODO_R4` is empty); a test checks
- * the todo list is exactly today's disagreements. R6 is a real row: each ticket state maps by the
- * route's rule to the failed answer, and the canonical `classifySendAnswer` reads it as the timer oracle does.
+ * the todo list is exactly today's disagreements. R6 is a real row: the three own-ticket states
+ * map through the real `ownTicketState` and `fenceSendOutcome` to the failed answer, and the canonical
+ * `classifySendAnswer` reads it as the timer oracle does.
  * #4638's own row (the terminal pane, k1 step 5) is a real row since S15: the R2 rows read unknown are the
  * pane table's (`TerminalSplitPaneContent-send-unknown-4638.test.tsx`, every row and Enter's representatives).
  *
@@ -35,6 +36,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifySendAnswer, type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
+import { fenceSendOutcome, ownTicketState, type SendFenceOutcome } from '@/lib/session/send-fence-outcome';
 import { worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
 import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/lib/new-task/send-new-task';
@@ -320,14 +322,26 @@ describe('[#4638 K1] the todo cells are exactly today’s disagreements (move a 
 
 describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s result)', () => {
   // timer の本物の動きは `timer-send-unknown-4732` が見る。
+  // `/send` の route の、relay を結ばない側（`unboundSendOutcome`）は export されていない同じ規則の写しなので、ここでは見ていない。
   it('R6: each ticket state maps to the failed answer by the route rule, and classifySendAnswer reads it as the timer oracle does', () => {
     const cases = [
-      { state: 'not-sent', ticket: 'untouched' },
-      { state: 'indeterminate', ticket: 'body-started' },
+      {
+        ticket: 'untouched',
+        ownTicket: { requestId: 'send-r6-untouched', refusal: null, bodyStarted: false, dispatchUnknown: false },
+      },
+      {
+        ticket: 'body-started',
+        ownTicket: { requestId: 'send-r6-body-started', refusal: null, bodyStarted: true, dispatchUnknown: false },
+      },
+      {
+        ticket: 'dispatch-unknown',
+        ownTicket: { requestId: 'send-r6-dispatch-unknown', refusal: null, bodyStarted: false, dispatchUnknown: true },
+      },
     ] as const;
-    const observed = cases.map(({ state, ticket }) => {
-      // route.ts: a failed send is `not_sent` only for `not-sent`; anything else is `unknown`.
-      const sendOutcome = state === 'not-sent' ? 'not_sent' : 'unknown';
+    const observed = cases.map(({ ticket, ownTicket }) => {
+      const state = ownTicketState(ownTicket);
+      const fenceOutcome: SendFenceOutcome = { kind: 'target-changed', state, order: 1, refusal: null };
+      const sendOutcome = fenceSendOutcome(fenceOutcome);
       const classified = classifySendAnswer({
         kind: 'response',
         status: 500,
@@ -335,6 +349,7 @@ describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s
         bodyText: JSON.stringify({ error: 'Failed to send message', sendOutcome }),
       });
       return {
+        ticket,
         state,
         sendOutcome,
         classified: {
@@ -349,8 +364,12 @@ describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s
         },
       };
     });
+    for (const entry of observed) {
+      expect(entry.classified.fact, entry.ticket).toBe(entry.oracle.reading);
+    }
     expect(observed).toStrictEqual([
       {
+        ticket: 'untouched',
         state: 'not-sent',
         sendOutcome: 'not_sent',
         classified: { fact: 'not_sent', row: 'N1', relayOwned: true, consultRelay: false },
@@ -360,6 +379,22 @@ describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s
         },
       },
       {
+        ticket: 'body-started',
+        state: 'indeterminate',
+        sendOutcome: 'unknown',
+        classified: { fact: 'unknown', row: 'U1', relayOwned: true, consultRelay: false },
+        oracle: {
+          reading: 'unknown',
+          record: {
+            status: 'failed',
+            error: '[delivery_unknown] [send] send failed',
+            sentAtPresent: false,
+            sends: 1,
+          },
+        },
+      },
+      {
+        ticket: 'dispatch-unknown',
         state: 'indeterminate',
         sendOutcome: 'unknown',
         classified: { fact: 'unknown', row: 'U1', relayOwned: true, consultRelay: false },

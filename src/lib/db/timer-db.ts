@@ -93,8 +93,8 @@ const TIMER_COLUMNS = 'id, worktree_id, cli_tool_id, instance_id, message, delay
  * Fixed reason stored on timers recovered from a stuck 'sending' state after a
  * server restart (Issue #1107). The original failure reason is unknowable at
  * recovery time, so a stable English marker is used (shown verbatim in the UI,
- * mirroring the Schedule side's raw `result`). The send was in flight across the
- * restart, so Issue #4732 marks its delivery as unknown.
+ * mirroring the Schedule side's raw `result`). How far the send got is not
+ * recorded, so Issue #4732 marks its delivery as unknown.
  */
 export const STUCK_SENDING_RECOVERY_ERROR =
   `${TIMER_DELIVERY_UNKNOWN_PREFIX}${TIMER_STUCK_SENDING_RECOVERY_ERROR_LEGACY}`;
