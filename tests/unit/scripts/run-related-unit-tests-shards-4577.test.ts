@@ -675,7 +675,8 @@ describe('the gate script as a child process (stdout piped)', () => {
       files['tests/unit/fail.test.ts'] =
         "import { it, expect } from 'vitest';\n" + SCAN_MARK +
         // It names its TMPDIR too: with 9 files in 8 groups it is alone in its group.
-        "it('known failing 4577', () => { console.log('TMPDIR_IS=' + process.env.TMPDIR); expect(1).toBe(2); });\n";
+        // Split in two: vitest prints this source line for the failure, and the TMPDIR_IS= match below must not count it.
+        "it('known failing 4577', () => { console.log('TMPDIR' + '_IS=' + process.env.TMPDIR); expect(1).toBe(2); });\n";
       root = makeProbe('cm-4577-cli-', files);
       commitAll(root, 'probe');
       fs.writeFileSync(path.join(root, 'README.md'), 'changed\n');
