@@ -49,8 +49,11 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
 // Import after mocking
 import { runStart, startCommand } from '../../../../src/cli/commands/start';
 import { ExitCode } from '../../../../src/cli/types';
+import { DaemonManager } from '../../../../src/cli/utils/daemon';
 import { REVERSE_PROXY_WARNING } from '../../../../src/cli/config/security-messages';
 import { config as dotenvConfig } from 'dotenv';
+
+const originalIsRunning = DaemonManager.prototype.isRunning;
 
 /** .env exists, PID file does not */
 function mockEnvPresentAndNotRunning(): void {
@@ -77,6 +80,7 @@ function mockSpawnedChild(): { pid: number; unref: ReturnType<typeof vi.fn>; on:
 
 describe('runStart', () => {
   let mockExit: ReturnType<typeof vi.fn>;
+  let isRunningCalls = 0;
 
   beforeEach(() => {
     mockExit = vi.fn().mockImplementation(() => {
@@ -86,6 +90,14 @@ describe('runStart', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.clearAllMocks();
+    isRunningCalls = 0;
+    vi.spyOn(DaemonManager.prototype, 'isRunning').mockImplementation(function (
+      this: DaemonManager
+    ): Promise<boolean> {
+      isRunningCalls += 1;
+      if (isRunningCalls > 1) return Promise.resolve(true);
+      return originalIsRunning.call(this);
+    });
     vi.stubEnv('CM_PORT', '3000');
     vi.stubEnv('CM_BIND', '127.0.0.1');
     vi.stubEnv('CM_AUTH_TOKEN_HASH', '');

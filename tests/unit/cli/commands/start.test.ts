@@ -49,11 +49,15 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
 // Import after mocking
 import { startCommand } from '../../../../src/cli/commands/start';
 import { ExitCode } from '../../../../src/cli/types';
+import { DaemonManager } from '../../../../src/cli/utils/daemon';
 import { getEnvPath, getPidFilePath } from '../../../../src/cli/utils/env-setup';
 import { config as dotenvConfig } from 'dotenv';
 
+const originalIsRunning = DaemonManager.prototype.isRunning;
+
 describe('startCommand', () => {
   let mockExit: ReturnType<typeof vi.fn>;
+  let isRunningCalls = 0;
 
   beforeEach(() => {
     mockExit = vi.fn();
@@ -61,6 +65,14 @@ describe('startCommand', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.clearAllMocks();
+    isRunningCalls = 0;
+    vi.spyOn(DaemonManager.prototype, 'isRunning').mockImplementation(function (
+      this: DaemonManager
+    ): Promise<boolean> {
+      isRunningCalls += 1;
+      if (isRunningCalls > 1) return Promise.resolve(true);
+      return originalIsRunning.call(this);
+    });
   });
 
   afterEach(() => {

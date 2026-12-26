@@ -451,3 +451,154 @@ advise_running() {
     fi
     echo "Use $prefix./scripts/stop-server.sh to stop it first"
 }
+
+# ---------------------------------------------------------------------------
+# Issue #5002: what a daemon start turns into
+# ---------------------------------------------------------------------------
+
+# start_log_offset <log file>
+#
+# The byte size of the log right before the server is spawned. Whatever is
+# appended after this is the output of this start.
+start_log_offset() {
+    local size
+    size=$(wc -c < "$1" 2>/dev/null) || return 0
+    printf '%s' "$size" | tr -d '[:space:]'
+}
+
+# print_start_log_reason <log file> <offset>
+#
+# Print the last 20 lines appended after <offset>, each cut at 500 characters
+# with control characters removed. A log that is missing, unreadable, shorter
+# than <offset>, or has no new line prints which of those it is and where, never
+# an earlier run's lines. Always returns 0.
+print_start_log_reason() {
+    local log_file=$1 offset=$2 current line
+    case "$offset" in
+        ''|*[!0-9]*)
+            echo "The log of this start was not found: $log_file"
+            return 0
+            ;;
+    esac
+    if [ ! -r "$log_file" ]; then
+        echo "The log of this start was not found: $log_file"
+        return 0
+    fi
+    current=$(wc -c < "$log_file" 2>/dev/null) || current=""
+    current=$(printf '%s' "$current" | tr -d '[:space:]')
+    case "$current" in
+        ''|*[!0-9]*)
+            echo "The log of this start was not found: $log_file"
+            return 0
+            ;;
+    esac
+    if [ "$current" -lt "$offset" ]; then
+        echo "The log of this start was not found: $log_file"
+        return 0
+    fi
+    if [ "$current" -eq "$offset" ]; then
+        echo "The server wrote nothing to its log: $log_file"
+        return 0
+    fi
+    if ! tail -c +"$((offset + 1))" "$log_file" 2>/dev/null | grep -q '[^[:space:]]'; then
+        echo "The server wrote nothing to its log: $log_file"
+        return 0
+    fi
+    tail -c +"$((offset + 1))" "$log_file" 2>/dev/null | tail -n 20 | while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | LC_ALL=C tr -d '\000-\037\177')
+        printf '%s\n' "${line:0:500}"
+    done
+}
+
+# wait_for_server_start <pid> <port> <log file> <pid file> <offset> <started at> <show port>
+#
+# Watch the daemon just spawned: listening, ended, or still starting at the cap
+# of 300 checks / 300 seconds. Uses still_alive from the calling start.sh /
+# build-and-start.sh. <show port> is "yes" for start.sh, which lists the port
+# in its success lines. Prints the outcome and returns:
+#   0  listening (the caller prints the final "To stop" line)
+#   1  failed (failure line and log reason printed, PID file removed)
+#   2  still starting at the cap (PID file kept)
+wait_for_server_start() {
+    local pid=$1 port=$2 log_file=$3 pid_file=$4 offset=$5 started_at=$6 show_port=$7
+    local result="" unverified=0 uncertain=0 attempts=0 next_notice=10
+    local now=0 elapsed=0 settle_until="" remaining=0 lookup_rc=0 lookup_out=""
+
+    while [ -z "$result" ]; do
+        now=$SECONDS
+        if [ -z "$settle_until" ]; then
+            settle_until=$((now + 3))
+        fi
+        elapsed=$((now - started_at))
+        if [ -z "$(still_alive "$pid")" ]; then
+            result=failed
+            break
+        fi
+        lookup_rc=0
+        lookup_out=""
+        lookup_out=$(LISTEN_LOOKUP_STRICT=1 find_listen_pids_by_port "$port" 2>/dev/null) || lookup_rc=$?
+        if [ -n "$lookup_out" ]; then
+            remaining=$((settle_until - now))
+            if [ "$remaining" -gt 3 ]; then
+                remaining=3
+            fi
+            if [ "$remaining" -gt 0 ]; then
+                sleep "$remaining"
+            fi
+            if [ -z "$(still_alive "$pid")" ]; then
+                result=failed
+                break
+            fi
+            result=listening
+            break
+        fi
+        if [ "$lookup_rc" -ne 0 ]; then
+            uncertain=1
+        else
+            uncertain=0
+        fi
+        if [ "$uncertain" -eq 1 ] && [ "$now" -ge "$settle_until" ]; then
+            if [ -z "$(still_alive "$pid")" ]; then
+                result=failed
+                break
+            fi
+            unverified=1
+            result=listening
+            break
+        fi
+        if [ "$attempts" -ge 300 ] || [ "$elapsed" -ge 300 ]; then
+            result=starting
+            break
+        fi
+        while [ "$elapsed" -ge "$next_notice" ]; do
+            echo "Server is still starting (PID: $pid). Log file: $log_file. Press Ctrl+C to stop waiting; the server also stops."
+            next_notice=$((next_notice + 60))
+        done
+        sleep 1
+        attempts=$((attempts + 1))
+    done
+
+    if [ "$result" = listening ]; then
+        echo "✓ Server started successfully (PID: $pid)"
+        if [ "$unverified" -eq 1 ]; then
+            echo "  Listening port: not verified"
+        fi
+        if [ "$show_port" = yes ]; then
+            echo "  Port:     $port"
+        fi
+        echo "  Log file: $log_file"
+        echo "  PID file: $pid_file"
+        echo ""
+        echo "To view logs:  tail -f $log_file"
+        return 0
+    fi
+    if [ "$result" = starting ]; then
+        echo "Server is still starting (PID: $pid). It has NOT been confirmed to be usable yet."
+        echo "Log file: $log_file"
+        return 2
+    fi
+    echo "✗ Server failed to start. Check logs: $log_file"
+    print_start_log_reason "$log_file" "$offset"
+    rm -f "$pid_file"
+    return 1
+}
