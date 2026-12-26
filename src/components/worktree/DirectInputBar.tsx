@@ -160,7 +160,7 @@ export function DirectInputBar({
       </button>
       {deliveryUnknown ? (
         <p role="alert" data-testid="direct-input-error" className="w-full text-xs text-danger-foreground">
-          {t('directInput.mayHaveArrived')}
+          {t('keySend.directInputMayHaveArrived')}
         </p>
       ) : error ? (
         <p role="alert" data-testid="direct-input-error" className="w-full text-xs text-danger-foreground">

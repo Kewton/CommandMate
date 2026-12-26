@@ -1325,22 +1325,20 @@ describe('[#4794] J6: useSpecialKeys keeps the same function and refreshes when 
 // The new words, in the real ja/en dictionaries
 
 describe('[#4794] 新しい字（locales/ja・locales/en の実物）', () => {
-  it.each(['ja', 'en'] as const)('%s: directInput.mayHaveArrived と keySend.mayHaveArrived は約束の字のまま', (locale) => {
+  it.each(['ja', 'en'] as const)('%s: keySend.directInputMayHaveArrived と keySend.mayHaveArrived は約束の字のまま', (locale) => {
     const messages = readLocaleNamespace(locale, 'worktree') as {
-      directInput?: Record<string, unknown>;
       keySend?: Record<string, unknown>;
     };
-    expect(messages.directInput?.mayHaveArrived).toBe(NEW_MESSAGES[locale].directInput);
+    expect(messages.keySend?.directInputMayHaveArrived).toBe(NEW_MESSAGES[locale].directInput);
     expect(messages.keySend?.mayHaveArrived).toBe(NEW_MESSAGES[locale].keySend);
   });
 
   it('新しい字は日英の両方に在り、再送・再試行を勧める語を含まない', () => {
     for (const locale of ['ja', 'en'] as const) {
       const messages = readLocaleNamespace(locale, 'worktree') as {
-        directInput?: Record<string, unknown>;
         keySend?: Record<string, unknown>;
       };
-      for (const text of [messages.directInput?.mayHaveArrived, messages.keySend?.mayHaveArrived]) {
+      for (const text of [messages.keySend?.directInputMayHaveArrived, messages.keySend?.mayHaveArrived]) {
         expect(typeof text, `${locale} has the new word`).toBe('string');
         const lower = String(text).toLowerCase();
         for (const phrase of FORBIDDEN_RESEND_WORDS) {

@@ -9,7 +9,7 @@
  *    unknown". A 500 that carries `code`, a JSON 5xx, another 4xx (also a non-JSON 404) and the gate
  *    refusal stay what they were.
  *  - 入口ごとの見せ方と字: the three approval readers and plan review only become `partial` (their words are today's);
- *    the PC direct-input bar shows the new `directInput.mayHaveArrived`; the phone direct-input
+ *    the PC direct-input bar shows the new `keySend.directInputMayHaveArrived`; the phone direct-input
  *    keyboard is unchanged; special keys and interrupt show the one new `keySend.mayHaveArrived`
  *    toast (warning) only when delivery is unknown.
  *  - 不変条件: an unknown reply never asks to send again; one press is one POST; success, ordinary failure

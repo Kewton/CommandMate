@@ -66,7 +66,7 @@ import { newSendOperationKey } from '@/types/send-operation-key';
  * FIXED one rather than the server's text: the status code and the body are
  * operator detail, and the only thing the user can act on is "it did not go
  * through — look at the session and try again". Issue #4794: when
- * `deliveryUnknown` is true the bar shows `directInput.mayHaveArrived` instead.
+ * `deliveryUnknown` is true the bar shows `keySend.directInputMayHaveArrived` instead.
  */
 export const DIRECT_INPUT_ERROR_KEY = 'directInput.error';
 

@@ -722,11 +722,11 @@
     "notice": "Direct input is on. Every key you type here goes straight to the agent's terminal.",
     "placeholder": "Type here…",
     "close": "Exit direct input",
-    "error": "Could not send. Check the session and try again.",
-    "mayHaveArrived": "No reply came back. It may have reached the agent. Check the screen before doing anything else."
+    "error": "Could not send. Check the session and try again."
   },
   "keySend": {
-    "mayHaveArrived": "{target}: No reply came back. It may have reached the agent. Check the screen before doing anything else."
+    "mayHaveArrived": "{target}: No reply came back. It may have reached the agent. Check the screen before doing anything else.",
+    "directInputMayHaveArrived": "No reply came back. It may have reached the agent. Check the screen before doing anything else."
   },
   "directInputKeyboard": {
     "menuItem": "Direct input",
