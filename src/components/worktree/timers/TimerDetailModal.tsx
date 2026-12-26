@@ -20,6 +20,7 @@ import { Modal } from '@/components/ui/Modal';
 import { FullScreenModal } from '@/components/common/FullScreenModal';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import type { AgentInstance } from '@/lib/cli-tools/types';
+import { isTimerDeliveryUnknown } from '@/config/timer-constants';
 import { formatDelayLabel } from './timer-format';
 
 // =============================================================================
@@ -81,6 +82,8 @@ export function TimerDetailModal({ timer, instances, onClose }: TimerDetailModal
 
   if (!timer) return null;
 
+  const deliveryUnknown = isTimerDeliveryUnknown(timer.status, timer.error);
+
   const instanceLabel =
     instances.find((inst) => inst.id === timer.instanceId)?.alias ?? timer.cliToolId;
 
@@ -109,7 +112,11 @@ export function TimerDetailModal({ timer, instances, onClose }: TimerDetailModal
           <span className="text-accent-600 dark:text-accent-400 font-medium">{instanceLabel}</span>
         </Field>
         <Field label={t('timer.statusLabel')}>
-          <span className={getStatusColor(timer.status)}>{t(`timer.status.${timer.status}`)}</span>
+          <span className={getStatusColor(timer.status)}>
+            {deliveryUnknown
+              ? t('timer.deliveryUnknown.status')
+              : t(`timer.status.${timer.status}`)}
+          </span>
         </Field>
         <Field label={t('timer.delay')}>{formatDelayLabel(timer.delayMs)}</Field>
         <Field label={t('timer.scheduledTime')}>{formatTimestamp(timer.scheduledSendTime)}</Field>
@@ -118,6 +125,13 @@ export function TimerDetailModal({ timer, instances, onClose }: TimerDetailModal
           <Field label={t('timer.sentTime')}>{formatTimestamp(timer.sentAt)}</Field>
         )}
       </div>
+
+      {/* Delivery unknown notice: above the failure reason, full text in one element (Issue #4732). */}
+      {deliveryUnknown && (
+        <div className="text-sm text-danger-foreground">
+          {t('timer.deliveryUnknown.notice')}
+        </div>
+      )}
 
       {/* Failure reason: only for failed timers that recorded one. */}
       {timer.status === 'failed' && timer.error && (

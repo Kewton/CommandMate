@@ -444,7 +444,7 @@ If, during one `send` or `ask`, the target changes (the worktree's row, the inst
 - `sendOutcome: not_sent` (stopped with no body input started and no dispatch with an unknown result outstanding: before any dispatch, or after the first POST was refused with a 4xx): **exit 34**. Read the roster again, then send it again
 - `sendOutcome: unknown` (stopped after body input started, or while a dispatch with an unknown result was outstanding): exit 99 as before. It may have arrived: check with `commandmate capture <worktree-id> --pane` first. A bound relay is not withdrawn
 - Nothing is added to stdout. stderr gets one `Error: <the server's sentence>` line after the existing resend note
-- `lastSend.reason` is `target-changed`, and a timer's failure reason starts with `[target_changed]`. A stop during the launch sends no start-failure notice
+- `lastSend.reason` is `target-changed`, and a timer's failure reason starts with `[target_changed]` (when it is not known whether the message arrived, `[delivery_unknown]` comes before it). A stop during the launch sends no start-failure notice
 - A lost relay reservation (500, no `code`), `PROMPT_WAITING`, `roster_changed` (exit 31) and `TOOL_POLICY_DENIED` (exit 33) answer as before
 
 ### Finding Worktree IDs
