@@ -784,7 +784,17 @@ commandmate --version
 
 ### 前のバージョンへ戻す（データベースの版 75）
 
-版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では起動を拒否されます。
+版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では使えません。前のバージョンを起動する前に、下の (a) か (b) でデータベースを戻してください。
+
+> **戻さずに前のバージョンを起動したとき**: サーバーは起動し、ページも開きますが、ワークツリーの一覧などのデータは読み込めません（API が 500 を返します）。起動に成功したように見えるので、サーバーのログに `This database (schema v75) was created by a newer version of CommandMate` があるかを確認してください。データベースは変更されず、記録は残っています。
+>
+> | 起動のしかた | ログ | 止め方 |
+> |---|---|---|
+> | `commandmate start --daemon` | `~/.commandmate/logs/server.log` | `commandmate stop` |
+> | `commandmate start --daemon --issue <N>` | `~/.commandmate/logs/server-<N>.log` | `commandmate stop --issue <N>` |
+> | フォアグラウンドで起動（`commandmate start`・`npm start`） | 起動した端末の出力 | その端末で Ctrl+C |
+>
+> そのデータベースを使うサーバーを**すべて**止めてから、(a) か (b) でデータベースを戻すか、新しいバージョンを入れ直して（`npm install -g commandmate@latest`）起動してください。ログに出る `commandmate update` は、新しいバージョンへ上げるための案内です。前のバージョンを使い続けるときは実行しないでください。
 
 戻し方は 2 つあります。
 

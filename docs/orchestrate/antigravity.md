@@ -9,6 +9,7 @@
 - **許す口は 1 つ**: AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` だけ。依頼は作業の単位で 1 回、同時に 1 本（マシンの錠。動いていれば、終わってから頼み直す）。使い方と終了コードは [CLI 運用ガイドの「headless の ask」](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)
 - **最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）**（Issue #4698 の「守る条件」）
 - **使い始める前に（人の手順）**: agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5、人の決定 QG）
+- **モデルは carbon high**（人の決定 2026-12-26）: `ask --headless` にモデルを選ぶ口は無いので、頼む前に、agy の既定が Carbon（High）である事を人に確かめてもらう。返答で申告されたモデルが違えば、レビュー済みに数えず人へ返す
 - **今までどおり AI からしないこと**: tmux の対話への `send`・`ask`・`respond`・relay、`/orchestrate` の宛先に antigravity を選ぶこと。Schedule・日次サマリー・agent-health の対象にすること。antigravity の instance に Auto-Yes を入れること。`agy` を直接起こすこと（`agy --version` などの読み取りも）
 - **守る条件**（Issue #4698 の「守る条件」）:
   - 改変しない公式の agy だけを使う。agy の設定で許可の確認を外さない（`--dangerously-skip-permissions` を使わない）

@@ -671,7 +671,17 @@ commandmate --version
 
 ### Going Back to an Earlier Version (database version 75)
 
-Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate refuses to start on a version 75 database.
+Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you start the earlier version, take the database back with (a) or (b) below.
+
+> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there.
+>
+> | How you started it | Log | How to stop it |
+> |---|---|---|
+> | `commandmate start --daemon` | `~/.commandmate/logs/server.log` | `commandmate stop` |
+> | `commandmate start --daemon --issue <N>` | `~/.commandmate/logs/server-<N>.log` | `commandmate stop --issue <N>` |
+> | In the foreground (`commandmate start`, `npm start`) | Output in that terminal | Ctrl+C in that terminal |
+>
+> Stop **all** servers using that database. Then either take the database back with (a) or (b), or reinstall the newer version (`npm install -g commandmate@latest`) and start it. The `commandmate update` shown in the log is the way to move up to the newer version. Do not run it if you want to stay on the earlier version.
 
 There are two ways back:
 
