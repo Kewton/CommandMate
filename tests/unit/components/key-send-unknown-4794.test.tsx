@@ -354,6 +354,19 @@ async function advance(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Advance in 50 ms steps (and the remainder): each `advance` is its own `act`, so a render that
+ * starts mid-way (the 3 s auto-dismiss) arms its 200 ms exit timer before the rest of the clock moves.
+ */
+async function advanceInSteps(ms: number): Promise<void> {
+  let remaining = ms;
+  while (remaining > 0) {
+    const step = Math.min(50, remaining);
+    await advance(step);
+    remaining -= step;
+  }
+}
+
 async function pressThenAdvance(press: () => void, ms: number): Promise<void> {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   press();
@@ -979,7 +992,7 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     fireEvent.click(button);
     await advance(1);
     expect(readToasts()).toEqual([WARNING_CLAUDE]);
-    await advance(3_300); // past the 3 s lifetime + 200 ms exit animation
+    await advanceInSteps(3_300); // past the 3 s lifetime + 200 ms exit animation
     expect(toastElements()).toHaveLength(0);
     fireEvent.click(button);
     await advance(1);
@@ -999,7 +1012,7 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     fireEvent.click(button);
     await advance(1);
     expect(toastElements()).toHaveLength(1);
-    await advance(3_000); // auto-dismiss at 3 s, the 200 ms exit starts (still in the DOM)
+    await advanceInSteps(3_000); // auto-dismiss at 3 s, the 200 ms exit starts (still in the DOM)
     const exiting = toastElements();
     expect(exiting).toHaveLength(1);
     expect(exiting[0].className).toContain('animate-out');
@@ -1011,9 +1024,9 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     expect(replaced[0].className).toContain('animate-slide-in');
     expect(replaced[0].className).not.toContain('animate-out');
 
-    await advance(2_500); // the old one would be gone at 3200; the new one (due 3000) is visible
+    await advanceInSteps(2_500); // the old one would be gone at 3200; the new one (due 3000) is visible
     expect(readToasts()).toEqual([WARNING_CLAUDE]);
-    await advance(900); // past the second's 3 s + 200 ms exit
+    await advanceInSteps(900); // past the second's 3 s + 200 ms exit
     expect(toastElements()).toHaveLength(0);
     expect(posted).toHaveLength(2);
   });
@@ -1029,7 +1042,7 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     vi.useFakeTimers();
     fireEvent.click(button);
     await advance(1);
-    await advance(2_000); // still showing: its 3 s end (3000) is ahead
+    await advanceInSteps(2_000); // still showing: its 3 s end (3000) is ahead
     expect(toastElements()).toHaveLength(1);
     fireEvent.click(button); // past the 1 s debounce
     await advance(1);
@@ -1037,12 +1050,12 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
     expect(one).toHaveLength(1);
     expect(one[0].className).not.toContain('animate-out');
 
-    await advance(1_350); // the first would be gone at 3200; the second is visible
+    await advanceInSteps(1_350); // the first would be gone at 3200; the second is visible
     expect(toastElements()).toHaveLength(1);
     expect(readToasts()).toEqual([WARNING_CLAUDE]);
-    await advance(1_150); // still within the second's 3 s (ends 3000 after it was shown)
+    await advanceInSteps(1_150); // still within the second's 3 s (ends 3000 after it was shown)
     expect(toastElements()).toHaveLength(1);
-    await advance(900); // past its 3 s + 200 ms exit
+    await advanceInSteps(900); // past its 3 s + 200 ms exit
     expect(toastElements()).toHaveLength(0);
     expect(posted).toHaveLength(2);
   });
