@@ -97,21 +97,23 @@ stdin で読む形に戻さないこと。ループを使わずに 1 件ずつ�
 | 0 | | 契約を送った（Claude はモデルの一致を確かめた後） | 3-2 へ |
 | 1 | | 起動のメッセージの後で `ready` にならなかった。セッションは止めた。契約は送っていない | 画面を読んで送り直す |
 | 1 | | （#4476）起動のメッセージが exit 99 の後、入力欄が空（`empty`・`ghost`）と 2 回続けて読めなかった（文字が残っている・読めない・ロールの記録が欠けた）。**セッションは止めていない**。入力欄は消していない。契約は送っていない。理由と入力欄の先頭は `send-init-*.err` と log の `composer NOT CLEAN` の行 | 先に人が入力欄を確かめて消す（残す文字は控える）。それから送り直す。**送り直す（起動し直す）と最初の停止でセッションが kill され、入力欄は失われる**。開始の一言を Enter で提出し直さない |
-| 2 | | 使い方の誤り、または git が無視しない設定ファイル。何も送っていない | 呼び出しか `.gitignore` を直す |
+| 1 | | OpenCode V2: 起動のメッセージの後に読んだ `capture --json` の `structuredEvents.lastEventDetail` か `closedDetail` が `error`（`lastEventAt` が起動のメッセージを送り始めた時刻より前の error は前の会話のものとして数えない。時刻が無い・数でない時は数える）。モデルが読めても ready でも契約は送らず、セッションを止めて exit 1。log は `start FAILED`（#4878）。起こし直さない | 画面を読んで送り直す |
+| 2 | | 使い方の誤り（OpenCode V2 に `opus`・`sonnet` や形の誤った `--model` を渡したときも）、または git が無視しない設定ファイル。何も送っていない | 呼び出しか `.gitignore` を直す |
 | 31 | `EXIT_ROLE_CONFLICT` | send の 31 をそのまま返す。名簿が動いた。契約は送っていない。セッションは止めず、次の起動が止める | 名簿を読み直し、同じ呼び出しで送り直す |
 | 32 | `EXIT_ROLE_NOT_SENT` | send の 32 をそのまま返すのは、`--model -` の直接送信・起動のメッセージで断られたとき・起動時のロールの記録が無いツールのとき。本文は打っていない | `send-*.err` を読み、ロールを確かめて送り直す |
-| 40 | `EXIT_MODEL_MISMATCH` | 起動し直しても別のモデル。止めた。契約は送っていない | 本体 3-1。人の判断で送り直す |
-| 41 | `EXIT_MODEL_UNKNOWN` | 起動し直してもモデルが読めない。止めた。契約は送っていない | 本体 3-1。人の判断で送り直す |
+| 40 | `EXIT_MODEL_MISMATCH` | 起動し直しても別のモデル（OpenCode V2 は `--model` の modelID と `capture --json` の `model` が前後の空白を取った一致でない）。止めた。契約は送っていない | 本体 3-1。人の判断で送り直す |
+| 41 | `EXIT_MODEL_UNKNOWN` | 起動し直してもモデルが読めない（OpenCode V2 も）。止めた。契約は送っていない | 本体 3-1。人の判断で送り直す |
 | 42 | `EXIT_STOP_UNCONFIRMED` | `stop UNCONFIRMED`。止めたと確かめられない。40・41・44 や `ready` にならないときの停止で確かめられないときもこれになる | 何も送り直さない。人が止めたことを確かめてから送り直す |
 | 43 | `EXIT_AUTO_YES_UNCONFIRMED` | `auto-yes UNCONFIRMED`。Auto-Yes を切れたと確かめられない。`--disable` の失敗・読み返しで on のほか、インスタンスの一覧やロールの読み取りの失敗、一覧にインスタンスが無いときも含む。何も送っていない | `.err` の理由を読み、`auto-yes --disable` と `instances --json` を確かめて送り直す |
 | 44 | `EXIT_ROLE_CHANGED` | 起動のメッセージで固定したロールが保てない。止めた。契約は送っていない。理由は 3 つ: `ready` を待つ間に世代か指紋が変わった／ロールのあるサーバーに起動の記録が無い（再起動など）／契約の送信が send の 32 で断られた（止めたと確かめられなければ 42） | ロールの設定が意図どおりかを確かめ、同じ呼び出しで送り直す（新しいセッションが今の設定で起動する） |
 | 45 | `EXIT_PERMISSION_ASK` | `permission ASK`。Command Code の worktree の `.commandcode/settings.local.json`（無ければ `settings.json`）の `permissions.defaultMode` が `ask`、または設定ファイルが JSON のオブジェクトでない。何も送っていない（#4238） | 利用者に `ask` 以外にしてもらい、同じ呼び出しで送り直す（docs/orchestrate/command-code.md#3-1-権限の既定を確かめる） |
 | それ以外 | | send の戻り値をそのまま返す（99 など） | 上の `send` の表 |
 
-**`--model -` の直接送信**（Command Code。今は使わない Antigravity も）は、モデルの確認も Auto-Yes の切断も行わないので 40・41・43・44 を返さず、send の戻り値をそのまま返す。31 / 32 もそのまま。
+**`--model -` の直接送信**（Command Code と OpenCode V1 の `opencode`、Claude の `--model -`。今は使わない Antigravity も）は、モデルの確認も Auto-Yes の切断も行わないので 40・41・43・44 を返さず、send の戻り値をそのまま返す。31 / 32 もそのまま。OpenCode V2 の `--model -` は直接送信にせず、セッションを止め・Auto-Yes を切り・起動の一言の後で読めたモデルを log に書いてから ready を確かめて契約を送る（読めなければ 41、#4878）。
 Command Code（サーバーが `--instance` を解決したツールが `command-code` のもの。`command-code-<n>` や alias も）だけは、送る前に権限の既定を読み、`ask` なら 45 で止まる。
 `ask` でなければ、動いているセッションを止めてから送る（権限は起動時に決まるので、`ask` で起動済みのセッションに送ると設定を直しても確認の画面で止まる）。止まったと確かめられなければ 42。Claude のモデルを渡すと exit 2。
 `--instance` を解決できなければ、どの担当でも何も送らずに exit 2。
+OpenCode V2（サーバーが解決した `cliToolId` が `opencode-v2` のもの。alias と `opencode-v2-<n>` も。`cliToolId` を返さない古いサーバーは id が `opencode-v2` か `opencode-v2-<数字>` の形のときだけ）は `.claude/` に書かず（`git check-ignore` も呼ばない）、`--model` の形と照らし方は下の「3-1 モデルの確認結果ごとの扱い」に従う。
 
 ## 3-2 monitor の起動と読み方
 
@@ -183,8 +185,7 @@ exit 10 にもならない）。
 
 ## 3-3 wait-verify.mjs が行う完了の確定
 
-- **完了の確定**（下の 2 つの手順と同じことをスクリプトが行う）: Command Code と Antigravity の instance（`command-code-2` / `antigravity-2` などの追加 instance と、その alias も。
-  サーバーが解決した担当ツール `cliToolId` で決める、#3883）と `--require-signal` を付けた担当は、
+- **完了の確定**（下の 2 つの手順と同じことをスクリプトが行う）: Command Code・Antigravity・OpenCode V2 の instance（`command-code-2` / `antigravity-2` / `opencode-v2-2` などの追加 instance と、その alias も。`opencode`（V1）は含まない。サーバーが解決した担当ツール `cliToolId` で決める、#3883・#4878）と `--require-signal` を付けた担当は、
   **返しの行**（`DONE: #<N> <sha> verify exit <n>`。行全体がこの形で、`<sha>` が今の HEAD を名指す。`WAIT:` / `STOP:` は待ちを終わらせない）が出るまで 30 秒ごとに待ち、**合図を見るまで検証を始めない**（`wait --verify` ではなく `wait` → 合図 → `verify --task` に分ける。
   作業の途中のターン終了で検証を走らせない、#3883）。`IMPL_COMPLETED` の行も引き続き合図として読む（#4532 より前に送った task がまだそれを待っている）が、**返しの行が終わりの形**で、
   `IMPL_COMPLETED` は「形の外の終わり方」— 見張り（`orchestrate-monitor`）は `SHAPE_OUTSIDE` として知らせ、合格には数えない。合図は**この task のもの**だけを数える: この task の返事（`reply "$WT" --instance <id> --since <task の作成時刻> --json`）が
@@ -319,6 +320,8 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 - exit 42（`stop UNCONFIRMED`）: kill が失敗した・まだ動いている。**何も送り直さない**。人がセッションを止めたことを確かめてから送り直す
 - exit 43（`auto-yes UNCONFIRMED`）: 起動の前に Auto-Yes を切れたと確かめられない（一覧・ロールが読めないときも）。何も送っていない。`auto-yes --disable` を確かめてから送り直す
 - exit 45（`permission ASK`）: Command Code の権限の既定が `ask`。何も送っていない。docs/orchestrate/command-code.md#3-1-権限の既定を確かめる
+- **OpenCode V2**（#4878。担当の判定は `cliToolId` が `opencode-v2`、alias と `opencode-v2-<n>` も。`cliToolId` がない古いサーバーは id が `opencode-v2` か `opencode-v2-<数字>` の形のときだけ）は `.claude/` に書かず、`git check-ignore` も呼ばない。`--model -`（省略も）は利用者の既定で起こし、`capture --json` の `model` を読めたら log に書き（照らす相手は無い）、読めなければ 1 回起こし直して exit 41。`--model <providerID>/<modelID>`（variant なし）は CLI へ渡さず（variant の無い `--model` はサーバーが 400 で断る）、`capture --json` の `model` が modelID と前後の空白を取った一致のときだけ先へ進む。`--model <providerID>/<modelID>#<variant>` は起動の一言の `send` にだけ `--model` をそのまま渡し、契約の `send` には渡さない。modelID は最初の `/` の後ろから `#` の前まで（`openrouter/anthropic/x#high` は `anthropic/x`）。照合は前後の空白を取った一致で、部分一致（`includes`）は使わない。照らせるのは modelID だけで、課金先（providerID）と variant は確かめていない（log にそう書く）。違えば 1 回起こし直して exit 40、読めなければ exit 41（セッションは止める）。`opus`・`sonnet` と形の誤り（空の variant・`/` 無し・空白・制御文字・129 字以上）は exit 2（何も送らない）。モデルが空で `sessionStatus` が `running` の間は `MODEL_READS`（3 回）に数えず `READY_POLL_SEC`（10 秒）おきに読み直し、running の待ちは 1 回の起動で合わせて `READY_MAX_POLLS` × `READY_POLL_SEC`（300 秒）まで（running と ready が交互に出ても数え直さない。使い切ったら読めないとして 1 回起こし直し、なお駄目なら 41）。300 秒は眠りの合計で、1 回の起動につき。2 回の起動で 10 分を超えうるので、時間の上限の長い呼び方か裏で流す。running でない空の model と読めない答え（capture の失敗・壊れた JSON）は今までどおり 3 回・20 秒おき。V2 の `composerState` はいつも `unsupported_tool` なので、起動の一言が 99 でモデルだけ読めた時は、入力欄が空でも必ず `composer NOT CLEAN`・exit 1・セッションは残る。
+- **起動の一言のエラー**（OpenCode V2、#4878）: 起動のメッセージの後に読んだ `capture --json` の答え（モデルの読み・ready の読み）で、`structuredEvents.lastEventDetail` か `closedDetail` が `error` なら、モデルが読めていても・ready でも契約を送らない。セッションを止めて exit 1（`ready` で戻らなかった時と同じ番号）、log に `start FAILED` と理由を書く。起こし直さない。`lastEventAt`（ミリ秒）が起動の一言を送り始めた時刻より前の error は前の会話のものとして数えず、時刻が無い・数でない時はエラーと数える（送らない側に倒す）。`structuredEvents` そのものが無い古いサーバーは今までどおり進む。
 - exit 31 / 32 / 43 / 44 の意味と対処（send とワーカーの起動で違う）は docs/orchestrate/workers.md#3-1-send-とワーカーの起動の-exit-code を読む
 - tasks.tsv は 5 列になった（`issue` / `WT` / `AGENT` / `TASK_ID` / `MODEL`）。**`--instance` に渡すのは 3 列目の `AGENT`**（`claude`）で、5 列目ではない
 

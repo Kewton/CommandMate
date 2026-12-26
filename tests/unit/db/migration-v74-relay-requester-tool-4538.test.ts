@@ -97,7 +97,7 @@ describe('Issue #4538 S1: v74 adds requester_tool', () => {
     insertRelay(db, 'r2', 'wt-b', 'wt-a');
     const before = rows(db);
     runMigrations(db);
-    expect(getCurrentVersion(db)).toBe(74);
+    expect(getCurrentVersion(db)).toBe(75);
     const after = rows(db);
     expect(after.map((row) => row.requester_tool)).toEqual([null, null]);
     expect(after.map(({ requester_tool: _ignored, ...rest }) => rest)).toEqual(before);
@@ -119,7 +119,7 @@ describe('Issue #4538 S1: v74 adds requester_tool', () => {
 
 describe('Issue #4538 S2: v74 rolls back to the v73 table', () => {
   it('4538 S2 the head is v74', () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(74);
+    expect(CURRENT_SCHEMA_VERSION).toBe(75); // #4962: v75 since
   });
 
   it('4538 S2 down drops the column alone: every other column and row as at v73', () => {
@@ -254,7 +254,7 @@ describe('Issue #4538: a refused rollback is wrapped and changes nothing', () =>
     expect(error.cause).toBeInstanceOf(Error);
     expect((error.cause as Error).message).toContain('Rollback of migration 73 failed: ');
 
-    expect(getCurrentVersion(db)).toBe(74);
+    expect(getCurrentVersion(db)).toBe(75);
     expect(wholeImage(db)).toEqual(before);
     db.close();
   });

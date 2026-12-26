@@ -10,7 +10,7 @@
  *   eslint         ESLint on the changed .js/.ts files
  *   lint-sh        node scripts/run-lint-sh-if-changed.mjs (only when a .sh changed, #3478)
  *   suppressions   node scripts/count-suppressions.mjs (refactor / metrics Issues only, #3483)
- *   tsc            npx tsc --noEmit
+ *   tsc            npx tsc --noEmit, with the heap cap of CI's Type Check (TSC_ENV, #4981)
  *   build          npm run build        ┐ only with --build: the three steps of CI's `Build` job
  *   build-cli      npm run build:cli    │ (.github/workflows/ci-pr.yml), so build / build-cli /
  *   build-server   npm run build:server ┘ build-server all ok stands in for it (6-2 / 6-3)
@@ -27,6 +27,10 @@
  *                  record is reused only when sealAllows says the seal on disk (read before it is
  *                  written) is the one asked for now. The table check (step 7) goes to the log only
  *                  (table-notes.mjs). merge-train passes `table: false`: no read, no seal.
+ *                  A contract of another work item (`other-item`: the sidecar's item is not --item) ends
+ *                  the precheck here, before any other step: exit 1, and the record names `table=fail`
+ *                  alone, its options and environment as ever (#4974). Any other `table=fail` lets the
+ *                  other steps run.
  *
  * The `tests` step and a wide `related` step run under the machine-wide
  * `cpu.heavy` lock the verify gates `unit` / `integration` / `unit-related` hold
@@ -72,9 +76,12 @@
  * recorded — or could not be read there, even if it came back since (nothing is recorded: an ok would belong
  * to neither HEAD, #4934; headFlag, recordResult) —, 2 usage
  * error or a dirty tree (the result would not belong to HEAD), 3 held: a heavy
- * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC — or, inside
- * merge-pr and merge-train, the machine's other heavy runs did not end within the
- * same time — and was not run (EXIT_HELD; retry).
+ * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC (or the lock could
+ * not be read) and was not run (EXIT_HELD; run it again). The wait for the machine's
+ * other heavy runs holds a step only inside merge-pr and merge-train: there it shares
+ * a budget with cpu.heavy (resource-budget.mjs, #4934), and running out or a `ps`
+ * that cannot be read is a hold. On its own this script waits for them without an
+ * end, and goes on when `ps` cannot be read (heavy-runs.mjs).
  *
  * Usage:
  *   node scripts/orchestrate/precheck.mjs --run-dir <dir> --issues <range> --issue <N> --worktree <path>
@@ -94,7 +101,8 @@ import { dirtyPaths } from './dirty-tree.mjs';
 import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
 import { LOCK_POLL_MS, acquireMachineLockSync as acquireTicketedLockSync } from './machine-lock-sync.mjs';
-import { heavyWaiter, readPsReal, waitForNoHeavy } from './heavy-runs.mjs';
+import { heavyWaiter } from './heavy-runs.mjs';
+import { acquireHold, askWait, budgetedAcquire, budgetedWait, holdFields, makeResourceBudget, waitHold } from './resource-budget.mjs';
 import { readTableInput } from './table-read.mjs';
 import { applySeal, readSeal, sealAllows, sealFor, sealPath } from './table-seal.mjs';
 import { readTableNotes } from './table-notes.mjs';
@@ -154,13 +162,19 @@ export const HEAVY_TEST_FILES = 50;
 export const HEAVY_RELATED_SOURCES = 20;
 /** The wait budget: the `timeoutSec` of the `unit` gate the lock is shared with (verify.yaml). */
 export const HEAVY_LOCK_TIMEOUT_SEC = 5400;
+/**
+ * What the `tsc` step adds to the inherited environment (Issue #4981): the default ~4 GB heap ran out with no type
+ * error printed. The value is ci-pr.yml's Type Check's; ci-steps-local-coverage-3478.test.ts holds them equal.
+ */
+const TSC_ENV = Object.freeze({ NODE_OPTIONS: '--max-old-space-size=6144' });
 const CODE_FILE = /\.(?:[cm]?js|jsx|tsx?)$/;
 const TEST_FILE = /^tests\/unit\/.+\.test\.tsx?$/;
 const RELATED_SOURCE = /^(?:src|scripts)\/.+\.(?:[cm]?js|jsx|tsx?)$/;
 const TEST_CALL = /^\s*(?:it|test|describe)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\s*\(/;
 
-function defaultRun(command, args, { cwd } = {}) {
-  const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+/** `env` is laid over the inherited environment, as in pr-common.mjs's defaultRun (the `run` merge-pr and merge-train give). */
+function defaultRun(command, args, { cwd, env } = {}) {
+  const result = spawnSync(command, args, { cwd, ...(env ? { env: { ...process.env, ...env } } : {}), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   if (result.error) throw result.error;
   return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
@@ -487,12 +501,13 @@ export function countRemovedTests(diffText) {
  * A `heavy` step runs under HEAVY_MUTEX: `tests` always, `related` when it is
  * wide (`relatedTests` is estimateRelatedTests' count for the changed sources).
  * A `wide` step is the one `--heavy-to-ci` leaves to CI.
+ * `env` is laid over the inherited environment of that step only (`tsc`, #4981).
  *
- * @param {{ base: string, kind?: string, metrics?: boolean, namingTests?: string[], relatedTests?: number }} options
- * @returns {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>}
+ * @param {{ base: string, kind?: string, metrics?: boolean, build?: boolean, namingTests?: string[], relatedTests?: number }} options
+ * @returns {Record<string, { command: [string, string[]] | null, env?: Record<string, string>, reason?: string, heavy?: boolean, wide?: boolean }>}
  */
 export function planSteps({ changed, deleted }, { base, kind, metrics = false, build = false, namingTests = [], relatedTests = 0 }) {
-  /** @type {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>} */
+  /** @type {Record<string, { command: [string, string[]] | null, env?: Record<string, string>, reason?: string, heavy?: boolean, wide?: boolean }>} */
   const plan = {};
   const lintable = changed.filter((file) => CODE_FILE.test(file));
   const shChanged = [...changed, ...deleted].some((file) => file.endsWith('.sh'));
@@ -509,7 +524,7 @@ export function planSteps({ changed, deleted }, { base, kind, metrics = false, b
     kind === 'refactor' || metrics
       ? { command: ['node', ['scripts/count-suppressions.mjs', '--base', base]] }
       : { command: null, reason: 'not a refactor / metrics Issue' };
-  plan.tsc = { command: ['npx', ['tsc', '--noEmit']] };
+  plan.tsc = { command: ['npx', ['tsc', '--noEmit']], env: { ...TSC_ENV } };
   if (build) {
     plan.build = { command: ['npm', ['run', 'build']] };
     plan['build-cli'] = { command: ['npm', ['run', 'build:cli']] };
@@ -539,15 +554,12 @@ export function startsHeavyRun([cmd, args]) {
   return args.includes('vitest') || (cmd === 'npm' && args[0] === 'run' && args[1] === 'build');
 }
 
-/** What {@link stepHeavyWaiter}'s sleep throws at the deadline; it never leaves that function. */
-const WAIT_DEADLINE = Symbol('the step wait reached its deadline');
-
 /**
  * The wait before each heavy step of the precheck merge-pr and merge-train run inside (Issue #4934).
  * It counts what precheck's own wait counts (`precheckPeers: false`: another precheck only by its
- * vitest / next build child), and it ends: those two hold their merge / train lock meanwhile. It never
- * ends early — the table is read once more at `timeoutMs` itself — and a wait that ran out says
- * `timedOut`, for which `main` leaves the step unrun (held), never run beside the others.
+ * vitest / next build child), and it ends: those two hold their merge / train lock meanwhile. A wait that
+ * ran out, or a table that could not be read, is not `free` (resource-budget.mjs budgetedWait), for which
+ * `main` leaves the step unrun (held), never run beside the others. At `timeoutMs` nothing is read any more.
  *
  * @param {{
  *   label: string,
@@ -557,49 +569,76 @@ const WAIT_DEADLINE = Symbol('the step wait reached its deadline');
  *   error: (line: string) => void,
  *   selfPid: number,
  * }} deps
- * @returns {(timeoutMs: number) => { waitedMs: number, timedOut: boolean }}
+ * @returns {(timeoutMs: number) => { state: string, waitedMs: number, timedOut: boolean, point?: string, errno?: string }}
  */
 export function stepHeavyWaiter({ label, readPs, sleep, now, error, selfPid }) {
-  return (timeoutMs) => {
-    const started = now();
-    const sleepToDeadline = (ms) => {
-      const left = timeoutMs - (now() - started);
-      if (left <= 0) throw WAIT_DEADLINE;
-      sleep(Math.min(ms, left));
-    };
-    try {
-      const { waitedMs } = waitForNoHeavy({ readPs, sleep: sleepToDeadline, now, error, selfPid, label, precheckPeers: false });
-      return { waitedMs, timedOut: false };
-    } catch (err) {
-      if (err !== WAIT_DEADLINE) throw err;
-      return { waitedMs: now() - started, timedOut: true };
-    }
-  };
+  return (timeoutMs) =>
+    budgetedWait({ budget: makeResourceBudget(timeoutMs, { clock: now }), label, readPs: () => readPs(), sleep, error, selfPid, precheckPeers: false });
 }
 
 /**
- * {@link stepHeavyWaiter} on the real `ps` and clock: what merge-pr's and merge-train's entries give as
- * `waitHeavyStep`, and only they (heavy-runs.mjs I6). A test's child that sets CM_HEAVY_RUNS_NO_WAIT=1
- * skips it as it skips {@link heavyWaiter} (#4544).
- *
- * @param {string} label
+ * Whether the wait before a step leaves it unrun: an answer with a `state` lets it run only when free. One
+ * without (nothing, a number, the standalone entry's heavyWaiter) lets it run unless it says `timedOut` — only
+ * where there is no budget: with one, `main` asks through askWait, whose answer always has a `state`.
  */
-export function realStepWaiter(label) {
-  const error = (line) => console.error(line);
-  const wait = stepHeavyWaiter({
-    label,
-    readPs: readPsReal,
-    sleep: (ms) => {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-    },
-    now: () => Date.now(),
-    error,
-    selfPid: process.pid,
-  });
-  return (timeoutMs) => {
-    if (process.env.CM_HEAVY_RUNS_NO_WAIT !== '1') return wait(timeoutMs);
-    error(`${label}: heavy-run wait skipped (CM_HEAVY_RUNS_NO_WAIT=1)`);
-    return { waitedMs: 0, timedOut: false };
+function stepWaitHeld(answer) {
+  return typeof answer?.state === 'string' ? answer.state !== 'free' : Boolean(answer?.timedOut);
+}
+
+/**
+ * The result of a precheck from what its steps wrote (Issue #4974). `ok` is given only when every planned
+ * step wrote a word that allows it, never because no bad word was seen:
+ *   - `ok`;
+ *   - `skip`, for a step with nothing to run (`runs: false`);
+ *   - `ci`, under --heavy-to-ci, for a wide step.
+ * A `fail`, or inputs that changed meanwhile, is `fail`; else a held step is `skip` (exit 3, #3884 N1); any
+ * other word, or a planned step without one, is `fail`.
+ *
+ * @param {{
+ *   planned: Array<{ step: string, runs: boolean, wide: boolean }>,   the steps to run, `table` included when it has one
+ *   results: Record<string, string | undefined>,
+ *   heavyToCi: boolean,
+ *   envChanged: boolean,
+ * }} given
+ * @returns {'ok' | 'fail' | 'skip'}
+ */
+export function resultOfSteps({ planned, results, heavyToCi, envChanged }) {
+  const words = Object.values(results);
+  if (words.includes('fail') || envChanged !== false) return 'fail';
+  if (words.includes(HELD)) return 'skip';
+  const allows = ({ step, runs, wide }) => {
+    const word = results[step];
+    if (word === 'ok') return true;
+    if (word === 'skip') return runs === false;
+    return word === TO_CI && heavyToCi === true && wide === true;
+  };
+  return planned.length > 0 && planned.every(allows) ? 'ok' : 'fail';
+}
+
+/** Why cpu.heavy was not taken, for the log. What the lock could not observe (#4288) is point, path and errno — not an ordinary conflict. */
+function notTakenWords(answer, waitedMs) {
+  const unknown = answer?.unknown ? `; unknown point=${answer.unknown.point} path=${answer.unknown.path} errno=${answer.unknown.code}` : '';
+  return `${HEAVY_MUTEX} held${answer?.heldBy ? ` by ${answer.heldBy}` : ''} for ${(waitedMs / 1000).toFixed(1)}s${unknown}`;
+}
+
+/**
+ * All the wiring merge-pr and merge-train give their precheck when they have a budget (#4934 S1b): the wait
+ * before each heavy step and cpu.heavy within what is left of it, cpu.heavy for the narrow steps too, no heavy
+ * or build step after the first hold, whose cause goes to `onHeld`, and the HEAD they decided on. `main` below
+ * stops when one of them is missing. No `waiter` (their `waitHeavyStep`): thrown, before the precheck starts.
+ *
+ * @param {{ budget: object, waiter: Function | undefined, expectHead: string, onHeld: Function, home?: string, sleep?: (ms: number) => void, acquireHeavyLock?: Function }} given
+ */
+export function budgetedPrecheckDeps({ budget, waiter, expectHead, onHeld, home = os.homedir(), sleep, acquireHeavyLock }) {
+  if (typeof waiter !== 'function') throw new Error('the wait before each heavy step (waitHeavyStep) was not given with the budget — the precheck is not started');
+  return {
+    budget,
+    expectHead,
+    onHeld,
+    lockNarrowTests: true,
+    waitHeavy: () => askWait(budget, waiter),
+    acquireHeavyLock: acquireHeavyLock ?? (() => budgetedAcquire({ budget, name: HEAVY_MUTEX, root: machineLockRoot(home), sleep })),
+    holdAllHeavy: true,
   };
 }
 
@@ -773,7 +812,11 @@ export function parseArgs(argv) {
  *   home?: string,
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
- *   waitHeavy?: (timeoutMs: number) => { timedOut?: boolean } | void,   before each vitest / next build step runs (#4631); only an entry gives the real one. `timedOut`: the step is held (#4934; the entry's own heavyWaiter has no deadline and never says it)
+ *   waitHeavy?: (timeoutMs: number) => { state?: string, timedOut?: boolean } | void,   before each vitest / next build step runs (#4631); only an entry gives the real one. stepWaitHeld judges the answer (#4934)
+ *   expectHead?: string,      the HEAD the caller decided on: another one is not checked, nothing is recorded, exit 1
+ *   holdAllHeavy?: boolean,   after the first hold no heavy step and no build step runs, all for that one cause
+ *   budget?: object,          what the waits are taken from. Given, or with holdAllHeavy, the caller has a budget (budgetedPrecheckDeps): all it gives is then required — one missing is exit 1, nothing run or recorded
+ *   onHeld?: (cause: import('./resource-budget.mjs').HoldCause) => void,   the first hold's cause, once
  *   lockNarrowTests?: boolean, a narrow `related` / `tests` step takes cpu.heavy too, --heavy-to-ci or not (merge-pr, merge-train; #4934)
  *   table?: boolean,          false: the table contract is not read and no seal is touched (merge-train, #4664)
  * }} [deps]
@@ -796,9 +839,30 @@ export function main(argv, deps = {}) {
   const item = o.item;
   const name = `#${issue}${item ? `/${item}` : ''}`;
 
+  // A caller with a budget gives all of budgetedPrecheckDeps: without one of them the precheck would wait, lock or judge as if there were none.
+  const wired = {
+    budget: typeof deps.budget?.open === 'function',
+    holdAllHeavy: deps.holdAllHeavy === true,
+    expectHead: typeof deps.expectHead === 'string',
+    onHeld: typeof deps.onHeld === 'function',
+    waitHeavy: typeof deps.waitHeavy === 'function',
+    acquireHeavyLock: typeof deps.acquireHeavyLock === 'function',
+    lockNarrowTests: deps.lockNarrowTests === true,
+  };
+  const unwired = Object.keys(wired).filter((key) => !wired[key]);
+  // Without a budget merge-pr and merge-train give expectHead, onHeld and lockNarrowTests too: only these two tell, given with whatever value.
+  if ((deps.budget !== undefined || deps.holdAllHeavy !== undefined) && unwired.length > 0) {
+    error(`precheck ${name}: the caller has a budget and did not give ${unwired.join(', ')} — not started, nothing recorded`);
+    return 1;
+  }
+
   try {
     const head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
     const short = head.slice(0, 7);
+    if (deps.expectHead !== undefined && head !== deps.expectHead) {
+      error(`precheck ${name}: HEAD is ${short}, not ${deps.expectHead.slice(0, 7)} the caller decided on — not started, nothing recorded`);
+      return 1;
+    }
     const dirty = dirtyPaths(run, o.worktree);
     if (dirty.length > 0) {
       error(`precheck ${name}: uncommitted changes in ${o.worktree} — the result would not belong to ${short}:\n  ${dirty.join('\n  ')}`);
@@ -829,7 +893,8 @@ export function main(argv, deps = {}) {
       }
     );
     const steps = [...STEPS, ...OPTIONAL_STEPS.filter((step) => plan[step])];
-    const toRun = steps.filter((step) => plan[step].command !== null || step === 'removed-tests');
+    const hasWork = (step) => plan[step].command !== null || step === 'removed-tests';
+    const toRun = steps.filter(hasWork);
     const opts = optionsToken(o);
 
     const { records } = readRecords(o.runDir, o.issues);
@@ -904,6 +969,16 @@ export function main(argv, deps = {}) {
     let runMs = 0;
     // Set once a heavy step waited out the budget: the steps after it do not wait again.
     let heldBy = null;
+    // The first hold's cause (#4934 S1b): what the caller, the note and the last lines name, whatever is held after it.
+    let firstHold = null;
+    const holdAll = deps.holdAllHeavy === true;
+    const nameHold = (cause, words) => {
+      if (firstHold === null) {
+        firstHold = cause;
+        deps.onHeld?.(cause);
+      }
+      heldBy = holdAll ? `${holdFields(firstHold)}; not a test failure` : words;
+    };
     // The same for the wait for the machine's other heavy runs (#4934): no step it stands before runs.
     let othersRan = false;
     const hold = (step) => {
@@ -922,8 +997,17 @@ export function main(argv, deps = {}) {
       error(`precheck ${name}: ${line}`);
       return 1;
     };
-    for (const step of steps) {
-      const { command, reason, wide } = plan[step];
+    // The contract at hand is another work item's (#4974): no step here can make this precheck pass, so none
+    // is started and none gets a word. The line keeps its options: merge-pr takes them from it.
+    const otherItem = tableSeal.step === 'fail' ? (sealed.judged?.reasons ?? []).find((tableReason) => tableReason.code === 'other-item') : undefined;
+    if (otherItem) {
+      const line = `stopped before the other steps, none was run: ${otherItem.code}: ${otherItem.message}`;
+      fs.appendFileSync(logFile, `\n## ${line}\n`);
+      log(`  ${line}`);
+    }
+    const stepsHere = otherItem ? [] : steps;
+    for (const step of stepsHere) {
+      const { command, env: stepEnv, reason, wide } = plan[step];
       // A narrow `related`, and a narrow `tests` under --heavy-to-ci, take the lock only for the caller
       // that says so (#4934): the wait alone leaves a verify room to start its vitest right after it.
       const heavy =
@@ -952,13 +1036,14 @@ export function main(argv, deps = {}) {
       // load-flipped verdict the lock exists to prevent, and failing it would record
       // a resource conflict as a test failure.
       // --heavy-to-ci (#4265): the PR's CI on this HEAD runs a wide step; merge-pr waits for that CI.
-      if (wide && o.heavyToCi) {
+      // Not after a hold with a budget (#4934 S1b): nothing is pushed then, so no CI runs it.
+      if (wide && o.heavyToCi && !(holdAll && heldBy !== null)) {
         results[step] = TO_CI;
         fs.appendFileSync(logFile, `\n## ${step}: not run — left to the PR's CI (--heavy-to-ci; ${HEAVY_MUTEX} not taken)\n`);
         log(`  ${step} ${TO_CI} (not run: left to the PR's CI, ${HEAVY_MUTEX} not taken)`);
         continue;
       }
-      if (heldBy !== null && (heavy || (othersRan && startsHeavyRun(command)))) {
+      if (heldBy !== null && (heavy || (othersRan && startsHeavyRun(command)) || (holdAll && (startsHeavyRun(command) || BUILD_STEPS.includes(step))))) {
         hold(step);
         continue;
       }
@@ -967,10 +1052,17 @@ export function main(argv, deps = {}) {
       // counted, and another precheck's vitest that started in that gap is waited for here. Not a lock
       // and not counted in mutexSec / runSec (only in durationSec): the split stays the lock's and the steps'.
       if (startsHeavyRun(command) && deps.waitHeavy) {
-        const waited = deps.waitHeavy(HEAVY_LOCK_TIMEOUT_SEC * 1000);
-        if (waited?.timedOut) {
+        const ask = () => deps.waitHeavy(HEAVY_LOCK_TIMEOUT_SEC * 1000);
+        const waited = deps.budget !== undefined ? askWait(deps.budget, ask) : ask();
+        if (stepWaitHeld(waited)) {
           othersRan = true;
-          heldBy = `other heavy runs on the machine did not end within ${HEAVY_LOCK_TIMEOUT_SEC}s`;
+          const cause = waitHold('step-ps', waited, step);
+          nameHold(
+            cause,
+            cause.reason === 'deadline'
+              ? `other heavy runs on the machine did not end within ${HEAVY_LOCK_TIMEOUT_SEC}s`
+              : `the machine's heavy runs could not be read: point=${cause.point} errno=${cause.errno}`
+          );
           hold(step);
           continue;
         }
@@ -979,23 +1071,23 @@ export function main(argv, deps = {}) {
       }
       const lock = heavy ? acquireHeavyLock(HEAVY_LOCK_TIMEOUT_SEC * 1000) : null;
       let waitNote = '';
-      if (lock) {
-        mutexMs += lock.waitedMs;
-        if (!lock.acquired) {
-          // What the lock could not observe (#4288): point, path and errno — not an ordinary conflict.
-          const unknown = lock.unknown ? `; unknown point=${lock.unknown.point} path=${lock.unknown.path} errno=${lock.unknown.code}` : '';
-          heldBy = `${HEAVY_MUTEX} held${lock.heldBy ? ` by ${lock.heldBy}` : ''} for ${(lock.waitedMs / 1000).toFixed(1)}s${unknown}`;
+      if (heavy) {
+        const lockMs = lock?.waitedMs ?? 0;
+        mutexMs += lockMs;
+        // No answer is not a lock either (#4934 S1b): a step that needs it runs with the handle of a taken one only.
+        if (lock?.acquired !== true) {
+          nameHold(acquireHold(step, lock), notTakenWords(lock, lockMs));
           hold(step);
           continue;
         }
-        waitNote = `, waited ${HEAVY_MUTEX} ${(lock.waitedMs / 1000).toFixed(1)}s`;
+        waitNote = `, waited ${HEAVY_MUTEX} ${(lockMs / 1000).toFixed(1)}s`;
       }
       const t0 = Date.now();
       let out;
       try {
-        const moved = lock ? lookAtHead() : null;
+        const moved = heavy ? lookAtHead() : null;
         if (moved !== null) return stopMoved(moved);
-        out = run(cmd, args, { cwd: o.worktree });
+        out = run(cmd, args, { cwd: o.worktree, ...(stepEnv ? { env: stepEnv } : {}) });
       } finally {
         lock?.release();
       }
@@ -1023,11 +1115,11 @@ export function main(argv, deps = {}) {
       results.table = tableSeal.step;
       log(`  table ${tableSeal.step} (${tableSeal.lines[0]})`);
     }
-    const held = Object.values(results).includes(HELD);
-    const result = Object.values(results).includes('fail') || envMoved.length > 0 ? 'fail' : held ? 'skip' : 'ok';
+    const planned = stepsHere.map((step) => ({ step, runs: hasWork(step), wide: plan[step].wide === true }));
+    if (tableSeal.step !== null) planned.push({ step: 'table', runs: true, wide: false });
+    const result = resultOfSteps({ planned, results, heavyToCi: o.heavyToCi, envChanged: envMoved.length > 0 });
     const envNote = `key=${key} env=${manifestHash(envEnd)}${envMoved.length > 0 ? ` env-changed-during-precheck=${envMoved.join(',')}` : ''}`;
-    const recordedSteps = tableSeal.step !== null ? [...steps, 'table'] : steps;
-    const note = `${recordedSteps.map((step) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}`;
+    const note = `${planned.map(({ step }) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}${holdAll && firstHold !== null ? ` ${holdFields(firstHold)}` : ''}`;
     const durationSec = Math.round((now().getTime() - started.getTime()) / 1000);
     const recorded = recordResult(
       { run, worktree: o.worktree, runDir: o.runDir, issues: o.issues, seenHead },
@@ -1049,7 +1141,10 @@ export function main(argv, deps = {}) {
     if ('refused' in recorded) return stopMoved(recorded.refused);
     log(`precheck ${name} ${short} ${result}: ${note}`);
     if (result === 'skip') {
-      log(`  undecided: ${othersRan ? heldBy : `${HEAVY_MUTEX} was not free within ${HEAVY_LOCK_TIMEOUT_SEC}s`} — not a test failure; run the precheck again (exit ${EXIT_HELD})`);
+      log(`  undecided: ${holdFields(firstHold)} — not a test failure; run the precheck again (exit ${EXIT_HELD})`);
+    } else if (firstHold !== null) {
+      // A failure is the verdict (#3884 N1); what was not run beside it is still named.
+      log(`  also not run: ${holdFields(firstHold)}`);
     }
     log(`recorded -> ${recorded.file} (log: ${logFile})`);
     return result === 'ok' ? 0 : result === 'skip' ? EXIT_HELD : 1;

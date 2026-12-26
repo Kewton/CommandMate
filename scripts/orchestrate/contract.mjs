@@ -8,6 +8,9 @@
  * it. The worker-facing rules live in `templates/` — this directory owns them,
  * and `.claude/commands/orchestrate.md` 2-4-1 / 2-4-2 only point here.
  *
+ * `generate --worktree` also writes `contract: pins: #<N>:` lines on stderr after the contract and sidecar are
+ * written (tests that pin files the scope changes, never a stop); see docs/orchestrate/contract.md「2-4 変えるファイルを固定している試験の知らせ（contract: pins:）」.
+ *
  * Config: one YAML or JSON file per Issue.
  *
  *   issue: 3477              # required
@@ -16,8 +19,8 @@
  *                            # tells the worker to fold into develop's changelog.d/<issue>.md (a key suffix alone does not)
  *   title: "<Issue title>"   # required
  *   kind: feature            # feature | bug | refactor | docs
- *   agent: claude            # claude | command-code (antigravity was replaced by command-code, #4238)
- *   model: opus              # opus | sonnet ("-" / omitted for command-code)
+ *   agent: claude            # claude | command-code | opencode-v2 (antigravity was replaced by command-code, #4238)
+ *   model: opus              # opus | sonnet ("-" / omitted for command-code / opencode-v2)
  *   gates: [lint, typecheck, unit-related]   # omitted: the kind's default, with build-server when the scope reaches the server build and --worktree's verify.yaml declares it
  *   scope: ["scripts/orchestrate/**"]   # changelog.d/<issue>.md is added for you
  *   decisions: ["…"]         # answers to the Issue's open questions
@@ -41,6 +44,7 @@
  * Usage:
  *   node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]
  */
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -86,11 +90,16 @@ export const CONTRACT_RUN_BY = 'sender';
  * the template is filled from it (`{{FULL_SUITE_COMMAND}}` is the first, the rest
  * go to `{{ALSO_FORBIDDEN_COMMANDS}}`) instead of spelling them out. The coherence
  * test reads it to check that no preamble row asks one of them to succeed.
+ * An entry forbids the command itself and the command followed by a space and more
+ * (`npx vitest run tests/unit/x.test.ts` is not forbidden by the second entry).
+ * run-related-unit-tests.mjs is listed by its two running forms, not by its name:
+ * `--list-selfcheck` runs no test and is the first self-check command below (#4868).
  */
 export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
   'npm run test:unit',
   'npx vitest run tests/unit',
-  'node scripts/run-related-unit-tests.mjs',
+  'node scripts/run-related-unit-tests.mjs --base',
+  'node scripts/run-related-unit-tests.mjs --write-baseline',
 ]);
 /**
  * The commands goal.md step 4 tells a worker to use for its self-check (#4653) — the
@@ -98,9 +107,12 @@ export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
  * typecheck) are also gates the sender runs, which is why the product's sender row
  * says 「ゲートとしてはあなたは実行しない」 and not a bare "do not run these"; the
  * coherence test reads this list to check that.
+ * The first one takes its files from `--list-selfcheck` (#4868), not from the worker's
+ * judgement. The list goes through a file, and vitest starts only when the tool ended
+ * with 0 and the list has its last line: an exit code alone can be 0 for a list cut short.
  */
 export const WORKER_SELF_CHECK_COMMANDS = Object.freeze([
-  'npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs',
+  'L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"',
   'npm run lint',
   'npx tsc --noEmit',
 ]);
@@ -377,7 +389,7 @@ const KINDS = {
   refactor: { label: '整理', section: 'Changed', type: 'refactor' },
   docs: { label: 'ドキュメント', section: 'Documentation', type: 'docs' },
 };
-const AGENTS = ['claude', 'command-code'];
+const AGENTS = ['claude', 'command-code', 'opencode-v2'];
 /**
  * Workers that no longer take the easy tier (Issue #4238): the config is refused
  * with the worker that replaced it, so a config written before the switch does
@@ -1240,6 +1252,58 @@ export function writeContract({ configFile, worktree = process.cwd(), out, force
 const USAGE =
   'Usage: node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]';
 
+export const SCOPE_PINS_SCRIPT = path.join(HERE, 'scope-pins.mjs');
+
+/**
+ * Run scope-pins.mjs in a child node; failures become one 「調べていない」 line.
+ *
+ * @param {Record<string, unknown>} config
+ * @param {{ worktree?: string, goal?: (() => string) | string, script?: string, timeoutMs?: number }} [options]
+ * @returns {string[]}
+ */
+export function runScopePinsChild(config, { worktree, goal = '', script = SCOPE_PINS_SCRIPT, timeoutMs = 10_000 } = {}) {
+  const at = `contract: pins: #${config.issue}:`;
+  const fail = (reason) => [`${at} 調べていない: ${reason}`];
+  let input;
+  try {
+    const goalText = typeof goal === 'function' ? goal() : goal;
+    input = JSON.stringify({ issue: config.issue, scope: config.scope, worktree, goal: goalText });
+  } catch {
+    return fail('引数を作れない');
+  }
+  let child;
+  try {
+    child = spawnSync(
+      process.execPath,
+      ['--max-old-space-size=512', script, input],
+      {
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+  } catch {
+    return fail('起動できない');
+  }
+  if (child.error) {
+    const code = child.error.code;
+    return fail(code === 'E2BIG' ? '引数が長い' : code === 'ETIMEDOUT' ? '時間切れ' : code === 'ENOBUFS' ? '出力が大きい' : '起動できない');
+  }
+  if (child.signal) return fail(`signal ${child.signal}`);
+  if (child.status !== 0) return fail(`終了コード ${child.status}`);
+  let lines;
+  try {
+    lines = JSON.parse(child.stdout);
+  } catch {
+    return fail('出力が JSON ではない');
+  }
+  if (!Array.isArray(lines) || lines.some((line) => typeof line !== 'string')) return fail('出力が字の配列ではない');
+  if (lines.some((line) => !line.startsWith(at))) return fail('行の頭が違う');
+  return lines;
+}
+
 function main(argv) {
   const [command, ...rest] = argv;
   if (command !== 'generate') {
@@ -1276,6 +1340,10 @@ function main(argv) {
     }
     // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
     if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
+    // #4985: report tests that pin files of the scope; stderr only, after the contract and sidecar are written.
+    for (const line of runScopePinsChild(config, { worktree: options.worktree, goal: () => renderGoal(config) })) {
+      console.error(line);
+    }
     return 0;
   } catch (error) {
     console.error(error.message);

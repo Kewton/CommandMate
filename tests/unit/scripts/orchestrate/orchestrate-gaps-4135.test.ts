@@ -66,7 +66,7 @@ describe('1: a permission that says "if CI passes" (6-2)', () => {
   it('the runbook gives every PR of such a run --last and says what passing means', () => {
     const rule = section.split('\n').find((line) => line.includes('「CI が通れば」')) ?? '';
     expect(rule).toContain('`--last`');
-    expect(rule).toContain('`pass` か `skipping`');
+    expect(rule).toContain('全 `bucket` が `pass`・');
     expect(rule).toContain('`pending`');
   });
 });

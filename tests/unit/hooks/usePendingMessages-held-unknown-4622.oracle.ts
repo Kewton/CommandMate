@@ -5,15 +5,19 @@
  * Item 1 (A1〜A4). A row of text "hello" to the To X had a first attempt ending as `prev`; the person retries it
  * (confirmed, where the row asks for it) and the tile's gate holds that attempt (`held`) or lets it go; then the
  * first attempt's echo arrives (`echo`) or not; then the gate opens and the person presses the row's [retry].
+ * A row ends by the operation keys of its sends — never by text, seat or time.
  *
  * - `prev = unknown` (or a row that was `unknown` and already held once: `held-unknown`): nobody knows whether
  *   the first attempt arrived. A held retry sent nothing (POST 0), so the row says "not sent" (`held`) but keeps
- *   what it was — `unknown`, with the first attempt's reconcile baseline — and the echo of that first attempt
- *   still confirms it (A1・A2・A4). Confirmed, the row is gone: the [retry] after the gate opens sends nothing.
- * - `prev = sent | not_sent | failed`: an ordinary failure (the negative control). A held retry is as before:
- *   `sending` + `held`, out of reconciliation (a user message of the same text is another send), and the
- *   [retry] after the gate opens sends it (A2: not widened to `unknown`).
- * - Not held: the retry is POSTed and answered 201 (`sending`); its echo confirms it.
+ *   what it was — `unknown`, with the first attempt's operation keys — and an echo carrying those keys still
+ *   confirms it (A1・A2・A4). Confirmed, the row is gone: the [retry] after the gate opens sends nothing.
+ * - `prev = sent`: the first attempt was answered 201, so its key can be on a server row. Its held retry is
+ *   still `sending` + `held` (A2: not widened to `unknown`), and an echo carrying the first attempt's key
+ *   confirms the row even while it is held: the [retry] after the gate opens sends nothing.
+ * - `prev = failed | not_sent`: the first attempt has no row on the server, so its key is on none. A same-text
+ *   row arriving while held is another send without keys and leaves the row; when not held, the retry is POSTed
+ *   and its echo carrying the second attempt's key confirms it.
+ * - Not held: the retry is POSTed and answered 201 (`sending`); an echo carrying one of the row's keys confirms it.
  *
  * POSTs count every call of the send that passed the gate (A3: a held attempt adds none).
  */
@@ -49,7 +53,7 @@ export function heldUnknownOracle(table: Record<string, unknown>): HeldUnknownOb
   if (!row.held) {
     return { status: 'sending', display: 'sending', gateHeld: false, postsAtHold: 2, reconciled: row.echo, postsAfterRetry: null };
   }
-  const reconciled = row.echo && unknown;
+  const reconciled = row.echo && (unknown || row.prev === 'sent');
   return {
     status: unknown ? 'unknown' : 'sending',
     display: 'held',

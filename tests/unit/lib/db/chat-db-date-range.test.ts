@@ -40,6 +40,7 @@ function setupTestDb(): Database.Database {
       cli_tool_id TEXT DEFAULT 'claude',
       instance_id TEXT DEFAULT NULL,
       archived INTEGER DEFAULT 0,
+      operation_keys TEXT DEFAULT NULL,
       FOREIGN KEY (worktree_id) REFERENCES worktrees(id) ON DELETE CASCADE
     );
 

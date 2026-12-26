@@ -44,9 +44,10 @@ name: CI
 #
 # [Issue #2638] `Unit Tests` was split into four matrix shards
 # (`npm run test:unit -- --shard=N/4`, 407 files each) plus the `Unit Tests`
-# aggregate job that the `main` branch protection requires. Before the split it
-# measured 12.3m median / 13.2m max (n=12, 2026-08-19) and 15.9-17.1m on the six
-# develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
+# aggregate job. `main`'s branch protection requires `Unit Tests` and `Build`, and
+# nothing else; merge-pr.mjs waits for every job here (LAST_REQUIRED_CHECKS).
+# Before the split it measured 12.3m median / 13.2m max (n=12, 2026-08-19) and
+# 15.9-17.1m on the six develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
 #
 # [Issue #4691] Twelve shards since 2026-12-22 (`--shard=N/12`, about 290 files each). Over the 46
 # successful runs of 2026-12-19..21 the four shards took, median / max: 22.3 / 25.5, 23.9 / 27.6,
@@ -61,9 +62,9 @@ name: CI
 #
 # [Issue #4308] `E2E Tests` was split the same way: three matrix shards
 # (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
-# the `E2E Tests` aggregate job that the `main` branch protection requires. The
-# `E2E Tests` row above is the pre-split single job; each shard keeps its 30 as
-# an upper bound until post-split runs are measured.
+# the `E2E Tests` aggregate job, which merge-pr.mjs waits for and the `main` branch
+# protection does not require (#4905). The `E2E Tests` row above is
+# the pre-split single job; each shard keeps its 30 as an upper bound until post-split runs are measured.
 #
 # The distance to `max` is what keeps a healthy run from being cut. The tightest
 # ratio here is Unit Tests at 2.3x; everything on 10 has 4x or more. Unit Tests
@@ -533,6 +534,10 @@ jobs:
 
       - name: Run TypeScript type check
         run: npx tsc --noEmit
+        env:
+          # [Issue #4973] The default ~4 GB heap OOM'd on #4972 (exit 134, no type error printed). Same cap as Unit / Integration / Build.
+          # heapUsed at the end was ~4.65 GB on develop, measured locally with the cap at 8192: not the minimum needed (develop passed CI without a cap).
+          NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-unit:
     name: Unit Tests (shard ${{ matrix.shard }}/12)
@@ -580,6 +585,13 @@ jobs:
         timeout-minutes: 5
         run: npm ci --no-audit
 
+      - name: Require the tools the tests skip without
+        # [Issue #4926] Without lsof or tmux the tests that need them skip, and the shard stays green.
+        run: |
+          for tool in lsof tmux; do
+            command -v "$tool" || { echo "::error::$tool is not on this image: the tests that need it would be skipped"; exit 1; }
+          done
+
       - name: Run unit tests
         run: npm run test:unit -- --shard=${{ matrix.shard }}/12
         env:
@@ -588,7 +600,7 @@ jobs:
 
   test-unit-result:
     name: Unit Tests
-    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、12 本の shard の結果から 1 つにまとめて報告する。
+    # [Issue #2638] main のブランチ保護の必須チェック（`Unit Tests`・`Build` の 2 つ）の `Unit Tests` を、12 本の shard の結果から 1 つにまとめて報告する。
     # checkout も npm ci もしない。
     needs: test-unit
     if: always()
@@ -662,7 +674,7 @@ jobs:
     # at the end of the run: dev-mode compiles accumulate. Splitting the suite divides the routes
     # each server compiles. Playwright's default split; the union of the three shards is the same as
     # `--list` (no spec, retry or timeout changes). The aggregate `E2E Tests` job below keeps the
-    # required check's name.
+    # name merge-pr.mjs waits for.
     # [Issue #4897] #4873 added 242 tests; Playwright splits by test count, so the route-heavy specs
     # packed into shard 1, whose dev webServer peaked at 78-84% of its heap limit (the 242 tests
     # themselves landed mostly in shard 2). Three shards spread those routes over more servers;
@@ -886,7 +898,7 @@ jobs:
 
   test-e2e-result:
     name: E2E Tests
-    # [Issue #4308] main のブランチ保護の必須チェック `E2E Tests` を、3 本の shard の結果から 1 つにまとめて報告する。
+    # [Issue #4308] `E2E Tests` を、3 本の shard の結果から 1 つにまとめて報告する。main のブランチ保護の必須ではなく、merge-pr.mjs が待つ（#4905）。
     # `Unit Tests` の集約と同じ形。checkout も npm ci もしない。
     needs: test-e2e
     if: always()

@@ -132,7 +132,7 @@ import {
 } from '@/hooks/usePendingMessages';
 import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import { useToast } from '@/components/common/Toast';
-import { useAttachmentNotReturnedNotice } from '@/hooks/useOptimisticPaneMessages';
+import { useAttachmentNotReturnedNotice, useResendAnsweredNotice } from '@/hooks/useOptimisticPaneMessages';
 import { usePendingConnectivity } from '@/hooks/usePendingConnectivity';
 import { readTileAutoYes, tileAutoYesSource, useSessionTileAutoYes } from '@/hooks/useSessionTileAutoYes';
 import {
@@ -689,6 +689,8 @@ function SessionTileCard({
   // synchronous step, so the target read here is that send's).
   const refusedTargetRef = useRef<string | undefined>(undefined);
   const attachmentNotReturnedNotice = useAttachmentNotReturnedNotice();
+  // Issue #4962: what a resend found about its earlier send — the worktree screen's words.
+  const resendAnsweredNotice = useResendAnsweredNotice();
   // Issue #4535 (段 2 §3.2, S2-Q5 (b)): a send the fence stopped (409 `SEND_TARGET_CHANGED`
   // `not_sent`) hands its text to the composer on screen instead — its original instance may be
   // gone from the roster, so its draft would be out of sight — and the composer asks before sending
@@ -742,6 +744,7 @@ function SessionTileCard({
     holdInFlightOnTimeout: true,
     // Issue #4417: a refused new send's image does not go back with its text — say so.
     onAttachmentNotReturned: attachmentNotReturnedNotice,
+    onResendAnswered: resendAnsweredNotice,
   });
   const messages = useMemo(
     () => messagesForTileInstance(mergedMessages, resolvedInstanceId),

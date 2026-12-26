@@ -82,7 +82,12 @@ interface ListenerWithClient {
   client: ChildProcess;
   listenerPid: number;
   clientPid: number;
+  /** The two processes, listener first, as they were at their start (Issue #4947): whom a stop script may signal. */
+  started: Fixture[];
 }
+
+/** What a run is given as the processes it may signal. */
+const signallable = ({ started }: ListenerWithClient): Fixture[] => started;
 
 /** Every child this file started, so that nothing outlives it whatever fails. */
 const spawned: ChildProcess[] = [];
@@ -141,24 +146,35 @@ async function reapAll(): Promise<void> {
   await Promise.all(live.map((child) => exited(child, `fixture pid ${child.pid}`)));
 }
 
-function start(dir: string, script: string, args: string[] = [], cwd?: string): ChildProcess {
+/**
+ * The start is read at once, before node can collect the child: until then its number is nobody else's, so the
+ * pair is certainly of this child.
+ */
+function start(dir: string, script: string, args: string[] = [], cwd?: string): { child: ChildProcess; noted: Fixture } {
   const child = spawn(process.execPath, [path.join(dir, script), ...args], {
     cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   spawned.push(child);
-  return child;
+  if (child.pid === undefined) throw new Error('fixture has no PID');
+  return { child, noted: fixtureOf(child.pid) };
 }
 
 /** `cwd`: where the listener runs. A stop script stops only its own checkout's (Issue #4919). */
 async function startListenerWithClient(dir: string, cwd?: string): Promise<ListenerWithClient> {
-  const listener = start(dir, 'listener.js', [], cwd);
+  const { child: listener, noted: notedListener } = start(dir, 'listener.js', [], cwd);
   const port = Number(await firstLine(listener, 'listener'));
   expect(port).toBeGreaterThan(0);
-  const client = start(dir, 'client.js', [String(port)]);
+  const { child: client, noted: notedClient } = start(dir, 'client.js', [String(port)]);
   expect(await firstLine(client, 'client')).toBe('connected');
-  if (listener.pid === undefined || client.pid === undefined) throw new Error('fixture has no PID');
-  return { port, listener, client, listenerPid: listener.pid, clientPid: client.pid };
+  return {
+    port,
+    listener,
+    client,
+    listenerPid: notedListener.pid,
+    clientPid: notedClient.pid,
+    started: [notedListener, notedClient],
+  };
 }
 
 /** A port nobody listens on: bound, read back, released. */
@@ -344,16 +360,46 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
         // Its number is listed, for a process that began at another time.
         const reused = { pid: fixture.listenerPid, start: 'Thu Jan 1 00:00:00 1970' };
         expect(() => runStop(script, String(fixture.port), [reused])).toThrow(/not the test's/);
+        await new Promise((resolve) => setTimeout(resolve, 200));
         expect(fixture.listener.exitCode).toBeNull();
         expect(fixture.listener.signalCode).toBeNull();
       }
     );
 
+    it('Issue #4947: a number that was used again is not on the list', async () => {
+      const fixture = await startListenerWithClient(dir, sandbox);
+      const { start: began } = fixtureOf(fixture.listenerPid);
+      fixture.listener.kill('SIGKILL');
+      await exited(fixture.listener, 'listener');
+
+      // The process that got the number next, played by a child of this test: no number is waited for. `ps`
+      // tells the start to the second, so one that began in the second of the listener will not do.
+      let next: number | undefined;
+      while (next === undefined) {
+        const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+        spawned.push(child);
+        if (child.pid === undefined) throw new Error('the stand-in has no PID');
+        if (fixtureOf(child.pid).start !== began) {
+          next = child.pid;
+        } else {
+          child.kill('SIGKILL');
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+      }
+      fixture.started[0].pid = next;
+
+      // A script that is not there: the list is written all the same.
+      runStop('not-there.sh', String(fixture.port), signallable(fixture));
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${next} `, 'm'));
+      expect(allowed, 'the client is still the process it was').toMatch(new RegExp(`^${fixture.clientPid} `, 'm'));
+    });
+
     it.each(['stop.sh', 'stop-server.sh'])('%s', async (script) => {
       const fixture = await startListenerWithClient(dir, sandbox);
       expect(portOnlyPids(fixture.port)).toContain(fixture.clientPid);
 
-      const result = runStop(script, String(fixture.port), [fixtureOf(fixture.listenerPid), fixtureOf(fixture.clientPid)]);
+      const result = runStop(script, String(fixture.port), signallable(fixture));
       expect(result.status, result.stderr).toBe(0);
 
       // The target was named, by its command line, before it was signalled.

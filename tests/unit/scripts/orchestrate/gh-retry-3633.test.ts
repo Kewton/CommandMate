@@ -28,7 +28,7 @@ import {
 } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergeMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as publishMain } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { HEAD_A, type Check, fakeGit, openPr } from './pr-fake';
+import { HEAD_A, type Check, fakeGit, jobWithFailedStep, openPr } from './pr-fake';
 
 /** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
 const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
@@ -357,7 +357,11 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
   });
 
   it('merge-pr: run rerun answered 504 but rerun: not sent again, the rerun is recorded once', () => {
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }], GREEN_CHECKS] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }], GREEN_CHECKS],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const d = deps(timedOut(fake, 'run rerun', true));
     expect(mergeMain(argv(), d.deps)).toBe(0);
     expect(fake.ghCalls('run rerun')).toHaveLength(1);
@@ -370,7 +374,11 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
   });
 
   it('merge-pr: run rerun answered 504 and not rerun: not sent again, fails as before', () => {
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const d = deps(timedOut(fake, 'run rerun', false));
     expect(mergeMain(argv(), d.deps)).toBe(1);
     expect(fake.ghCalls('run rerun')).toHaveLength(1);
@@ -380,7 +388,11 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
 
   it('merge-pr: run rerun answered 504, the rerun was accepted and already completed: accepted by the attempt, recorded, not rerun again on the same HEAD', () => {
     const failing = [{ name: 'Lint', bucket: 'fail', link: RUN_LINK }];
-    const fake = fakeGit({ prs: [openPr()], checks: [failing, failing] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [failing, failing],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const timed = timedOut(fake, 'run rerun', true);
     const d = deps((command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
       const out = timed(command, args, opts);
@@ -397,13 +409,26 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
       expect.stringContaining('rerun=555'),
       expect.stringContaining('after-rerun'),
     ]);
-    const second = fakeGit({ prs: [openPr()], checks: [failing] });
+    const second = fakeGit({
+      prs: [openPr()],
+      checks: [failing],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     expect(mergeMain(argv(), deps(second.run).deps)).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
+    expect(readRecords(runDir, '3477').records.filter((r) => r.stage === 'ci').map((r) => r.note)).toEqual([
+      expect.stringContaining('rerun=555'),
+      expect.stringContaining('after-rerun'),
+      expect.stringContaining('after-rerun'),
+    ]);
   });
 
   it('merge-pr: run rerun answered 504 and the attempt did not rise, even with the run no longer completed: not accepted, fails (negative control)', () => {
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const timed = timedOut(fake, 'run rerun', false);
     const d = deps((command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
       const out = timed(command, args, opts);
@@ -418,7 +443,11 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
   });
 
   it('merge-pr: run rerun answered 504 and the attempt could not be read before sending: not accepted, fails (negative control)', () => {
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[{ name: 'Lint', bucket: 'fail', link: RUN_LINK }]],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const timed = timedOut(fake, 'run rerun', true);
     let views = 0;
     const d = deps((command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
@@ -426,8 +455,8 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
       return timed(command, args, opts);
     });
     expect(mergeMain(argv(), d.deps)).toBe(1);
-    expect(fake.ghCalls('run rerun')).toHaveLength(1);
-    expect(d.err.join('\n')).toContain('gh run rerun 555 failed: HTTP 504');
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(d.err.join('\n')).toContain('no-rerun=attempt:unknown');
   });
 
   it('merge-pr: a 504 on a read is still asked again (negative control)', () => {
