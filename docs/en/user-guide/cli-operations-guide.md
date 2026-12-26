@@ -330,7 +330,7 @@ When a worktree has an open contract task (status `running` / `waiting_input` / 
 
 The first refusal line is `Error [EXTRA_SESSION_REFUSED]: <reason>`. The reason names the task id, status, start time, its session, the alternative target (`--agent <tool> --instance <id>`) and `--allow-extra-session`. To send to that task's session, resend with the `--agent <tool> --instance <id>` named in the reason. Pass `--allow-extra-session` only when you really need to start a different stopped session (it is ignored with `ask --headless`). Lines from stages that already completed (such as `Relay registered:`) appear before the refusal line. The relay is withdrawn and the `--note` item is closed. Auto-Yes is turned off only when this send is known to have turned it on; otherwise (for example a send with only `--auto-yes`) it stays on and stderr gives the command that turns it off.
 
-A session started with `--allow-extra-session` counts as an added session in an open task's env-clean, so that task's verification may fail.
+A session started with `--allow-extra-session` that did not exist when the baseline was taken counts as an added session in an open task's env-clean, so that task's verification may fail.
 
 Limits:
 

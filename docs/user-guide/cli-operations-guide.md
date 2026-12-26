@@ -323,7 +323,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 
 断りの最初の行は `Error [EXTRA_SESSION_REFUSED]: <理由>` です。理由はタスクの ID・状態・始めた日時・そのセッション名と、代わりの宛先（`--agent <道具> --instance <id>`）・`--allow-extra-session` を名指しします。そのタスクのセッションへ送るには、理由に書かれた `--agent <道具> --instance <id>` で送り直してください。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付けます（`ask --headless` では無視されます）。断りの前に済んだ段の行（`Relay registered:` など）は先に出ます。relay は取り下げ、`--note` の項目は閉じます。Auto-Yes は、この送信が入れたと確かめられた時だけ切り、確かめられない時（`--auto-yes` だけの送信など）は入ったままにして、切る命令を stderr に出します。
 
-`--allow-extra-session` を付けて起こしたセッションは、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得ます。
+`--allow-extra-session` を付けて起こしたセッションは、基準を取った時に無かった物なら、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得ます。
 
 限界:
 
