@@ -671,16 +671,26 @@ commandmate --version
 
 ### Going Back to an Earlier Version (database version 75)
 
-Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate refuses to start on a version 75 database.
+Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you install the earlier version, stop **all** servers that run from the same install or use a database you are taking back (including `--issue` servers). Then, one database at a time, take each database you will use with the earlier version back to a version it can open, with (a) or (b) below. v0.62.0 through v0.64.0 can open up to version 74, and v0.51.1 through v0.61.3 up to version 72. A database you cannot take back that far cannot be used with that version.
+
+> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there.
+>
+> | How you started it | Log | How to stop it |
+> |---|---|---|
+> | `commandmate start --daemon` | `~/.commandmate/logs/server.log` | `commandmate stop` |
+> | `commandmate start --daemon --issue <N>` | `~/.commandmate/logs/server-<N>.log` | `commandmate stop --issue <N>` |
+> | In the foreground (`commandmate start`, `npm start`) | Output in that terminal | Ctrl+C in that terminal |
+>
+> Stop **all** the servers described above. Then either take the database back with (a) or (b), or reinstall the newer version (`npm install -g commandmate@latest`) and start it. The `commandmate update` shown in the log is the way to move up to the newer version. Do not run it if you want to stay on the earlier version.
 
 There are two ways back:
 
 - (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files).
-- (b) Drop only the column: the records remain and only the send operation keys are lost.
+- (b) Drop only the column: the records remain and only the send operation keys are lost. This takes the database back only to version 74, so use it only when going back to v0.62.0 through v0.64.0.
 
 Steps for (b):
 
-1. Stop **all** servers using that database (including `--issue` servers).
+1. Stop **all** the servers described above (including `--issue` servers).
 2. Take a snapshot: `sqlite3 <DB> "VACUUM INTO '<copy>'"`. Do not copy only the database file (new records in the WAL may be missing).
 3. Check that `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` returns `75`. **If it does not, stop here** (these steps work only while version 75 is the latest).
 4. Save the SQL below to a file named `drop-v75.sql`.
