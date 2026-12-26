@@ -1045,6 +1045,26 @@ function buildT5Scenes(): T5Scene[] {
       runningWithInactiveTurn(),
       DEFAULT_DRAFT,
       [MODEL, `${BOLD}\u001b[36m› 1. Yes, proceed (y)${RESET}`, '  2. No']
+    ),
+    t5(
+      'e3-then-cut-working-no-mark',
+      '[対照] E3 followed by a cut working-shaped row without a mark -> running',
+      [E3_LINE, 'Working (1…'],
+      running()
+    ),
+    t5(
+      'confirmation-press-enter-to-view',
+      '[対照] Press enter to view under the closing rule with E1 -> running, turnActive stays false',
+      [E1_LINE],
+      runningWithInactiveTurn(),
+      DEFAULT_DRAFT,
+      [MODEL, '  Press enter to view']
+    ),
+    t5(
+      'e2-then-inverse-working',
+      '[対照] E2 followed by an inverse › Working (3s) row -> running',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE, REPLY_OK, `${BOLD}\u001b[7m› Working (3s)${RESET}`],
+      running()
     )
   );
 

@@ -78,10 +78,11 @@ export function findCodexContentEnd(contentLines: readonly string[]): number {
  * end from the rules. The fallback counts the rows on the RAW capture by
  * {@link findCodexComposerRows}, which is what reads the composer's text for
  * `send` (#1890). `contentLines` has had its blank rows compacted, so the raw
- * index cannot be used as it is; the composer block holds no blank row, though,
- * so its row count carries over once its first row is the same text as
- * `composerRow`. Anything else — no input box found, or a different first row —
- * answers `composerRow`: the one-row composer every rule read before #3205.
+ * index cannot be used as it is; the row count is used as-is when the first
+ * row's text is the same as `composerRow`, but a draft with consecutive blank
+ * rows shifts the end down too far. A confirmed box does not take this path.
+ * Anything else — no input box found, or a different first row — answers
+ * `composerRow`: the one-row composer every rule read before #3205.
  */
 export function findCodexComposerEndRow(
   raw: string,

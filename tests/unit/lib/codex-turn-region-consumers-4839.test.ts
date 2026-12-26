@@ -144,6 +144,27 @@ function longDraftWithYesNo(raw: string): string {
   return changed.join('\n');
 }
 
+/** `05-idle-after-turn` after `longDraftWithYesNo`, with a quoted Claude picker footer above the box. */
+function withClaudePickerFooterAboveBox(raw: string): string {
+  const baseRows = raw.split('\n');
+  const askCodex = baseRows.findIndex((row) => row.includes('Ask Codex to do anything'));
+  expect(askCodex).toBeGreaterThan(1);
+  const openingRule = baseRows[askCodex - 1];
+  expect(openingRule).toContain('─'.repeat(20));
+  const rows = longDraftWithYesNo(raw).split('\n');
+  const opening = rows.findIndex((row) => row === openingRule);
+  expect(opening).toBe(askCodex - 1);
+  let insertAt = opening - 1;
+  while (insertAt >= 0 && rows[insertAt].trim() === '') insertAt--;
+  expect(insertAt).toBeGreaterThan(0);
+  const footer = '  Enter to select · ↑/↓ to navigate · Esc to cancel';
+  const changed = [...rows.slice(0, insertAt), footer, ...rows.slice(insertAt)];
+  expect(changed.filter((_, index) => index !== insertAt)).toEqual(rows);
+  expect(insertAt).toBeLessThan(opening);
+  expect(changed[insertAt]).toBe(footer);
+  return changed.join('\n');
+}
+
 function postPromptSubmit(): void {
   recordAgentEvent(WT, 'codex', 'codex', {
     event: 'user_prompt_submit',
@@ -355,6 +376,13 @@ describe('[#4839] E: Auto-Yes leaves a (y/n) under the confirmed box alone', () 
   it.each(['default', 'legacy'] as const)('45-line draft with Continue? (y/n) on line 43 (%s gate): no answer sent', async (gate) => {
     useGate(gate);
     const raw = longDraftWithYesNo(footerCapture('05-idle-after-turn'));
+    expect(await autoYesTick(raw)).toBe('no_prompt');
+    expect(sendPromptAnswer).toHaveBeenCalledTimes(0);
+  });
+
+  it.each(['default', 'legacy'] as const)('45-line draft with a Claude picker footer row quoted above the box (%s gate): no answer sent', async (gate) => {
+    useGate(gate);
+    const raw = withClaudePickerFooterAboveBox(footerCapture('05-idle-after-turn'));
     expect(await autoYesTick(raw)).toBe('no_prompt');
     expect(sendPromptAnswer).toHaveBeenCalledTimes(0);
   });

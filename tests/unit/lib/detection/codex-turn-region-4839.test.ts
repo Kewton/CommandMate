@@ -326,6 +326,57 @@ describe('Issue #4839 PR-3: the confirmed box head and end come from the rules',
     const confirmation = T5_SCENES.find((scene) => scene.key === 'confirmation|› pick') as T5Scene;
     expect(readBoxRows(confirmation.frame)).toEqual({ startRow: 2, composerEndRow: 2 });
   });
+
+  it('keeps the composer at the bottom when a Claude picker footer row cuts the draft', () => {
+    const baseline = T5_SCENES.find((scene) => scene.key === 'e1-baseline') as T5Scene;
+    const baselineRows = baseline.frame.split('\n');
+    const draftPrefix = baselineRows[2].slice(
+      0,
+      baselineRows[2].indexOf('\x1b[2mAsk Codex to do anything')
+    );
+    expect(draftPrefix.length).toBeGreaterThan(0);
+    // Four chat rows keep the computed index positive, so a missing alignment
+    // check fails the row numbers here instead of at the negative-index guard.
+    const frame = [
+      '  chat 1',
+      '  chat 2',
+      '  chat 3',
+      '  chat 4',
+      baselineRows[0],
+      baselineRows[1],
+      `${draftPrefix}first line`,
+      '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+      '  last line',
+      ...baselineRows.slice(3),
+    ].join('\n');
+    expect(readTurnBox(frame)).toEqual({
+      status: 'ready/input_prompt',
+      turnActive: false,
+      interrupted: false,
+      startRow: 6,
+      composerEndRow: 7,
+    });
+    expect(normalizeFrame(frame, 'codex').liveRegion.composerAtBottom).toBe(true);
+  });
+
+  it('ends the composer above a trailing blank draft row', () => {
+    const baseline = T5_SCENES.find((scene) => scene.key === 'e1-baseline') as T5Scene;
+    const baselineRows = baseline.frame.split('\n');
+    const draftPrefix = baselineRows[2].slice(
+      0,
+      baselineRows[2].indexOf('\x1b[2mAsk Codex to do anything')
+    );
+    expect(draftPrefix.length).toBeGreaterThan(0);
+    const frame = [
+      baselineRows[0],
+      baselineRows[1],
+      `${draftPrefix}first line`,
+      '  second line',
+      '',
+      ...baselineRows.slice(3),
+    ].join('\n');
+    expect(readBoxRows(frame)).toEqual({ startRow: 2, composerEndRow: 3 });
+  });
 });
 
 describe('Issue #4839 PR-3: two screens read in a row keep their own answers', () => {
