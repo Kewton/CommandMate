@@ -19,14 +19,15 @@
  * from the screen (every reader, the PC direct-input bar included, sits under it); the clock is
  * faked for the 3 s lifetime and the 200 ms exit animation.
  * next-intl is backed by the real `ja` dictionaries (locales/ja) through a translator that is a new
- * function on every render — the mock contract Issue #4794's J6 is held to.
+ * function on every render — the J6 contract（返す関数は同じ物のまま・読み直しは本文を待たない）is held to.
  *
  * Below the table are the extra rows: one notice per (worktree, target), replacement while showing
  * or closing, special keys with a named instance (`claude-2`) and across two targets, direct-input
- * clearing on the next keystroke and on an ordinary 500, the J6 refresh timing on a failed answer
+ * clearing on the next keystroke and on an ordinary 500, the J6 refresh timing（読み直しは本文を待たない）on a failed answer
  * whose body never resolves, and the real ja/en dictionary checks.
- * Added: the boundary table for `isUnknownDeliveryReply` (nine rows) and the rows where a throw
- * after a 2xx, or a mixed target spelling (omitted vs the primary name), must not split the notice.
+ * Added: the boundary table for `isUnknownDeliveryReply` (nine rows); the rows where a throw after
+ * a 2xx must not read as unknown; and the row where two spellings of the same target (omitted vs
+ * the primary name) must still share one notice.
  *
  * The page's gate (`fetchForHandoffPage`) is the real one, wrapped: a `gate-refused` row rejects
  * with the real `HandoffPageOperationRefusedError` before `fetch` (nothing leaves). The same
@@ -145,7 +146,7 @@ vi.mock('@/hooks/useSplitMessages', () => ({
   SPLIT_MESSAGES_POLL_INTERVAL_MS: 5000,
 }));
 // Real ja dictionaries, with a translator that is a new function on every render (as the suite's
-// test mock is): a hook that lists `t` in a useCallback dependency breaks J6 here.
+// test mock is): a hook that lists `t` in a useCallback dependency breaks the invariant J6（返す関数は同じ物のまま） here.
 vi.mock('next-intl', async () => {
   const { createRealIntlMock } = await import('@tests/helpers/real-intl');
   const real = createRealIntlMock('ja');
@@ -708,11 +709,11 @@ describe('[#4794] the table (reader × reply)', () => {
         alike: [
           {
             value: READERS[1],
-            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（Issue #4794 §2・J1）',
+            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（入口ごとの見せ方と字・不変条件 J1: 7 つの読み手が同じ答えの読みをする）',
           },
           {
             value: READERS[2],
-            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（Issue #4794 §2・J1）',
+            reason: '同じ readPromptResponseReply を通る承認の読み手。期待（知らせ・POST・読み直し）は R1 と同じ（入口ごとの見せ方と字・不変条件 J1: 7 つの読み手が同じ答えの読みをする）',
           },
         ],
       },
@@ -731,13 +732,13 @@ describe('[#4794] the table (reader × reply)', () => {
 // The boundary of isUnknownDeliveryReply itself (no screen, the predicate called directly)
 
 describe('[#4794] 判定の境目（isUnknownDeliveryReply）', () => {
-  it.each(DELIVERY_BOUNDARY_ROWS)('$name', ({ status, body, expected }) => {
+  it.each(DELIVERY_BOUNDARY_ROWS.map((row) => [row.name, row] as const))('%s', (_name, { status, body, expected }) => {
     expect(isUnknownDeliveryReply(status, body)).toBe(expected);
   });
 });
 
 // ---------------------------------------------------------------------------------------------
-// Extra rows (Issue #4794 §4): one notice per (worktree, target), replaced in place
+// Extra rows (表と足す行): one notice per (worktree, target), replaced in place
 
 function stubUnknownPosts(): string[] {
   const posted: string[] = [];
@@ -1282,7 +1283,7 @@ describe('[#4794] 足す行: 同じ宛先の知らせは 1 つ（入れ替え）
 });
 
 // ---------------------------------------------------------------------------------------------
-// J6: special keys' function identity and refresh timing
+// 不変条件 J6（返す関数は同じ物のまま・読み直しは本文を待たない）: special keys' function identity and refresh timing
 
 describe('[#4794] J6: useSpecialKeys keeps the same function and refreshes when it does today', () => {
   afterEach(() => {

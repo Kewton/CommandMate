@@ -2,17 +2,17 @@
  * The table of Issue #4794: what each of the seven send readers shows and does for each reply, and
  * the words of the two new notices — the oracle of `key-send-unknown-4794.test.tsx`.
  *
- * Hand-written from Issue #4794 (§1〜§4), not read off the product:
+ * Hand-written for Issue #4794, not read off the product:
  *
- *  - §1: an unanswered 500 (`sendOutcome: 'unknown'`, no `code`), a non-JSON 5xx, a 409
+ *  - 答えの読み: an unanswered 500 (`sendOutcome: 'unknown'`, no `code`), a non-JSON 5xx, a 409
  *    `SEND_OPERATION_IN_PROGRESS`, and a rejected fetch (not the page gate) are all "delivery
  *    unknown". A 500 that carries `code`, a JSON 5xx, another 4xx (also a non-JSON 404) and the gate
  *    refusal stay what they were.
- *  - §2: the three approval readers and plan review only become `partial` (their words are today's);
+ *  - 入口ごとの見せ方と字: the three approval readers and plan review only become `partial` (their words are today's);
  *    the PC direct-input bar shows the new `directInput.mayHaveArrived`; the phone direct-input
  *    keyboard is unchanged; special keys and interrupt show the one new `keySend.mayHaveArrived`
  *    toast (warning) only when delivery is unknown.
- *  - §3: an unknown reply never asks to send again; one press is one POST; success, ordinary failure
+ *  - 不変条件: an unknown reply never asks to send again; one press is one POST; success, ordinary failure
  *    and gate refusal stay as they were; one notice per (worktree, target) replaces the previous one.
  *
  * This file imports nothing — neither the product nor another test.
@@ -22,7 +22,7 @@
  */
 
 // ---------------------------------------------------------------------------------------------
-// The words (Issue #4794 §2, ja and en verbatim)
+// The words (入口ごとの見せ方と字, ja and en verbatim)
 
 export const NEW_MESSAGES = {
   ja: {
@@ -35,7 +35,7 @@ export const NEW_MESSAGES = {
   },
 } as const;
 
-/** The words an unknown-delivery notice must never contain (Issue #4794 §4). */
+/** The words an unknown-delivery notice must never contain (表と足す行). */
 export const FORBIDDEN_RESEND_WORDS = [
   'もう一度',
   '再試行',
@@ -60,7 +60,7 @@ export function keySendMayHaveArrived(target: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The readers (Issue #4794 §3 J1: 承認 3・plan review・直接入力・特殊キー・中断)
+// The readers (不変条件 J1: 7 つの読み手 承認 3・plan review・直接入力・特殊キー・中断 が同じ答えの読みをする)
 
 export const READERS = [
   { id: 'approval-phone-screen', label: '承認・質問の答え(スマホ画面 /prompt-response)', kind: 'approval' },
@@ -76,7 +76,7 @@ export type ReaderSpec = (typeof READERS)[number];
 export type ReaderId = ReaderSpec['id'];
 
 // ---------------------------------------------------------------------------------------------
-// The replies (Issue #4794 §4: every reply kind on the axis)
+// The replies (表と足す行: every reply kind on the axis)
 
 export type ReplyId =
   | 'answered-200'
@@ -100,7 +100,7 @@ export type ReplySpec =
   | { readonly kind: 'reject' }
   | { readonly kind: 'gate' };
 
-/** The order of the reply axis (Issue #4794 §4). */
+/** The order of the reply axis (表と足す行). */
 export const REPLY_IDS: readonly ReplyId[] = [
   'answered-200',
   'unknown-500',
@@ -126,7 +126,7 @@ export const REPLIES: Readonly<Record<ReplyId, ReplySpec>> = {
     status: 500,
     body: { error: 'The request ended with no answer', sendOutcome: 'unknown' },
   },
-  // A 500 that carries `code` is NOT read as unknown (#4684 pins its 409 sibling; Issue #4794 §1 "今のまま").
+  // A 500 that carries `code` is NOT read as unknown (#4684 pins its 409 sibling; 答えの読み "今のまま").
   'unknown-500-with-code': {
     kind: 'json',
     status: 500,
@@ -152,7 +152,7 @@ export const REPLIES: Readonly<Record<ReplyId, ReplySpec>> = {
   'non-json-404': { kind: 'text', status: 404, text: 'Not Found' },
 };
 
-/** Replies read as "delivery unknown" (Issue #4794 §1). */
+/** Replies read as "delivery unknown" (答えの読み). */
 const UNKNOWN_REPLIES: readonly ReplyId[] = [
   'unknown-500',
   'in-progress-409',
@@ -267,7 +267,7 @@ function shownOf(reader: ReaderSpec, reply: ReplyId): { toasts: readonly ToastSh
  *  - plan review only on success (`onKeysSent`);
  *  - direct input only on success (`onSent` after the settle delay);
  *  - special keys refresh for every HTTP answer (even an error one), not for a rejected fetch
- *    (J6: "今と同じ時", the body is not awaited for it);
+ *    (不変条件 J6 = 返す関数は同じ物のまま・読み直しは本文を待たない: "今と同じ時", the body is not awaited for it);
  *  - interrupt only calls `onInterrupt` on success.
  */
 function refreshesOf(reader: ReaderSpec, reply: ReplyId): number {
