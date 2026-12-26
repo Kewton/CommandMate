@@ -48,6 +48,11 @@ import {
   readOpencodeV2Password,
   writeOpencodeV2Password,
 } from '@/lib/hooks/sources/opencode-v2/secrets';
+import {
+  openOpencodeV2Subscription,
+  resetOpencodeV2Subscriptions,
+  setOpencodeV2HistoryRecoveryRetryDelaysForTests,
+} from '@/lib/hooks/sources/opencode-v2/subscription';
 import type { AgentInstanceRef } from '@/lib/hooks/sources/types';
 import {
   clearAgentStopEvents,
@@ -72,12 +77,15 @@ import {
   SAVED_SCENES,
   SCENES,
   SESSION_SCENES,
+  SUBSCRIPTION_LASTS,
   expectedKeyReading,
   expectedLimitObservation,
   expectedObservation,
   expectedSavedObservation,
   expectedSceneObservation,
   expectedSessionObservation,
+  expectedStalePageLimitObservation,
+  expectedSubscriptionObservation,
   type Ending,
   type KeyKind,
   type KeyReader,
@@ -92,6 +100,9 @@ import {
   type SceneObservation,
   type SessionObservation,
   type SessionScene,
+  type StalePageLimitObservation,
+  type SubscriptionLast,
+  type SubscriptionObservation,
 } from './opencode-v2-relay-4208.oracle';
 
 let db: Database.Database;
@@ -110,6 +121,7 @@ const { mockLogger } = vi.hoisted(() => {
 const relayWatch = vi.hoisted(() => ({
   calls: [] as unknown[][],
   throwOnCall: false,
+  neverSettles: false,
 }));
 
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
@@ -128,6 +140,7 @@ vi.mock('@/lib/relay/relay-triggers', async (importOriginal) => {
     onRelayTurnCompleted: (...args: Parameters<typeof actual.onRelayTurnCompleted>) => {
       relayWatch.calls.push(args);
       if (relayWatch.throwOnCall) throw new Error('watched relay trigger throws');
+      if (relayWatch.neverSettles) return new Promise<void>(() => {});
       actual.onRelayTurnCompleted(...args);
     },
   };
@@ -188,6 +201,7 @@ interface FakeV2Server {
   readonly port: number;
   readonly sessionReads: string[];
   readonly messageReads: Array<{ sessionId: string; cursor: string | null }>;
+  readonly streams: ServerResponse[];
   close(): Promise<void>;
 }
 
@@ -197,6 +211,7 @@ async function startFakeServer(
 ): Promise<FakeV2Server> {
   const sessionReads: string[] = [];
   const messageReads: Array<{ sessionId: string; cursor: string | null }> = [];
+  const streams: ServerResponse[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const password = readOpencodeV2Password(target);
     if (password === null || req.headers.authorization !== opencodeV2AuthorizationHeader(password)) {
@@ -205,6 +220,22 @@ async function startFakeServer(
       return;
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === '/openapi.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (url.pathname === '/api/event') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      streams.push(res);
+      return;
+    }
+    if (url.pathname === '/api/permission/request' || url.pathname === '/api/form') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
     const match = /^\/api\/session\/([^/]+)(\/message)?$/.exec(url.pathname);
     if (!match) {
       res.writeHead(404);
@@ -267,7 +298,12 @@ async function startFakeServer(
     port: listenPort,
     sessionReads,
     messageReads,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    streams,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const stream of streams) stream.destroy();
+        server.close(() => resolve());
+      }),
   };
 }
 
@@ -279,7 +315,7 @@ function assistantMessage(
   id: string,
   created: number,
   completed: number | null,
-  finish: string,
+  finish: string | null,
   content: unknown[]
 ): Record<string, unknown> {
   return {
@@ -289,7 +325,7 @@ function assistantMessage(
     agent: 'build',
     model: { id: 'scripted', providerID: 'probe', variant: 'low' },
     content,
-    finish,
+    ...(finish === null ? {} : { finish }),
   };
 }
 
@@ -445,6 +481,17 @@ function assistantRowKeys(): string[] {
   return rows.map((row) => row.requestId ?? '');
 }
 
+function assistantSavedRows(): Array<{ content: string; at: number }> {
+  const rows = db
+    .prepare(
+      `SELECT content, timestamp FROM chat_messages
+       WHERE worktree_id = ? AND role = 'assistant'
+       ORDER BY rowid ASC`
+    )
+    .all(WORKER.worktreeId) as Array<{ content: string; timestamp: number }>;
+  return rows.map((row) => ({ content: row.content, at: row.timestamp - BASE }));
+}
+
 const SETTLE_ROUNDS = 20;
 
 async function settle(): Promise<void> {
@@ -452,6 +499,29 @@ async function settle(): Promise<void> {
     await vi.dynamicImportSettled();
     await new Promise<void>((resolve) => setImmediate(resolve));
     await pumpRelayDeliveries();
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) return false;
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  return true;
+}
+
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -476,6 +546,8 @@ beforeEach(async () => {
   resetRelayDeliveryState();
   resetRelayServerBootId();
   resetOpencodeV2HistoryQueue();
+  resetOpencodeV2Subscriptions();
+  setOpencodeV2HistoryRecoveryRetryDelaysForTests([50, 50, 50]);
   clearWaitingEpisodes();
   clearAgentStopEvents();
   discardAgentEventState(TARGET.worktreeId, TARGET.cliToolId, TARGET.instanceId);
@@ -487,6 +559,7 @@ beforeEach(async () => {
   discardAgentEventState('wt-a', 'claude', 'claude');
   relayWatch.calls.length = 0;
   relayWatch.throwOnCall = false;
+  relayWatch.neverSettles = false;
   modelChanges = [];
   unsubscribeModel = onAgentModelChange((change) => {
     if (change.worktreeId === TARGET.worktreeId) modelChanges.push(change);
@@ -525,6 +598,8 @@ afterEach(async () => {
   unsubscribeModel?.();
   unsubscribeModel = null;
   resetOpencodeV2HistoryQueue();
+  resetOpencodeV2Subscriptions();
+  setOpencodeV2HistoryRecoveryRetryDelaysForTests(null);
   for (const server of servers) await server.close();
   resetRelayDeliveryState();
   clearWaitingEpisodes();
@@ -537,6 +612,7 @@ afterEach(async () => {
   );
   discardAgentEventState('wt-a', 'claude', 'claude');
   relayWatch.throwOnCall = false;
+  relayWatch.neverSettles = false;
   vi.unstubAllEnvs();
   removeTempDir(dir);
   db.close();
@@ -573,6 +649,7 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
     sent: sendUserMessage.mock.calls.map((call) => String((call[1] as { content: string }).content)),
     notified: relayWatch.calls.length,
     rows: assistantRowKeys().slice(beforeRows),
+    saved: assistantSavedRows().slice(beforeRows),
     modelNotices: modelChanges.length,
     warns: mockLogger.warn.mock.calls.map(([event]) => String(event)),
     errors: mockLogger.error.mock.calls.map(([event]) => String(event)),
@@ -962,11 +1039,48 @@ async function runScene(row: Record<string, unknown>): Promise<SceneObservation>
       ]);
       break;
     }
+    case 'missing-finish-after-tool-calls': {
+      add({ label: 'A', prompt: 'A prompt', at: timeAt(10_000), openAtSend: false });
+      configureSession(conversations, SESSION, [
+        userMessage('msg_4208uA', 'A prompt', timeAt(10_100)),
+        textAssistant('msg_4208aA', timeAt(10_200), timeAt(11_000), 'tool-calls', 'step one'),
+        assistantMessage('msg_4208aB', timeAt(11_100), timeAt(12_000), null, [
+          { type: 'text', text: 'final answer' },
+        ]),
+        userMessage('msg_4208uNext', 'next prompt', timeAt(12_100)),
+      ]);
+      break;
+    }
+    case 'unknown-finish-then-user': {
+      add({ label: 'A', prompt: 'A prompt', at: timeAt(10_000), openAtSend: false });
+      configureSession(conversations, SESSION, [
+        userMessage('msg_4208uA', 'A prompt', timeAt(10_100)),
+        textAssistant(
+          'msg_4208aA',
+          timeAt(10_200),
+          timeAt(12_000),
+          'paused-by-server',
+          'unknown finish answer'
+        ),
+        userMessage('msg_4208uNext', 'next prompt', timeAt(12_100)),
+      ]);
+      break;
+    }
+    case 'notify-never-settles': {
+      add({ label: 'A', prompt: 'A prompt', at: timeAt(10_000), openAtSend: false });
+      configureSession(conversations, SESSION, [
+        userMessage('msg_4208uA', 'A prompt', timeAt(10_100)),
+        textAssistant('msg_4208aA', timeAt(10_200), timeAt(12_000), 'stop', 'A answer'),
+        idleMessage('msg_4208iA', timeAt(12_001), 'succeeded'),
+      ]);
+      break;
+    }
     default:
       throw new Error(`unknown scene: ${String(scene)}`);
   }
 
   relayWatch.throwOnCall = scene === 'notify-throws';
+  relayWatch.neverSettles = scene === 'notify-never-settles';
   try {
     if (scene === 'sync-and-recovery-together') {
       const [syncResult, recoveryResult] = await Promise.all([
@@ -986,13 +1100,16 @@ async function runScene(row: Record<string, unknown>): Promise<SceneObservation>
       completeBoundRequest(pendingConfirm);
       await settle();
     } else {
-      const answer = await invokeHistoryPath(path, readTarget, readPort, readSession);
-      if (path === 'sync') syncAnswer = answer as number;
-      else recoveryAnswer = answer as RecoveryAnswer;
+      const pending = invokeHistoryPath(path, readTarget, readPort, readSession);
+      const answer =
+        scene === 'notify-never-settles' ? await withDeadline(pending, 1_500) : await pending;
+      if (path === 'sync') syncAnswer = answer as number | null;
+      else recoveryAnswer = answer as RecoveryAnswer | null;
       await settle();
     }
   } finally {
     relayWatch.throwOnCall = false;
+    relayWatch.neverSettles = false;
   }
 
   const delivered: Record<string, string[]> = {};
@@ -1009,6 +1126,7 @@ async function runScene(row: Record<string, unknown>): Promise<SceneObservation>
     sentBeforeConfirm,
     rows: assistantRowKeys(),
     notified: relayWatch.calls.length,
+    notifySettled: relayWatch.calls.map((args) => args[3]),
     notifyInstances: relayWatch.calls.map((args) =>
       typeof args[2] === 'string' ? args[2] : null
     ),
@@ -1095,6 +1213,22 @@ async function runSessionScene(row: Record<string, unknown>): Promise<SessionObs
       extra
     );
   };
+  const configureParentChain = (edges: number): void => {
+    for (let index = 0; index <= edges; index += 1) {
+      configureSession(
+        conversations,
+        chainSession(index),
+        closedSessionTurn(
+          `msg_4208chain${index}U`,
+          `msg_4208chain${index}A`,
+          `msg_4208chain${index}I`,
+          `chain ${index} answer`
+        ),
+        index < edges ? { parentID: chainSession(index + 1) } : {}
+      );
+    }
+    callIds.push(chainSession(0));
+  };
 
   switch (scene) {
     case 'child-finished-parent-running': {
@@ -1170,20 +1304,15 @@ async function runSessionScene(row: Record<string, unknown>): Promise<SessionObs
       break;
     }
     case 'long-parent-chain': {
-      for (let index = 0; index <= 12; index += 1) {
-        configureSession(
-          conversations,
-          chainSession(index),
-          closedSessionTurn(
-            `msg_4208chain${index}U`,
-            `msg_4208chain${index}A`,
-            `msg_4208chain${index}I`,
-            `chain ${index} answer`
-          ),
-          index < 12 ? { parentID: chainSession(index + 1) } : {}
-        );
-      }
-      callIds.push(chainSession(0));
+      configureParentChain(12);
+      break;
+    }
+    case 'ten-parent-edges': {
+      configureParentChain(10);
+      break;
+    }
+    case 'eleven-parent-edges': {
+      configureParentChain(11);
       break;
     }
     case 'root-unreadable-twice': {
@@ -1194,6 +1323,31 @@ async function runSessionScene(row: Record<string, unknown>): Promise<SessionObs
     case 'root-unreadable-once': {
       configureRootClosed({ sessionStatuses: [500] });
       callIds.push(SESSION);
+      break;
+    }
+    case 'root-messages-unreadable': {
+      configureRootClosed({ failPage: 0 });
+      configureChildClosed({ parentID: SESSION });
+      callIds.push(SESSION_CHILD);
+      break;
+    }
+    case 'root-partial-pages-twice': {
+      configureChildClosed({ parentID: SESSION });
+      const newestPage = [
+        userMessage('msg_4208rootU', 'A prompt', timeAt(10_100)),
+        textAssistant('msg_4208rootA', timeAt(10_200), timeAt(12_000), 'stop', 'page zero answer'),
+        idleMessage('msg_4208rootI', timeAt(12_001), 'succeeded'),
+      ];
+      const olderPage = [
+        userMessage('msg_4208oldU', 'old prompt', timeAt(5_000)),
+        textAssistant('msg_4208oldA', timeAt(5_100), timeAt(7_000), 'stop', 'old answer'),
+        idleMessage('msg_4208oldI', timeAt(7_001), 'succeeded'),
+      ];
+      conversations.set(SESSION, {
+        pages: [[...newestPage].reverse(), [...olderPage].reverse()],
+        failPage: 1,
+      });
+      callIds.push(SESSION_CHILD, SESSION_CHILD);
       break;
     }
     case 'empty-parent-id': {
@@ -1247,6 +1401,10 @@ const SESSION_RECOVERY_ONLY: ReadonlySet<string> = new Set([
   'parent-session-500',
   'parent-cycle',
   'long-parent-chain',
+  'ten-parent-edges',
+  'eleven-parent-edges',
+  'root-messages-unreadable',
+  'root-partial-pages-twice',
 ]);
 
 defineTableTest<SessionObservation>({
@@ -1272,6 +1430,125 @@ defineTableTest<SessionObservation>({
   ],
   oracle: expectedSessionObservation,
   run: (row) => runSessionScene(row),
+});
+
+function sendSubscriptionFrame(stream: ServerResponse, frame: Record<string, unknown>): void {
+  stream.write(`data: ${JSON.stringify(frame)}\n\n`);
+}
+
+async function runSubscriptionScene(
+  row: Record<string, unknown>
+): Promise<SubscriptionObservation> {
+  const last = row.last as SubscriptionLast;
+  createBoundRequest({
+    label: 'A',
+    prompt: 'A prompt',
+    at: timeAt(10_000),
+    openAtSend: false,
+  });
+  if (fake === null) throw new Error('fake server not started');
+  const primary = fake;
+
+  configureSession(conversations, SESSION, [
+    userMessage('msg_4208rootU', 'A prompt', timeAt(10_100)),
+    textAssistant(
+      'msg_4208rootA',
+      timeAt(10_200),
+      timeAt(11_000),
+      'tool-calls',
+      'parent still running'
+    ),
+  ]);
+  if (last !== 'root') {
+    configureSession(
+      conversations,
+      SESSION_CHILD,
+      closedSessionTurn('msg_4208childU', 'msg_4208childA', 'msg_4208childI', 'child answer'),
+      { parentID: SESSION }
+    );
+  }
+
+  let events = 0;
+  openOpencodeV2Subscription(
+    TARGET,
+    port,
+    () => {
+      events += 1;
+    },
+    (raw) => opencodeV2AgentEventSource.normalizeEvent(raw)
+  );
+  if (await waitFor(() => primary.streams.length >= 1)) {
+    const stream = primary.streams[0];
+    sendSubscriptionFrame(stream, {
+      id: 'evt_4208sub_root_started',
+      type: 'session.execution.started',
+      data: { sessionID: SESSION },
+    });
+    if (last !== 'root') {
+      sendSubscriptionFrame(stream, {
+        id: 'evt_4208sub_child_started',
+        type: 'session.execution.started',
+        data: { sessionID: SESSION_CHILD },
+      });
+      sendSubscriptionFrame(stream, {
+        id: 'evt_4208sub_child_succeeded',
+        type: 'session.execution.succeeded',
+        data: { sessionID: SESSION_CHILD },
+      });
+    }
+    await waitFor(() => events >= (last === 'root' ? 1 : 3));
+  }
+
+  configureSession(
+    conversations,
+    SESSION,
+    closedSessionTurn('msg_4208rootU', 'msg_4208rootA', 'msg_4208rootI', 'parent answer'),
+    last === 'child-parent-unreadable'
+      ? { sessionStatuses: Array.from({ length: 100 }, () => 500) }
+      : {}
+  );
+  if (primary.streams.length > 0) primary.streams[0].end();
+
+  const deadline = Date.now() + 3_000;
+  while (
+    Date.now() < deadline &&
+    sendUserMessage.mock.calls.length === 0 &&
+    !mockLogger.warn.mock.calls.some(
+      ([event]) => String(event) === 'opencode-v2-history-recovery-failed'
+    )
+  ) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  await settle();
+
+  return {
+    delivered: sendUserMessage.mock.calls.map((call) =>
+      String((call[1] as { content: string }).content)
+    ),
+    rows: assistantRowKeys(),
+    notified: relayWatch.calls.length,
+    modelNotices: modelChanges.length,
+    connections: primary.streams.length,
+    rootMessageReads: primary.messageReads.filter((read) => read.sessionId === SESSION).length,
+    historyWarns: mockLogger.warn.mock.calls
+      .map(([event]) => String(event))
+      .filter((name) => name.startsWith('opencode-v2-history-')),
+    errors: mockLogger.error.mock.calls.map(([event]) => String(event)),
+  };
+}
+
+defineTableTest<SubscriptionObservation>({
+  name: '[#4208] a reply that ended while the stream was down × the last frame before the drop',
+  axes: {
+    last: {
+      values: SUBSCRIPTION_LASTS,
+      neutral: 'root',
+      label: (value) => String(value),
+    },
+  },
+  oracle: expectedSubscriptionObservation,
+  run: (row) => runSubscriptionScene(row),
 });
 
 function seedSavedAssistantRow(requestId: string, text: string, timestamp: number): void {
@@ -1543,4 +1820,67 @@ describe('既知の限界。T2 で変える: 子が先に終わった後に B �
       expect(actual).toStrictEqual(expectedLimitObservation({ path }));
     });
   }
+});
+
+async function runStalePageLimitScene(): Promise<StalePageLimitObservation> {
+  const requestA = createBoundRequest({
+    label: 'A',
+    prompt: 'A prompt',
+    at: timeAt(10_000),
+    openAtSend: false,
+  });
+  const requestB = createBoundRequest({
+    label: 'B',
+    prompt: 'B prompt',
+    at: timeAt(11_500),
+    openAtSend: false,
+  });
+  const pageOld = [
+    userMessage('msg_4208uA', 'A prompt', timeAt(10_100)),
+    textAssistant('msg_4208aA', timeAt(10_200), timeAt(11_000), 'stop', 'A answer'),
+    idleMessage('msg_4208iA', timeAt(11_001), 'succeeded'),
+  ];
+  const pageNew = [
+    userMessage('msg_4208uB', 'B prompt', timeAt(11_600)),
+    textAssistant('msg_4208aB', timeAt(11_700), timeAt(13_000), 'stop', 'B answer'),
+    idleMessage('msg_4208iB', timeAt(13_001), 'succeeded'),
+  ];
+  const conversation: Conversation = {
+    pages: [[...pageNew].reverse(), [...pageOld].reverse()],
+    failPage: 1,
+  };
+  conversations.set(SESSION, conversation);
+  const answers: RecoveryAnswer[] = [];
+  answers.push(await recoverOpencodeV2History(TARGET, port, SESSION));
+  await settle();
+  conversation.failPage = null;
+  answers.push(await recoverOpencodeV2History(TARGET, port, SESSION));
+  await settle();
+
+  const requestIdToLabel = new Map([
+    [requestA.requestId, 'A'],
+    [requestB.requestId, 'B'],
+  ]);
+  const delivered: Record<string, string[]> = { A: [], B: [] };
+  for (const call of sendUserMessage.mock.calls) {
+    const params = call[1] as { content: string; requestId?: unknown };
+    const label =
+      typeof params.requestId === 'string' ? requestIdToLabel.get(params.requestId) : undefined;
+    if (label !== undefined) delivered[label].push(String(params.content));
+  }
+  return {
+    delivered,
+    rows: assistantRowKeys(),
+    notified: relayWatch.calls.length,
+    warns: mockLogger.warn.mock.calls.map(([event]) => String(event)),
+    errors: mockLogger.error.mock.calls.map(([event]) => String(event)),
+    answers,
+  };
+}
+
+describe('既知の限界: 回復で古いページだけ読めないと、前の依頼に次の依頼の返事が断り書きつきで届く', () => {
+  it('既知の限界: 回復で古いページだけ読めないと、前の依頼に次の依頼の返事が断り書きつきで届く', async () => {
+    const actual = await runStalePageLimitScene();
+    expect(actual).toStrictEqual(expectedStalePageLimitObservation());
+  });
 });

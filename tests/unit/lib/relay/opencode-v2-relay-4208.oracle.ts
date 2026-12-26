@@ -60,6 +60,8 @@ export interface Observation {
   readonly notified: number;
   /** Keys (`request_id`) of the history rows written, oldest first. */
   readonly rows: readonly string[];
+  /** Assistant rows this run added: their bodies and timestamps relative to BASE. */
+  readonly saved: readonly { readonly content: string; readonly at: number }[];
   /** Model-change notices emitted for the worker instance. */
   readonly modelNotices: number;
   /** Names of the warnings logged, in order. */
@@ -78,6 +80,8 @@ const REPLY_IDLE_STOP = 'OK STEER1 done.';
 const REPLY_NEXT_USER_STOP = 'OK SHORT12 done.';
 const REPLY_REJECTED =
   '> **Tool calls (1)**\n>\n> - `write` _(error: The user declined this tool call)_';
+const REPLY_TOOL_CALLS_USER =
+  'first step 1\n\n> **Tool calls (1)**\n>\n> - `read` — read probe.txt';
 
 export function expectedObservation(row: Record<string, unknown>): Observation {
   const path = row.path as Path;
@@ -107,10 +111,19 @@ export function expectedObservation(row: Record<string, unknown>): Observation {
   if (wrote && ending === 'stop-user') sent = [`${SENDER_HEADER} ${REPLY_NEXT_USER_STOP}`];
   if (wrote && ending === 'rejected') sent = [`${SENDER_HEADER} ${REPLY_REJECTED}`];
 
+  let saved: readonly { readonly content: string; readonly at: number }[] = [];
+  if (first) {
+    if (ending === 'normal') saved = [{ content: REPLY_IDLE_STOP, at: 12_000 }];
+    if (ending === 'stop-user') saved = [{ content: REPLY_NEXT_USER_STOP, at: 12_000 }];
+    if (ending === 'rejected') saved = [{ content: REPLY_REJECTED, at: 12_000 }];
+    if (ending === 'tool-calls-user') saved = [{ content: REPLY_TOOL_CALLS_USER, at: 12_000 }];
+  }
+
   return {
     sent,
     notified,
     rows,
+    saved,
     modelNotices: first ? 1 : 0,
     warns: [],
     errors: [],
@@ -170,6 +183,9 @@ export const SCENES = [
   'failed-then-same-text-request',
   'two-turns-one-read',
   'human-input-in-tool-calls',
+  'missing-finish-after-tool-calls',
+  'unknown-finish-then-user',
+  'notify-never-settles',
 ] as const;
 export type Scene = (typeof SCENES)[number];
 
@@ -185,6 +201,8 @@ export interface SceneObservation {
   readonly rows: readonly string[];
   /** Times `onRelayTurnCompleted` was called (passed through unless it throws). */
   readonly notified: number;
+  /** The fourth argument of each `onRelayTurnCompleted` call, in order. */
+  readonly notifySettled: readonly unknown[];
   /** The `instanceId` argument of each notification call. */
   readonly notifyInstances: readonly (string | null)[];
   /** Model-change notices emitted for the worker worktree. */
@@ -340,6 +358,21 @@ export function expectedSceneObservation(row: Record<string, unknown>): SceneObs
       delivered = { A: [plain(HEADER, 'continued answer')] };
       written = 2;
       break;
+    case 'missing-finish-after-tool-calls':
+      rows = ['oc-turn:msg_4208uA'];
+      delivered = { A: [plain(HEADER, 'step one\n\nfinal answer')] };
+      written = 1;
+      break;
+    case 'unknown-finish-then-user':
+      rows = ['oc-turn:msg_4208uA'];
+      delivered = { A: [plain(HEADER, 'unknown finish answer')] };
+      written = 1;
+      break;
+    case 'notify-never-settles':
+      rows = ['oc-turn:msg_4208uA'];
+      delivered = { A: [] };
+      written = 1;
+      break;
   }
 
   if (!bothPaths) {
@@ -362,6 +395,7 @@ export function expectedSceneObservation(row: Record<string, unknown>): SceneObs
     sentBeforeConfirm,
     rows,
     notified: 1,
+    notifySettled: [true],
     notifyInstances: scene === 'second-instance' ? ['opencode-v2-2'] : ['opencode-v2'],
     modelNotices: 1,
     warns,
@@ -394,6 +428,9 @@ export function expectedSceneObservation(row: Record<string, unknown>): SceneObs
  *    `parent-unreadable`, `parent-cycle`, `parent-depth-exceeded`, or
  *    `session-unreadable` when the called session itself cannot be read) and no
  *    reads of messages;
+ *  - the 10-edge cap's boundary is pinned by two scenes: ten parent edges reach
+ *    and recover the root, while eleven stop with `parent-depth-exceeded`
+ *    without reading the eleventh parent;
  *  - an empty-string `parentID` is the root;
  *  - `sessionsRead` and `messagesRead` are first-seen order without repeats;
  *    `sessionReadCount` is kept only for the cycle, two-unreadable and
@@ -407,8 +444,12 @@ export const SESSION_SCENES = [
   'parent-session-500',
   'parent-cycle',
   'long-parent-chain',
+  'ten-parent-edges',
+  'eleven-parent-edges',
   'root-unreadable-twice',
   'root-unreadable-once',
+  'root-messages-unreadable',
+  'root-partial-pages-twice',
   'empty-parent-id',
 ] as const;
 export type SessionScene = (typeof SESSION_SCENES)[number];
@@ -447,6 +488,8 @@ const SESSION_CYCLE_B = 'ses_4208b';
 const SESSION_CYCLE_C = 'ses_4208c';
 const ROOT_TURN_KEY = 'oc-turn:msg_4208rootU';
 const WARN_UNAVAILABLE = 'opencode-v2-history-unavailable';
+const chainSessionIds = (last: number): string[] =>
+  Array.from({ length: last + 1 }, (_value, index) => `ses_4208chain${index}`);
 
 export function expectedSessionObservation(row: Record<string, unknown>): SessionObservation {
   const scene = row.scene as SessionScene;
@@ -532,6 +575,21 @@ export function expectedSessionObservation(row: Record<string, unknown>): Sessio
       unavailableReasons = ['parent-depth-exceeded'];
       answers = [{ written: 0, unreadable: true }];
       break;
+    case 'ten-parent-edges':
+      sessionsRead = chainSessionIds(10);
+      messagesRead = ['ses_4208chain10'];
+      rows = ['oc-turn:msg_4208chain10U'];
+      notified = 1;
+      delivered = [plain(HEADER, 'chain 10 answer')];
+      answers = [{ written: 1, unreadable: false }];
+      break;
+    case 'eleven-parent-edges':
+      sessionsRead = chainSessionIds(10);
+      messagesRead = [];
+      warns = [WARN_UNAVAILABLE];
+      unavailableReasons = ['parent-depth-exceeded'];
+      answers = [{ written: 0, unreadable: true }];
+      break;
     case 'root-unreadable-twice':
       sessionsRead = [SESSION_ROOT_ID];
       warns = [WARN_UNAVAILABLE];
@@ -560,6 +618,24 @@ export function expectedSessionObservation(row: Record<string, unknown>): Sessio
         unavailableReasons = ['session-unreadable'];
         answers = [{ written: 0, unreadable: true }];
       }
+      break;
+    case 'root-messages-unreadable':
+      sessionsRead = [SESSION_CHILD_ID, SESSION_ROOT_ID];
+      messagesRead = [SESSION_ROOT_ID];
+      warns = [WARN_UNAVAILABLE];
+      unavailableReasons = ['messages-unreadable'];
+      answers = [{ written: 0, unreadable: true }];
+      break;
+    case 'root-partial-pages-twice':
+      sessionsRead = [SESSION_CHILD_ID, SESSION_ROOT_ID];
+      messagesRead = [SESSION_ROOT_ID];
+      rows = ['oc-turn:msg_4208rootU'];
+      notified = 1;
+      delivered = [plain(HEADER, 'page zero answer')];
+      answers = [
+        { written: 1, unreadable: true },
+        { written: 0, unreadable: true },
+      ];
       break;
     case 'empty-parent-id':
       sessionsRead = [SESSION_ROOT_ID];
@@ -737,5 +813,119 @@ export function expectedLimitObservation(row: Record<string, unknown>): LimitObs
     warns: [],
     errors: [],
     answers: path === 'sync' ? [2] : [{ written: 2, unreadable: false }],
+  };
+}
+
+/**
+ * The subscription-to-relay table (Issue #4208): a reply that ended while the
+ * stream was down is recovered on reconnect, under the last frame delivered
+ * before the drop.
+ *
+ *  - `root`: the root session's frame was last; the recovery reads the root and
+ *    delivers `parent answer`, latches its model, and reads the root's messages
+ *    once;
+ *  - `child`: the child session's frame was last; the recovery walks to the root
+ *    and delivers its answer without moving the model display, writes no child
+ *    row, and reads the root's messages once;
+ *  - `child-parent-unreadable`: the root session cannot be read; nothing is
+ *    written or delivered, and the recovery's four attempts (one plus three
+ *    retries) log four `opencode-v2-history-unavailable` warnings followed by
+ *    one `opencode-v2-history-recovery-failed`.
+ */
+export const SUBSCRIPTION_LASTS = ['root', 'child', 'child-parent-unreadable'] as const;
+export type SubscriptionLast = (typeof SUBSCRIPTION_LASTS)[number];
+
+/** What one subscription-to-relay row observes. */
+export interface SubscriptionObservation {
+  /** Bodies sent to the requester A, in order. */
+  readonly delivered: readonly string[];
+  /** Keys (`request_id`) of the history rows written, oldest first. */
+  readonly rows: readonly string[];
+  /** Times `onRelayTurnCompleted` was called. */
+  readonly notified: number;
+  /** Model-change notices emitted for the worker instance. */
+  readonly modelNotices: number;
+  /** Number of `/api/event` connections opened. */
+  readonly connections: number;
+  /** Number of reads of the root session's `/message`. */
+  readonly rootMessageReads: number;
+  /** Names of warnings starting with `opencode-v2-history-`, in order. */
+  readonly historyWarns: readonly string[];
+  /** Names of the error logs, in order. */
+  readonly errors: readonly string[];
+}
+
+export function expectedSubscriptionObservation(
+  row: Record<string, unknown>
+): SubscriptionObservation {
+  const last = row.last as SubscriptionLast;
+  if (last === 'child-parent-unreadable') {
+    return {
+      delivered: [],
+      rows: [],
+      notified: 0,
+      modelNotices: 0,
+      connections: 2,
+      rootMessageReads: 0,
+      historyWarns: [
+        'opencode-v2-history-unavailable',
+        'opencode-v2-history-unavailable',
+        'opencode-v2-history-unavailable',
+        'opencode-v2-history-unavailable',
+        'opencode-v2-history-recovery-failed',
+      ],
+      errors: [],
+    };
+  }
+  return {
+    delivered: [plain(HEADER, 'parent answer')],
+    rows: ['oc-turn:msg_4208rootU'],
+    notified: 1,
+    modelNotices: last === 'root' ? 1 : 0,
+    connections: 2,
+    rootMessageReads: 1,
+    historyWarns: [],
+    errors: [],
+  };
+}
+
+/**
+ * The known-limitation row (Issue #4208): when the recovery on reconnect can
+ * read only the newer page, the older request's turn — on the unreadable page —
+ * is skipped, so the next request's reply is delivered to the earlier request
+ * as well: with the `earlier` overlap note to A and plain to B. Writing the
+ * older turn on the next recovery does not take the wrong delivery back.
+ *
+ * This is a known limitation, not the desired behaviour.
+ */
+export interface StalePageLimitObservation {
+  /** Bodies sent to each request, A and B. */
+  readonly delivered: Readonly<Record<string, readonly string[]>>;
+  /** Keys of the history rows written, oldest first. */
+  readonly rows: readonly string[];
+  /** Times `onRelayTurnCompleted` was called. */
+  readonly notified: number;
+  /** Names of the warnings logged, in order. */
+  readonly warns: readonly string[];
+  /** Names of the error logs, in order. */
+  readonly errors: readonly string[];
+  /** Answers in the order the path was called. */
+  readonly answers: readonly (number | RecoveryAnswer)[];
+}
+
+export function expectedStalePageLimitObservation(): StalePageLimitObservation {
+  return {
+    delivered: {
+      A: [noted(HEADER, NOTE_EARLIER, 'B answer')],
+      B: [plain(HEADER, 'B answer')],
+    },
+    rows: ['oc-turn:msg_4208uB', 'oc-turn:msg_4208uA'],
+    notified: 2,
+    warns: [],
+    errors: [],
+    answers: [
+      { written: 1, unreadable: true },
+      { written: 1, unreadable: false },
+    ],
   };
 }
