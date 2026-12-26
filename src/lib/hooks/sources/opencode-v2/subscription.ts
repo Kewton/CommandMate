@@ -382,7 +382,7 @@ async function runStream(state: SubscriptionState): Promise<void> {
         // one. A frame for the same id on the new stream is then a duplicate by
         // identity, not a second approval.
         await resyncOpencodeV2Pending(state.target, state.port, password, (frame) =>
-          deliver(state, frame)
+          deliverOpencodeV2SubscriptionFrame(state, frame)
         );
         // Issue #4187 (C2, C3): once per reconnect, after the resync, and only
         // for a subscription still the instance's. Started before the first
@@ -392,7 +392,7 @@ async function runStream(state: SubscriptionState): Promise<void> {
         for await (const item of items) {
           if (state.closed) break;
           markAlive(state);
-          if (item.kind === 'frame') deliver(state, item.frame);
+          if (item.kind === 'frame') deliverOpencodeV2SubscriptionFrame(state, item.frame);
         }
       }
     } catch (error) {
@@ -571,7 +571,10 @@ async function runHistoryRecovery(state: SubscriptionState, signal: AbortSignal)
   }
 }
 
-function deliver(state: SubscriptionState, frame: OpencodeV2Frame): void {
+function deliverOpencodeV2SubscriptionFrame(
+  state: SubscriptionState,
+  frame: OpencodeV2Frame
+): void {
   // Issue #4187 (C4): every frame naming a session moves the current one,
   // resync frames included.
   const sessionId = frameSessionId(frame);
