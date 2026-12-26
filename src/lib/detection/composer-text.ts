@@ -702,7 +702,7 @@ function findCodexBlockBox(lines: string[]): CodexInputBox | null {
 }
 
 /** One rendered character plus the SGR attributes this module cares about. */
-interface AttributedChar {
+export interface AttributedChar {
   ch: string;
   dim: boolean;
   /**
@@ -718,22 +718,26 @@ interface AttributedChar {
    * colour.
    */
   fg: string | null;
+  /** SGR 7 / 27: reverse video (Issue #4839 PR-3; only `turn-region.ts` reads it). */
+  rev: boolean;
 }
 
 /** The running SGR state a row is scanned with. */
-interface SgrState {
+export interface SgrState {
   dim: boolean;
   bold: boolean;
   fg: string | null;
+  rev: boolean;
 }
 
-const NO_ATTRIBUTES: SgrState = { dim: false, bold: false, fg: null };
+const NO_ATTRIBUTES: SgrState = { dim: false, bold: false, fg: null, rev: false };
 
 /**
  * Apply one SGR parameter list to the running attribute state.
  *
- * Only `0` (reset), `1` (bold), `2` (faint/dim) and `22` (normal intensity —
- * which cancels BOTH bold and faint) move it. The extended-color introducers are
+ * Only `0` (reset), `1` (bold), `2` (faint/dim), `7` (reverse), `22` (normal
+ * intensity — which cancels BOTH bold and faint) and `27` (reverse off) move
+ * it. The extended-color introducers are
  * consumed explicitly because their *arguments* would otherwise be read as
  * attributes: `ESC[38;5;2m` is "foreground = palette colour 2", and a naive scan
  * would see the `2` and mark the whole rest of the line as a ghost — which is
@@ -743,7 +747,7 @@ const NO_ATTRIBUTES: SgrState = { dim: false, bold: false, fg: null };
  */
 function applySgr(params: string, state: SgrState): SgrState {
   const parts = params === '' ? ['0'] : params.split(';');
-  let { dim, bold, fg } = state;
+  let { dim, bold, fg, rev } = state;
   for (let i = 0; i < parts.length; i++) {
     const code = parts[i] === '' ? 0 : Number(parts[i]);
     if (Number.isNaN(code)) continue;
@@ -755,14 +759,16 @@ function applySgr(params: string, state: SgrState): SgrState {
       i += argCount;
       continue;
     }
-    if (code === 0) { dim = false; bold = false; fg = null; }
+    if (code === 0) { dim = false; bold = false; fg = null; rev = false; }
     else if (code === 22) { dim = false; bold = false; }
     else if (code === 1) bold = true;
     else if (code === 2) dim = true;
+    else if (code === 7) rev = true;
+    else if (code === 27) rev = false;
     else if (code === 39) fg = null;
     else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) fg = String(code);
   }
-  return { dim, bold, fg };
+  return { dim, bold, fg, rev };
 }
 
 /**
@@ -775,14 +781,14 @@ function applySgr(params: string, state: SgrState): SgrState {
  *
  * @param from - The attributes `line` starts with, when a row before it left some
  */
-function scanAttributedChars(line: string, from: SgrState = NO_ATTRIBUTES): AttributedChar[] {
+export function scanAttributedChars(line: string, from: SgrState = NO_ATTRIBUTES): AttributedChar[] {
   const out: AttributedChar[] = [];
   let state = from;
   let i = 0;
   while (i < line.length) {
     const ch = line[i];
     if (ch !== '\x1b') {
-      out.push({ ch, dim: state.dim, bold: state.bold, fg: state.fg });
+      out.push({ ch, dim: state.dim, bold: state.bold, fg: state.fg, rev: state.rev });
       i++;
       continue;
     }

@@ -681,6 +681,18 @@ function buildT5Scenes(): T5Scene[] {
       '[先に赤か未確認] W1 above a new startup heading: turnTop at the heading and E4 below it -> ready',
       [W1_RAW_FULL, E4_HEADING, E4_PATH],
       ready()
+    ),
+    t5(
+      'heading-text-in-sent-row',
+      '[先に赤か未確認] heading text inside a sent row is not a startup heading -> running',
+      [E1_LINE, `${BOLD}${DIM}› ${RESET}what is >_ OpenAI Codex (v0.179.0)`],
+      running()
+    ),
+    t5(
+      'heading-text-in-sent-continuation',
+      '[先に赤か未確認] heading text in a plain sent continuation is not a startup heading -> running',
+      [E1_LINE, SENT_ECHO, '  >_ OpenAI Codex (v0.179.0)'],
+      running()
     )
   );
 
@@ -713,6 +725,48 @@ function buildT5Scenes(): T5Scene[] {
       running(),
       DEFAULT_DRAFT,
       [MODEL, INTERRUPT_TWICE_HINT]
+    )
+  );
+
+  const WARN = `${' '.repeat(10)}⚠ 1 warning`;
+  scenes.push(
+    t5(
+      'name-how-to-interrupt-coloured',
+      '[先に赤か未確認] coloured conversation name How to interrupt codex is not W2 -> ready',
+      [E1_LINE],
+      ready(),
+      DEFAULT_DRAFT,
+      [MODEL, `  ${CYAN}How to interrupt codex${OFF}`]
+    ),
+    t5(
+      'name-how-to-interrupt-plain',
+      '[先に赤か未確認] plain conversation name How to interrupt codex is not W2 -> ready',
+      [E1_LINE],
+      ready(),
+      DEFAULT_DRAFT,
+      [MODEL, '  How to interrupt codex']
+    ),
+    t5(
+      'w2-key-then-warning',
+      '[先に赤か未確認] W2 key followed by a warning keeps running',
+      [E1_LINE],
+      running(),
+      DEFAULT_DRAFT,
+      [MODEL, `${INTERRUPT_HINT}${WARN}`]
+    ),
+    t5(
+      'w2-spaced-key',
+      '[先に赤か未確認] W2 with a bold key containing a space -> running',
+      [E1_LINE],
+      running(),
+      DEFAULT_DRAFT,
+      [MODEL, `  ${BOLD}ctrl-x ctrl-c${RESET} to interrupt`]
+    ),
+    t5(
+      'e2-reply-with-elapsed',
+      '[先に赤か未確認] E2 reply whose dim bullet carries an elapsed-looking (12s) -> ready',
+      [SENT_ECHO, WORKED_FOR_TRIANGLE, `${DIM}• ${RESET}all passed (12s)`],
+      ready()
     )
   );
 
@@ -831,6 +885,12 @@ function buildT5Scenes(): T5Scene[] {
       'e3-then-dimless-working',
       '[先に赤か未確認] interrupted row with a non-dim working sentence below -> running, not interrupted',
       [E3_LINE, DIMLESS_WORKING],
+      running()
+    ),
+    t5(
+      'e3-then-coloured-selection',
+      '[先に赤か未確認] interrupted row followed by a ›-leading coloured selection row -> running, not interrupted',
+      [E3_LINE, `${BOLD}\u001b[38;5;6m› 1. Yes, proceed (y)${RESET}`],
       running()
     )
   );
@@ -958,6 +1018,9 @@ export const T5_ALIKE = alikeEntries(
     'turnTop-after-w1-heading',
     'e2-inherited-colour-dim-sent',
     'e2-folded-sent-row',
+    'name-how-to-interrupt-coloured',
+    'name-how-to-interrupt-plain',
+    'e2-reply-with-elapsed',
     'inverse-selection-under-e1',
     'folded-footer-two-row-draft',
     'footer-5-e1',

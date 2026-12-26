@@ -412,6 +412,11 @@ describe('Issue #4839: only the state side keeps the limit of three rows', () =>
       'findCodexRuleClosingRow footerLimit, climb',
     ],
     'lib/detection/tools/codex/live-region.ts': ["findCodexInputBox 'three-rows'"],
+    'lib/detection/tools/codex/turn-region.ts': [
+      'findCodexInputBox default',
+      'findCodexInputBox default',
+      'findCodexRuleClosingRow default',
+    ],
   };
 
   it('every call in src/', () => {
