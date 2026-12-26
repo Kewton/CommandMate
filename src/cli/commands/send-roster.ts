@@ -151,6 +151,8 @@ export async function assertCandidateRowFits(
  * Issue #4449: the server judges the send this registration is for (the tool policy,
  * and the relay of `--reply-to`) and refuses with exit 33 before creating anything.
  *
+ * Resolves true only when this call created the row; false when it was already there or lost an `instance_exists` race.
+ *
  * @throws The roster changed since it was read (exit 31), or the server refused
  */
 export async function registerInstanceWithRole(
@@ -161,10 +163,10 @@ export async function registerInstanceWithRole(
   role: RoleAssignmentInput,
   replyTo: RelayEndpointArg | undefined,
   autoYes: boolean | undefined
-): Promise<void> {
+): Promise<boolean> {
   const url = `/api/worktrees/${worktreeId}/instances/roles`;
   const { instances, rosterRevision } = await client.get<InstanceRoleSettingsResponse>(url);
-  if (instances.some((instance) => instance.instanceId === instanceId)) return;
+  if (instances.some((instance) => instance.instanceId === instanceId)) return false;
   // Issue #4458: the server's own judgment of the row, before the POST and before anything
   // is sent, as for a plain --register (the limit, the id, the alias length).
   const alias = defaultAlias(cliTool, instanceId);
@@ -198,8 +200,9 @@ export async function registerInstanceWithRole(
     );
   } catch (error) {
     // Another send got there first; what remains is the same as a repeat.
-    if (error instanceof ApiError && error.payload?.error === 'instance_exists') return;
+    if (error instanceof ApiError && error.payload?.error === 'instance_exists') return false;
     throw error;
   }
   console.error(`Instance registered in roster: ${instanceId}`);
+  return true;
 }

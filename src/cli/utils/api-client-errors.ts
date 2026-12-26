@@ -3,7 +3,7 @@
  * api-client.ts re-exports every exported name here; import from there.
  */
 
-import { ExitCode, RoleExitCode, SendTargetExitCode } from '../types';
+import { ExitCode, ExtraSessionExitCode, RoleExitCode, SendTargetExitCode } from '../types';
 
 /**
  * Error result from API operations
@@ -101,6 +101,12 @@ export const ROSTER_CHANGED_ERROR_CODE = 'ROSTER_CHANGED';
 export const SEND_TARGET_CHANGED_ERROR_CODE = 'SEND_TARGET_CHANGED';
 
 /**
+ * Issue #4863: the `code` of the send route's 409 for a stopped session that is
+ * not one of the worktree's open/pending task sessions.
+ */
+export const EXTRA_SESSION_REFUSED_ERROR_CODE = 'EXTRA_SESSION_REFUSED';
+
+/**
  * Issue #4490: the `code` of the 410 the server answers for a record of a
  * deleted worktree. Mirrors `WORKTREE_DELETED_CODE` in src/lib/db/archived-record.ts
  * (the CLI does not import the server's db modules).
@@ -116,6 +122,18 @@ function sendTargetChangedResult(payload: ApiErrorPayload): ApiErrorResult {
   return {
     message: serverErrorDetail(payload) ?? 'The send was stopped because its target changed or could not be confirmed.',
     exitCode: payload.sendOutcome === 'not_sent' ? SendTargetExitCode.CHANGED : ExitCode.UNEXPECTED_ERROR,
+  };
+}
+
+/**
+ * Issue #4863: exit 36 only when the server says `sendOutcome: not_sent`; any
+ * other outcome is no proof and stays the unexpected error (same shape as
+ * {@link sendTargetChangedResult}).
+ */
+function extraSessionRefusedResult(payload: ApiErrorPayload): ApiErrorResult {
+  return {
+    message: serverErrorDetail(payload) ?? 'The send was refused because another session owns this worktree.',
+    exitCode: payload.sendOutcome === 'not_sent' ? ExtraSessionExitCode.REFUSED : ExitCode.UNEXPECTED_ERROR,
   };
 }
 
@@ -189,6 +207,8 @@ export function handleApiError(
         }
         // Issue #4534: the send's fence stopped it (exit 34 only for not_sent).
         if (payload?.code === SEND_TARGET_CHANGED_ERROR_CODE) return sendTargetChangedResult(payload);
+        // Issue #4863: the extra-session refusal (exit 36 only for not_sent).
+        if (payload?.code === EXTRA_SESSION_REFUSED_ERROR_CODE) return extraSessionRefusedResult(payload);
         // Issue #4149: exit 31, what the `instances` help gives for `roster_changed`.
         if (payload?.code === ROSTER_CHANGED_ERROR_CODE) {
           return {
@@ -322,6 +342,11 @@ export interface ApiErrorPayload {
   roleSettings?: { saved?: boolean; stored?: unknown };
   /** Issue #4115: why a launch was refused because of its role. */
   roleRefusal?: string;
+  /** Issue #4863: the bound relay of a refused send, and whether its withdrawal took. */
+  relayId?: string;
+  relayWithdrawn?: boolean;
+  /** Issue #4863: the task/session details of an extra-session refusal. */
+  refusal?: Record<string, unknown>;
 }
 
 /**
@@ -342,6 +367,8 @@ export interface WireAnswer {
 export interface PostInit {
   /** Told a 2xx as it came off the wire (status, `content-type`, body text), before it is parsed. */
   onAnswer?: (answer: WireAnswer) => void;
+  /** Issue #4863: extra headers for this request only (merged over the client's own). */
+  headers?: Record<string, string>;
 }
 
 /** The response's `content-type`, or null without one (or without headers at all). */

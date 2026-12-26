@@ -316,12 +316,34 @@ commandmate send "$WT" "Quick check" --agent codex --instance codex-3 --register
 |--------|-------------|---------|
 | `--instance <id>` | **Recommended way to name the target.** Instance id: `<agent>` or `<agent>-<n>` (e.g. `codex`, `claude-2`). Starts the session if it is not running | The agent's primary instance |
 | `--agent <id>` | Ad-hoc CLI tool for an instance the roster does not know (claude, codex, gemini, vibe-local, opencode, copilot, antigravity, command-code, opencode-v2) | The roster value / worktree default |
+| `--allow-extra-session` | Skip the refusal (exit 36) when starting a stopped session other than an open contract task's session ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)) | - |
 | `--register` | Register the `--instance` session into the roster | - |
 | `--model <model>` | Model to use (copilot / antigravity / claude / opencode-v2 only). **copilot** switches inside the session. **antigravity, claude and opencode-v2 take it as a launch flag**: it applies only when this send starts the session, and a running session answers 400 (stop the session and resend to switch). For claude the value is an alias (`sonnet` / `opus` / `opus[1m]`) or a full id (`claude-sonnet-5`). For opencode-v2 it is `<providerID>/<modelID>#<variant>` (e.g. `opencode-go/deepseek-v4.1-flash#max`; the variant is required — [see the note](#opencode-v2s---model)). The target must be named (`--instance` or `--agent`) | The tool's default |
 | `--auto-yes` | Enable auto-yes before sending. Applied after the message (a tool `--model` defers it for, or a grant already on with a role or pin), a failure is a warning and exit 0, because the message has gone out. Do not send it again: the warning's command enables it. A failure before the message is an error with nothing sent (Issue #4159) | - |
 | `--duration <d>` | Auto-yes duration (`1h`-`24h`, whole hours; e.g. `1h` / `3h` / `8h`). Out of range exits 2 with or without `--auto-yes` | 1h |
 | `--note "<text>"` | With `--reply-to`: what you wait for, kept in the sender's mem (your own session, `whoami`) as a `waiting` item (`close_when=relay:<id>`, `evidence=[relay:<id>]`; it closes when the relay ends). Only the note and the relay id are stored — not the other session, the time or the message. **The message is not changed.** Without `--reply-to` or a session identity: exit 2. When mem refuses it (mode not `on` 50, a check 2, the open limit 56, ...) **nothing is sent**: the contract's task is failed, the Auto-Yes grant this send armed and the relay are withdrawn, and send exits with mem's code. With `--auto-yes`, an Auto-Yes state that cannot be read first stops the send before arming (exit 99), and `--instance` is required (with `--agent` alone there is no instance to read the state for: exit 2, nothing done). A send known not to have gone in closes the item (Issue #4226) | - |
 | `--stop-pattern <p>` | Auto-yes stop condition (regex) | - |
+
+### Do not start a session other than a contract task session (Issue #4863)
+
+When a worktree has an open contract task (status `running` / `waiting_input` / `verifying` / `failed` / `not_started`) with an env-clean baseline, `send` / `ask` refuses before starting a stopped session whose name is not that task's session. The server answers 409 `EXTRA_SESSION_REFUSED` (`sendOutcome: not_sent`) without starting or typing anything, and the CLI exits 36 (`ask --json` prints `{ worktreeId, instanceId, cliToolId, sent: false, refusal }` on stdout). Sends with `--contract`, `ask --headless`, sends with `--allow-extra-session`, and sends in a worktree with no open tasks work as before.
+
+The first refusal line is `Error [EXTRA_SESSION_REFUSED]: <reason>`. The reason names the task id, status, start time, its session, the alternative target (`--agent <tool> --instance <id>`) and `--allow-extra-session`. To send to that task's session, resend with the `--agent <tool> --instance <id>` named in the reason. Pass `--allow-extra-session` only when you really need to start a different stopped session (it is ignored with `ask --headless`). Lines from stages that already completed (such as `Relay registered:`) appear before the refusal line. The relay is withdrawn and the `--note` item is closed. Auto-Yes is turned off only when this send is known to have turned it on; otherwise (for example a send with only `--auto-yes`) it stays on and stderr gives the command that turns it off.
+
+A session started with `--allow-extra-session` that did not exist when the baseline was taken counts as an added session in an open task's env-clean, so that task's verification may fail.
+
+Limits:
+
+- A task left `running` after its work ends keeps refusing sends; the way out is `--allow-extra-session`
+- A previous worker's session is also allowed while that task is open
+- A task whose name cannot be made (unknown tool) or whose baseline file is missing (does not use env-clean, or was deleted after 30 days) is not a reason to refuse
+- Before the start is registered, or for a claude pane that failed its health check, the session may be read as not running and refused; nothing is typed
+- A different session that existed when the baseline was taken is refused when restarted after it stopped (env-clean does not count it as an addition); the way out is `--allow-extra-session`
+- While a task is `pending` (until its contract body has been sent), starting is not refused; later verification may fail
+- If a task is created during the start after the decision, the send cannot be refused; later verification may fail
+- Sending to the session of an earlier open task or a `pending` task is allowed, but verification of the current task may fail (env-clean ignores only the session of the task it verifies)
+- Starting from the web UI, an older CLI without the mark, or a script calling the API directly is not refused
+- Scripts such as `/multi-stage-issue-review`, `/multi-stage-design-review` and `/cause-analysis` can exit 36 in a worktree with an open contract task (fixing the scripts is a separate Issue)
 
 ### Guard on sends to Antigravity (Issue #4437)
 
@@ -993,6 +1015,7 @@ commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --he
 | `--async` | Do not wait: register a relay, print its ID and exit 0. The reply is delivered into `--reply-to`'s composer when the other turn ends |
 | `--reply-to <target>` | Where an `--async` reply goes: `<worktree-id>[@<instance-id\|alias>]`, or `self` (the session running the command; the default) |
 | `--allow-relay-chain` | Permit a relay opened while answering a relayed message (refused by default; chains stop at 3 hops). The next request after the reply to a relay you opened is not counted as a chain. But once the requesting session has received 10 replies to its own relays within the last 30 minutes, its next relay is refused with `RELAY_HOPS_EXCEEDED` (neither this flag nor a line typed by a person lifts it; it opens again once fewer than 10 replies remain within the last 30 minutes — later than 30 minutes after the oldest one if more than 10 are in the window. If it is urgent, ask with `send` without `--reply-to`) |
+| `--allow-extra-session` | Skip the refusal (exit 36) when sending to a stopped session other than an open contract task's session. Ignored with `--headless` ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)) |
 | `--token <token>` | Auth token |
 | `--headless` | antigravity only. Nothing is typed into a session: the CLI starts `agy -p` once in the worktree's directory (see "Headless ask" below) |
 | `--mode <mode>` | With `--headless` only. agy's `--mode` (`plan` / `accept-edits`; `auto` is not usable on this account: exit 2) |
@@ -1103,7 +1126,7 @@ The chat History does not show the id line.
 
 ### Exit codes
 
-`wait`'s exit codes, plus 11, 32, 33, 34 and 35 that `ask` adds.
+`wait`'s exit codes, plus 11, 32, 33, 34, 35 and 36 that `ask` adds.
 
 | Code | Meaning | Next action |
 |:----:|---------|-------------|
@@ -1117,6 +1140,7 @@ The chat History does not show the id line.
 | 33 | **TOOL POLICY DENIED**: the guard refused a send or an `--async` relay to antigravity; nothing was typed ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). `--json` has `sent: false` and `refusal`. A `--headless` 33 is not about the declaration (the headless exit codes above) | Do not resend; ask a person whether a declaration is needed (a `--headless` 33 is not lifted by a declaration: ask from a terminal or an AI session). `auto-yes --enable` refusals are also 33 |
 | 34 | **SEND TARGET CHANGED**: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (`sendOutcome: not_sent`; [When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) | Read the roster again, then ask again. `sendOutcome: unknown` is 99 (check the pane first) |
 | 35 | **HEADLESS BUSY** (`--headless` only). See the headless exit codes in [Headless ask](#headless-ask---headless-issue-4698) above | Follow the headless exit codes above |
+| 36 | **EXTRA_SESSION_REFUSED**: refused because the destination is a stopped session other than an open contract task's session (409 `EXTRA_SESSION_REFUSED`, `sendOutcome: not_sent`). Nothing was started or typed ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)). `ask --json` carries `sent: false` and `refusal` | Send again to that task's session with the `--agent <tool> --instance <id>` in the reason, or pass `--allow-extra-session` (`--headless` is not covered). A 409 without `sendOutcome: not_sent` is 99 |
 | 99 | Unexpected error | — |
 | 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so). With `--headless`, see the headless exit codes above (stderr tells before start from while running) | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** (`--headless` shows nothing in `capture`: follow the headless exit codes above) |
 
@@ -2977,6 +3001,7 @@ Failures included, on stdout (the same sentence goes to stderr). A failure with 
 | 2 | Bad arguments, a body that cannot be stored, an unknown or ambiguous role or repository, an instance not on the roster, a tool outside the feature |
 | 31 | A conflict; nothing changed or sent: `name_conflict`, `name_changed` (another rename landed during `edit --name`), `version_conflict` (`--if-version`), `role_in_use` (`rm` without `--force`), `instance_exists`, `roster_changed` (also from `instances add` / `remove` / `alias` without a role, when the roster keeps changing and cannot be saved). The exception: `remove --kill` stops the session and then saves, so the session may have been stopped even though the roster did not change |
 | 32 | The body was not typed: the role condition does not hold (`ROLE_CONDITION_UNMET`), or the start was refused because of its role (`ROLE_LAUNCH_REFUSED`, `SESSION_LAUNCH_ROLE_MISMATCH`). `send` / `ask` |
+| 36 | The body was not typed: `send` / `ask` tried to start a stopped session other than an open contract task's session (`EXTRA_SESSION_REFUSED`, `sendOutcome: not_sent`). Send to that task's session with `--agent <tool> --instance <id>`, or pass `--allow-extra-session` |
 | 99 | Anything else |
 
 ---
@@ -3859,6 +3884,7 @@ commandmate ls --token your-token
 | 33 | TOOL POLICY DENIED | Refused by the tool usage policy; nothing was typed (`send` / `ask` / `respond` and relay creation: `TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`, see [Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result. A `send` refused this way (with `--auto-yes` too) writes no `--register` instance, no `--role` setting and no `--contract` task either (the write itself is refused, Issue #4449), except that with `--reply-to`, if the target changes mid-send, the task (or the role setting or roster entry) may be written and then the relay refused (the task is marked `failed`; nothing typed; a known limitation, to be fixed in Issue #4466). A refused `auto-yes --enable` (Auto-Yes is not enabled; [`commandmate auto-yes`](#commandmate-auto-yes)) is also 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask`: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (409 `SEND_TARGET_CHANGED` with `sendOutcome: not_sent` only; `unknown` is 99). Read the roster again, then send it again ([When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) |
 | 35 | HEADLESS BUSY | `ask --headless` only. For its meaning and the next step, see the headless exit codes in [Headless ask](#headless-ask---headless-issue-4698) |
+| 36 | EXTRA_SESSION_REFUSED | `send` / `ask` tried to start a stopped session other than an open contract task's session; nothing was started or typed (`sendOutcome: not_sent`). Send to that task's session with `--agent <tool> --instance <id>`, or pass `--allow-extra-session` (`ask --headless` is not covered) |
 | 50–57 | MEM | Refusals of `mem` (50 disabled / 51 version_conflict / 52 target not found / 53 ambiguous / 54 duplicate_key / 55 not_owner, state_forbids / 56 limit_exceeded), and a prompt from `mem check --suggest` (57); see the exit codes of [commandmate mem](#commandmate-mem). `send --note` refused by mem ends in 50–56 too |
 | 99 | UNEXPECTED_ERROR | Unexpected error / resource not found |
 | 124 | TIMEOUT | Wait timeout exceeded (`ask --headless`: before agy was started or while it ran, [Headless ask](#headless-ask---headless-issue-4698)) |

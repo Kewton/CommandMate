@@ -27,7 +27,7 @@ import ts from 'typescript';
 import Database from 'better-sqlite3';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
-import { getActiveTask, getActiveTaskForInstance, getVerifiableTask, listTasks } from '@/lib/db/tasks-db';
+import { getActiveTask, getActiveTaskForInstance, getVerifiableTask, listTasks, listTasksForExtraSession } from '@/lib/db/tasks-db';
 import {
   getRunningVerificationRun,
   listVerificationRuns,
@@ -281,6 +281,7 @@ const SQL: Record<string, SqlTreatment> = {
   'src/lib/db/tasks-db.ts::listTasks::tasks': 'live-id',
   'src/lib/db/tasks-db.ts::getActiveTask::tasks': 'live-id',
   'src/lib/db/tasks-db.ts::getVerifiableTask::tasks': 'live-id',
+  'src/lib/db/tasks-db.ts::listTasksForExtraSession::tasks': 'live-id',
   'src/lib/db/tasks-db.ts::getActiveTaskForInstance::tasks': 'live-id',
   'src/lib/db/timer-db.ts::getTimersByWorktree::timer_messages': 'live-id',
   'src/lib/db/timer-db.ts::getTimerById::timer_messages': 'by-id',
@@ -496,6 +497,7 @@ const I5_READERS: Record<string, (db: Database.Database) => number> = {
   listTasks: (db) => listTasks(db, WT, 100).length,
   getActiveTask: (db) => (getActiveTask(db, WT) ? 1 : 0),
   getVerifiableTask: (db) => (getVerifiableTask(db, WT) ? 1 : 0),
+  listTasksForExtraSession: (db) => listTasksForExtraSession(db, WT).length,
   getActiveTaskForInstance: (db) => (getActiveTaskForInstance(db, WT, 'claude', 'claude') ? 1 : 0),
   listVerificationRuns: (db) => listVerificationRuns(db, WT, 100).length,
   getRunningVerificationRun: (db) => (getRunningVerificationRun(db, WT) ? 1 : 0),

@@ -253,3 +253,11 @@ precheck のうち全ファイルを走査するガードのテスト（`tests/u
 | Command Code の権限の既定が `ask`（launch-worker が exit 45） | 何も送っていない。利用者に `ask` 以外にしてもらって送り直す（docs/orchestrate/command-code.md） |
 | 契約エラー（send が exit 2） | 契約の全エラーが一度に出るので、`docs/design/task-contract.md` と突き合わせて修正し再送 |
 | `auto-yes --enable` が exit 33（stderr の 1 行目に `TOOL_POLICY_DENIED`） | 方針による拒否（`ToolPolicyExitCode.DENIED`。#4436）。申告の無いサーバーで antigravity の instance に Auto-Yes を入れようとした。Auto-Yes は入っておらず、何も打っていない。再実行しても同じなので繰り返さない。私たちの運用では antigravity に Auto-Yes を入れない（[team.md の「Antigravity の扱い」](./team.md#antigravity-の扱い)）。API キーまたは企業向けプランで使う人だけが、サーバーに `CM_ANTIGRAVITY_USAGE=api-key`（または `enterprise`）を設定して再起動する |
+
+## send / ask の exit 36
+
+契約のタスクが開いている作業木で、そのタスクのセッションではない止まったセッションを `send` / `ask` が起動しようとすると、何も起動せず、何も打たずに exit 36 で断られる（`Error [EXTRA_SESSION_REFUSED]: …`、409 `EXTRA_SESSION_REFUSED`・`sendOutcome: not_sent`）。断りの理由はタスクの id・状態・始めた日時・そのセッション・代わりの宛先（`--agent <道具> --instance <id>`）と `--allow-extra-session` を言う。`ask --headless` は `/send` を打たないので断られない（`--allow-extra-session` は無視される）。`sendOutcome: not_sent` でない 409 は 99。
+
+受けたら: 断りの理由に書かれたタスクのセッションへ `--agent <道具> --instance <id>` で送り直す。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付ける（`send` / `ask`。`ask --headless` は対象外）。`--contract` 付きの送信・`--allow-extra-session` 付きの送信・開いているタスクが無い作業木への送信は今までどおり通る。自動化では exit 36 を「送っていない・再送前に宛先を見直す」として扱う。
+
+`--allow-extra-session` を付けて起こしたセッションは、基準を取った時に無かった物なら、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得る。

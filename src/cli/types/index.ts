@@ -501,6 +501,8 @@ export interface SendOptions {
    * item closed by the relay. Never added to the message.
    */
   note?: string;
+  /** Issue #4863: allow starting a session that is not an open task's session in this worktree. */
+  allowExtraSession?: boolean;
 }
 
 /** task list command options [Issue #1545] */
@@ -754,6 +756,19 @@ export const HeadlessExitCode = {
   BUSY: 35,
 } as const;
 export type HeadlessExitCode = typeof HeadlessExitCode[keyof typeof HeadlessExitCode];
+
+/**
+ * What a CLI send / ask refused because an open contract task's session owns
+ * this worktree ends in (Issue #4863). 36 because 30-35 are taken and 40 / 41
+ * are the strict `respond`'s. Only with `sendOutcome: not_sent` (exit 36); any
+ * other answer stays {@link ExitCode.UNEXPECTED_ERROR}. --allow-extra-session
+ * starts a different session.
+ */
+export const ExtraSessionExitCode = {
+  /** The session was not started and nothing was typed; pass --allow-extra-session to start another session. */
+  REFUSED: 36,
+} as const;
+export type ExtraSessionExitCode = typeof ExtraSessionExitCode[keyof typeof ExtraSessionExitCode];
 
 /** Shared by every `roles` subcommand (Issue #4116). */
 export interface RolesOptions {
