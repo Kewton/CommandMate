@@ -300,6 +300,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 |-----------|------|-----------|
 | `--instance <id>` | **送り先の推奨指定方法**。インスタンスID（`<agent>` または `<agent>-<n>`、例: `codex` / `claude-2`）。未起動なら自動起動 | エージェントのプライマリインスタンス |
 | `--agent <id>` | roster に無いインスタンスをアドホック起動するときの補助（claude, codex, gemini, vibe-local, opencode, copilot, antigravity, command-code, opencode-v2） | roster の値・worktree既定 |
+| `--allow-extra-session` | 開いている契約タスクのセッションと別の、止まっているセッションを起動しようとしたときの拒否（exit 36）を避ける（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)） | - |
 | `--register` | `--instance` で指定したセッションをroster（エージェントインスタンス一覧）に登録 | - |
 | `--model <model>` | 使うモデル（copilot / antigravity / claude / opencode-v2 のみ）。**copilot** はセッション内で切り替える。**antigravity・claude・opencode-v2 は起動フラグ**なので、この send がセッションを起動するときだけ効き、稼働中のセッションに渡すと 400 になる（切り替えるにはセッションを止めてから送り直す）。claude の値は別名（`sonnet` / `opus` / `opus[1m]`）か完全な ID（`claude-sonnet-5`）。opencode-v2 の値は `<providerID>/<modelID>#<variant>`（例 `opencode-go/deepseek-v4.1-flash#max`。variant は必須。[下の注](#opencode-v2-の---model)）。送り先（`--instance` か `--agent`）の指定が必須 | ツールの既定 |
 | `--auto-yes` | 送信前にAuto-Yesを有効化。送信の後に適用するとき（`--model` で後回しになるツール、ロールや固定つきで既に有効なとき）の失敗は、本文を送った後なので警告と exit 0 です。本文は送り直さず、警告のコマンドで有効化だけをやり直します。送信前の失敗はエラーで未送信です（Issue #4159） | - |
@@ -315,6 +316,25 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 > **待つ相手は worktree の既定エージェント**になり、Codex 用に切った worktree で黙って
 > Claude Code の完了を待つことになります。`--instance` は 5 コマンド全てが受け付けるため、
 > ワークフロー全体を同じフラグで書けます。
+
+### 契約タスクのセッションと別のセッションを起動しない（Issue #4863）
+
+作業木に env-clean の基準を持つ契約タスクが開いている（`running` / `waiting_input` / `verifying` / `failed` / `not_started`）とき、そのタスクのセッション以外の、動いていないセッションを `send` / `ask` で起こそうとすると、サーバーは起動も打鍵もせずに 409 `EXTRA_SESSION_REFUSED`（`sendOutcome: not_sent`）で断り、CLI は exit 36 で終わります（`ask --json` は `{ worktreeId, instanceId, cliToolId, sent: false, refusal }` を stdout に出します）。`--contract` 付きの送信、`ask --headless`、`--allow-extra-session` 付きの送信、開いているタスクが無い作業木への送信は今までどおり通ります。
+
+断りの最初の行は `Error [EXTRA_SESSION_REFUSED]: <理由>` です。理由はタスクの ID・状態・始めた日時・そのセッション名と、代わりの宛先（`--instance <id>`）・`--allow-extra-session` を名指しします。そのタスクのセッションへ送るには、理由に書かれた `--instance <id>` で送り直してください。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付けます（`ask --headless` では無視されます）。断りの前に済んだ段の行（`Relay registered:` など）は先に出ます。relay は取り下げ、`--note` の項目は閉じます。Auto-Yes は、この送信が入れたと確かめられた時だけ切り、確かめられない時（`--auto-yes` だけの送信など）は入ったままにして、切る命令を stderr に出します。
+
+限界:
+
+- 終わっても `running` のまま残ったタスクがあると断られ続けます。逃げ道は `--allow-extra-session` です
+- 前のワーカーのセッションも、そのタスクが開いている間は許す側に入ります
+- 名前を作れないタスク（知らない道具）と、基準のファイルが無いタスク（env-clean を使わない・30 日で消えた）は断る理由になりません
+- 起動の登録が済む前の短い間や、健康の確かめに落ちた claude の pane は「動いていない」と読まれ、断られ得ます（何も打っていません）
+- 基準を取った時に在った別のセッションでも、止まった後の起動し直しは断ります（env-clean は増えたと数えない）。逃げ道は `--allow-extra-session` です
+- タスクが `pending` の間（契約の本文を送り終えるまで）の起動は断りません。後の検証は落ち得ます
+- 判定の後、起動の途中でタスクが作られた時は断れません。後の検証は落ち得ます
+- 前の開いているタスクや `pending` のタスクのセッションへの送信は通りますが、今のタスクの検証は落ち得ます（env-clean が見逃すのは、検証するタスク 1 つのセッションだけ）
+- 画面・印の無い古い CLI・API を直に打つ script からの起動は断りません
+- `/multi-stage-issue-review`・`/multi-stage-design-review` の台本は、契約のタスクが開いている作業木では exit 36 になり得ます（台本の直しは別の Issue）
 
 ### Antigravity への送信の柵（Issue #4437）
 
@@ -1190,6 +1210,7 @@ commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> -
 | `--async` | 待たない。relay を登録して relay ID を出し、exit 0。返答は相手のターンが終わったとき `--reply-to` の入力欄へ届く |
 | `--reply-to <target>` | `--async` の返答の届け先: `<worktree-id>[@<instance-id\|alias>]`、または `self`（このコマンドを実行しているセッション。既定） |
 | `--allow-relay-chain` | relay された依頼に答える途中で開く relay を許可（既定は拒否。連鎖は 3 ホップで止まる）。自分が開いた relay の返事を受けた後の次の依頼は連鎖に数えない。ただし依頼元のセッションが直近 30 分に受け取った自分の relay の返事が 10 本に届くと、次の relay は `RELAY_HOPS_EXCEEDED` で断られる（この旗や人の 1 行では解けない。直近 30 分の返事が 10 本未満に減ると開ける（窓の中が 10 本を超えていれば、最も古い返事から 30 分よりさらに後）。急ぐときは `--reply-to` を付けない `send` で頼む） |
+| `--allow-extra-session` | 開いている契約タスクのセッションと別の、止まっているセッションへ送るときの拒否（exit 36）を避ける。`--headless` のときは無視する（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)） |
 | `--token <token>` | 認証トークン |
 | `--headless` | antigravity だけ。セッションへ打たず、CLI が worktree のディレクトリで `agy -p` を 1 回起こす（下の「headless の ask」） |
 | `--mode <mode>` | `--headless` と一緒にだけ。agy の `--mode`（`plan` / `accept-edits`。`auto` はこのアカウントで使えないため exit 2） |
@@ -1300,7 +1321,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 
 ### 終了コード
 
-`wait` の終了コードに、`ask` 固有の 11・32・33・34・35 が加わります。
+`wait` の終了コードに、`ask` 固有の 11・32・33・34・35・36 が加わります。
 
 | コード | 意味 | 次のアクション |
 |:------:|------|---------------|
@@ -1314,6 +1335,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う（`--headless` の 33 は申告では外れない。端末か AI のセッションから頼む）。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
 | 35 | **HEADLESS BUSY**（`--headless` だけ）。意味は上の [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード | 上の headless の終了コードに従う |
+| 36 | **EXTRA_SESSION_REFUSED**: 開いている契約タスクのセッションと別の、止まっているセッションへ送ろうとして断られた（409 `EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。何も起動せず、何も打っていない（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)）。`ask --json` は `sent: false` と `refusal` | そのタスクのセッションへ理由の `--instance <id>` で送り直すか、`--allow-extra-session` を付けて送り直す（`--headless` は対象外）。`sendOutcome` が `not_sent` でない 409 は 99 |
 | 99 | 予期しないエラー | — |
 | 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない**（`--headless` は `capture` で見えない。上の headless の終了コードに従う） |
 
@@ -3837,6 +3859,7 @@ commandmate roles default codex --repo . --role reviewer
 | 2 | 引数の誤り、保存できない本文、未知または曖昧なロール・リポジトリ、roster に無いインスタンス、対象外のツール |
 | 31 | 競合（何も変更・送信していない）: `name_conflict`、`name_changed`（`edit --name` の間に別の改名が入った）、`version_conflict`（`--if-version`）、`role_in_use`（`--force` なしの `rm`）、`instance_exists`、`roster_changed`（ロールを付けない `instances add` / `remove` / `alias` でも、名簿が変わり続けて保存できないと出ます）。例外: `remove --kill` は停止の後に保存するので、名簿は変わっていなくてもセッションは停止済みのことがあります |
 | 32 | 本文を入力していない: ロールの条件を満たさない（`ROLE_CONDITION_UNMET`）、ロールのために起動を拒否（`ROLE_LAUNCH_REFUSED`、`SESSION_LAUNCH_ROLE_MISMATCH`）。`send` / `ask` |
+| 36 | 本文を入力していない: 開いている契約タスクのセッションと別の、止まっているセッションへ `send` / `ask` で送ろうとした（`EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。そのタスクのセッションへ `--instance` で送るか、`--allow-extra-session` を付ける |
 | 99 | 予期しないエラー |
 
 ---
@@ -4874,6 +4897,7 @@ commandmate ls --token your-token
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
 | 35 | HEADLESS BUSY | `ask --headless` だけ。意味と次の手は [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード |
+| 36 | EXTRA_SESSION_REFUSED | 開いている契約タスクのセッションと別の、止まっているセッションを `send` / `ask` が起動しようとした。何も起動せず、何も打っていない（`sendOutcome: not_sent`）。そのタスクのセッションへ `--instance` で送るか、`--allow-extra-session` を付ける（`ask --headless` は対象外） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト（`ask --headless` は agy を起こす前か実行中か、[headless の ask](#headless-の-ask--headlessissue-4698)） |

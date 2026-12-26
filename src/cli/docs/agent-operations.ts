@@ -124,6 +124,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     --allow-relay-chain    Permit --reply-to while answering a message that itself
                            arrived over a relay. Refused by default (exit 2); chains
                            still stop at 3 hops.
+    --allow-extra-session  Allow starting a stopped session that is not an open contract
+                           task's session in this worktree (skips the extra-session
+                           refusal, exit 36).
 
   Refused while the agent is waiting on a prompt (exit 2). Keystrokes sent to
   an open dialog never reach the agent -- they pile up in the dialog's own
@@ -219,6 +222,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           is typed into --reply-to's composer when the turn ends.
     --reply-to <target>   <worktree-id>[@<instance-id|alias>], or 'self' (default)
     --allow-relay-chain   Permit a relay opened while answering a relayed message
+    --allow-extra-session Skip the extra-session refusal (exit 36) when sending to
+                          a stopped session other than an open contract task's
+                          session. Ignored with --headless.
     --headless            agy (an antigravity instance) only, Issue #4698: nothing is
                           typed into tmux; the CLI runs the official 'agy -p' once in
                           the worktree's directory. The one way an AI agent may ask agy
@@ -260,6 +266,11 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                         the message was not delivered (409 SEND_TARGET_CHANGED with
                         sendOutcome=not_sent only). Read the roster again, then ask again.
                         sendOutcome=unknown is 99: check the pane before asking again
+    36  EXTRA_SESSION_REFUSED  a stopped session other than an open contract task's
+                        session was refused (409 EXTRA_SESSION_REFUSED with
+                        sendOutcome=not_sent); nothing was started or typed. Send to
+                        that task's session with --instance <id>, or pass
+                        --allow-extra-session
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply of an ask typed into tmux (not --headless) is read by the ask's own id
   (Issue #4344): printed only when the server ties it to this ask
@@ -806,6 +817,10 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
   35  HEADLESS BUSY    - ask --headless: see Headless exit codes above (Issue #4698)
+  36  EXTRA_SESSION_REFUSED - A stopped session other than an open contract task's session was refused
+                         (send, ask: 409 EXTRA_SESSION_REFUSED with sendOutcome=not_sent); nothing started or
+                         typed. Send to that task's session with --instance <id>, or pass --allow-extra-session
+                         (ask --headless ignores it)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 
