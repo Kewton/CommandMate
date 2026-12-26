@@ -829,8 +829,9 @@ export function expectedLimitObservation(row: Record<string, unknown>): LimitObs
  *    row, and reads the root's messages once;
  *  - `child-parent-unreadable`: the root session cannot be read; nothing is
  *    written or delivered, and the recovery's four attempts (one plus three
- *    retries) log four `opencode-v2-history-unavailable` warnings followed by
- *    one `opencode-v2-history-recovery-failed`.
+ *    retries) log four `opencode-v2-history-unavailable` warnings, all with
+ *    reason `parent-unreadable` (the mark that it walked from the child to the
+ *    root), followed by one `opencode-v2-history-recovery-failed`.
  */
 export const SUBSCRIPTION_LASTS = ['root', 'child', 'child-parent-unreadable'] as const;
 export type SubscriptionLast = (typeof SUBSCRIPTION_LASTS)[number];
@@ -851,6 +852,8 @@ export interface SubscriptionObservation {
   readonly rootMessageReads: number;
   /** Names of warnings starting with `opencode-v2-history-`, in order. */
   readonly historyWarns: readonly string[];
+  /** The `reason` argument of each `opencode-v2-history-unavailable` warning, in order. */
+  readonly unavailableReasons: readonly string[];
   /** Names of the error logs, in order. */
   readonly errors: readonly string[];
 }
@@ -874,6 +877,12 @@ export function expectedSubscriptionObservation(
         'opencode-v2-history-unavailable',
         'opencode-v2-history-recovery-failed',
       ],
+      unavailableReasons: [
+        'parent-unreadable',
+        'parent-unreadable',
+        'parent-unreadable',
+        'parent-unreadable',
+      ],
       errors: [],
     };
   }
@@ -885,6 +894,7 @@ export function expectedSubscriptionObservation(
     connections: 2,
     rootMessageReads: 1,
     historyWarns: [],
+    unavailableReasons: [],
     errors: [],
   };
 }

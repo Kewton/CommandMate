@@ -105,6 +105,9 @@ import {
   type SubscriptionObservation,
 } from './opencode-v2-relay-4208.oracle';
 
+// Real sockets and a 500 ms reconnect backoff: room for a loaded machine.
+vi.setConfig({ testTimeout: 15_000 });
+
 let db: Database.Database;
 const sendUserMessage = vi.fn();
 const findRelayHoldReason = vi.fn();
@@ -502,13 +505,14 @@ async function settle(): Promise<void> {
   }
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boolean> {
+async function waitFor(what: string, predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
-    if (Date.now() > deadline) return false;
+    if (Date.now() > deadline) {
+      throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    }
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
   }
-  return true;
 }
 
 async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -523,6 +527,16 @@ async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | nul
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function readUnavailableReasons(): string[] {
+  return mockLogger.warn.mock.calls
+    .filter(([event]) => String(event) === 'opencode-v2-history-unavailable')
+    .map(([, data]) => {
+      if (typeof data !== 'object' || data === null) return '';
+      const reason = (data as { reason?: unknown }).reason;
+      return typeof reason === 'string' ? reason : '';
+    });
 }
 
 let dir = '';
@@ -1102,7 +1116,7 @@ async function runScene(row: Record<string, unknown>): Promise<SceneObservation>
     } else {
       const pending = invokeHistoryPath(path, readTarget, readPort, readSession);
       const answer =
-        scene === 'notify-never-settles' ? await withDeadline(pending, 1_500) : await pending;
+        scene === 'notify-never-settles' ? await withDeadline(pending, 5_000) : await pending;
       if (path === 'sync') syncAnswer = answer as number | null;
       else recoveryAnswer = answer as RecoveryAnswer | null;
       await settle();
@@ -1372,13 +1386,6 @@ async function runSessionScene(row: Record<string, unknown>): Promise<SessionObs
     scene === 'parent-cycle' ||
     scene === 'root-unreadable-twice' ||
     scene === 'root-unreadable-once';
-  const unavailableReasons = mockLogger.warn.mock.calls
-    .filter(([event]) => String(event) === 'opencode-v2-history-unavailable')
-    .map(([, data]) => {
-      if (typeof data !== 'object' || data === null) return '';
-      const reason = (data as { reason?: unknown }).reason;
-      return typeof reason === 'string' ? reason : '';
-    });
   return {
     delivered: sendUserMessage.mock.calls.map((call) =>
       String((call[1] as { content: string }).content)
@@ -1387,7 +1394,7 @@ async function runSessionScene(row: Record<string, unknown>): Promise<SessionObs
     notified: relayWatch.calls.length,
     modelNotices: modelChanges.length,
     warns: mockLogger.warn.mock.calls.map(([event]) => String(event)),
-    unavailableReasons,
+    unavailableReasons: readUnavailableReasons(),
     errors: mockLogger.error.mock.calls.map(([event]) => String(event)),
     answers,
     sessionsRead: scene === 'long-parent-chain' ? null : sessionsRead,
@@ -1439,6 +1446,7 @@ function sendSubscriptionFrame(stream: ServerResponse, frame: Record<string, unk
 async function runSubscriptionScene(
   row: Record<string, unknown>
 ): Promise<SubscriptionObservation> {
+  const startedAt = Date.now();
   const last = row.last as SubscriptionLast;
   createBoundRequest({
     label: 'A',
@@ -1477,27 +1485,26 @@ async function runSubscriptionScene(
     },
     (raw) => opencodeV2AgentEventSource.normalizeEvent(raw)
   );
-  if (await waitFor(() => primary.streams.length >= 1)) {
-    const stream = primary.streams[0];
+  await waitFor('the first event stream', () => primary.streams.length >= 1);
+  const stream = primary.streams[0];
+  sendSubscriptionFrame(stream, {
+    id: 'evt_4208sub_root_started',
+    type: 'session.execution.started',
+    data: { sessionID: SESSION },
+  });
+  if (last !== 'root') {
     sendSubscriptionFrame(stream, {
-      id: 'evt_4208sub_root_started',
+      id: 'evt_4208sub_child_started',
       type: 'session.execution.started',
-      data: { sessionID: SESSION },
+      data: { sessionID: SESSION_CHILD },
     });
-    if (last !== 'root') {
-      sendSubscriptionFrame(stream, {
-        id: 'evt_4208sub_child_started',
-        type: 'session.execution.started',
-        data: { sessionID: SESSION_CHILD },
-      });
-      sendSubscriptionFrame(stream, {
-        id: 'evt_4208sub_child_succeeded',
-        type: 'session.execution.succeeded',
-        data: { sessionID: SESSION_CHILD },
-      });
-    }
-    await waitFor(() => events >= (last === 'root' ? 1 : 3));
+    sendSubscriptionFrame(stream, {
+      id: 'evt_4208sub_child_succeeded',
+      type: 'session.execution.succeeded',
+      data: { sessionID: SESSION_CHILD },
+    });
   }
+  await waitFor('the frames sent before the drop', () => events >= (last === 'root' ? 1 : 3));
 
   configureSession(
     conversations,
@@ -1507,9 +1514,10 @@ async function runSubscriptionScene(
       ? { sessionStatuses: Array.from({ length: 100 }, () => 500) }
       : {}
   );
-  if (primary.streams.length > 0) primary.streams[0].end();
+  primary.streams[0].end();
 
-  const deadline = Date.now() + 3_000;
+  // Do not throw here: on timeout return the current values so the row fails by value.
+  const deadline = Math.min(Date.now() + 8_000, startedAt + 13_000);
   while (
     Date.now() < deadline &&
     sendUserMessage.mock.calls.length === 0 &&
@@ -1534,6 +1542,7 @@ async function runSubscriptionScene(
     historyWarns: mockLogger.warn.mock.calls
       .map(([event]) => String(event))
       .filter((name) => name.startsWith('opencode-v2-history-')),
+    unavailableReasons: readUnavailableReasons(),
     errors: mockLogger.error.mock.calls.map(([event]) => String(event)),
   };
 }

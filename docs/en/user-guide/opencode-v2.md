@@ -124,7 +124,7 @@ Both can be installed and used side by side. The installation details are in the
   from the screen. In the cases below the reply appears neither in History nor in the chat view; it can be read
   **only on the terminal screen** (the PC and phone terminal, `commandmate capture`).
   - Started with `--standalone` (there is no private server to subscribe to)
-  - A sub-agent's (child session's) reply: only the reply of the session that called it is recorded (Issue #4208)
+  - A sub-agent's (child session's) reply: only the top-level session's reply is recorded (Issue #4208)
   - The subscription ended on its own (the password file is gone, or the port now belongs to something else)
   - Turns that ended while CommandMate was restarting. After a restart only the ordinary re-read at the end of the
     next turn runs, and it stops at the page holding the newest question, so a turn on an earlier page may not be
