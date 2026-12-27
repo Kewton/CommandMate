@@ -840,6 +840,8 @@ class TestWorld {
   presses: CtrlCPress[] = [];
   pressTimes: number[] = [];
   stopCallTimes: number[] = [];
+  /** The PID on record each time stop() was called: the server it was asked to stop. */
+  stopTargets: Array<number | null> = [];
   stopsFinished = 0;
   /** Replaces the answer of stop(); the real cleanup still runs. */
   stopAnswer: boolean | null = null;
@@ -847,6 +849,7 @@ class TestWorld {
   providerFailure: string | null = null;
   ingressPortFailure: string | null = null;
   otherRunning = false;
+  otherPort = FAKE_PORT;
   /** Every token and pairing code made during the run, in plaintext. */
   secrets: string[] = [];
 
@@ -961,12 +964,24 @@ class TestWorld {
     });
   }
 
-  /** Another terminal stopped our server and started its own on the same port. */
-  replaceWithOtherServer(): void {
+  /** Another terminal stopped our server and started its own, on the same port by default. */
+  replaceWithOtherServer(port: number = this.mainPort): void {
     this.stoppedBySignal = true;
     this.otherRunning = true;
+    this.otherPort = port;
     this.identityOk = false;
-    this.writeStateFile(OTHER_PID, { port: this.mainPort, bind: '127.0.0.1', auth: false });
+    this.writeStateFile(OTHER_PID, { port, bind: '127.0.0.1', auth: false });
+  }
+
+  /** Another terminal ran `stop`: our server is gone, and so is its record. */
+  stopFromOtherTerminal(): void {
+    this.stoppedBySignal = true;
+    unlinkSync(this.mainPidFile);
+  }
+
+  recordedPid(): number | null {
+    if (!existsSync(this.mainPidFile)) return null;
+    return parseInt(readFileSync(this.mainPidFile, 'utf8'), 10);
   }
 
   /** Hold the caller at `point` until the fake clock reaches the answer time. */
@@ -1046,7 +1061,8 @@ class TestWorld {
   }
 
   mainListeningAt(time: number): boolean {
-    if (this.existingListener || this.otherRunning) return true;
+    if (this.existingListener) return true;
+    if (this.otherRunning && this.otherPort === this.mainPort) return true;
     if (this.generation === 0) return this.oldListening;
     if (!this.scene.otherProcess && !this.childAliveAt(time)) return false;
     if (this.stoppedBySignal) return false;
@@ -1431,6 +1447,7 @@ beforeEach(() => {
     if (!world) return ORIGINAL_DAEMON_STOP.call(this, force);
     world.stopCalls += 1;
     world.stopCallTimes.push(Date.now());
+    world.stopTargets.push(world.recordedPid());
     const stop = async (): Promise<boolean> => {
       const stopped = await ORIGINAL_DAEMON_STOP.call(this, force);
       world.stopsFinished += 1;
@@ -3113,5 +3130,262 @@ describe('remote: Issue #5002', () => {
       end,
       refusingLines: countContaining(world, 'Refusing to publish'),
     }).toStrictEqual({ end: unpublishedEnd(3, 1), refusingLines: 1 });
+  });
+
+  /** Every line of one stream, in order. Nothing in these scenes varies from run to run. */
+  const shownLines = (world: TestWorld, stream: ConsoleEvent['stream']): string[] =>
+    linesFromEvents(
+      world.consoleEvents.filter((event) => event.stream === stream),
+      world
+    );
+
+  it('開く前に終わった時に出る行の全体と順', async () => {
+    const world = freshWorld('exits-before-open');
+    const end = await observeRemote(world);
+    expect({
+      exitCode: end.exitCode,
+      stdout: shownLines(world, 'stdout'),
+      stderr: shownLines(world, 'stderr'),
+    }).toStrictEqual({
+      exitCode: 3,
+      stdout: [
+        '[✓] Provider: tailscale-serve',
+        '[INFO] Starting the CommandMate server...',
+        '[INFO] Starting Main server in background...',
+        '[INFO] Starting server at http://127.0.0.1:39471',
+        '[INFO] Server log: /fake-commandmate/logs/server.log',
+        '[INFO] Last lines of /fake-commandmate/logs/server.log:',
+        '[INFO] FAKE_LOG_REASON: server exited during startup (Issue #5002)',
+      ],
+      stderr: ['[ERROR] Main server failed to start (PID: 42001).'],
+    });
+  });
+
+  it('ずっと開かない時に出る行の全体と順', async () => {
+    const world = freshWorld('stays-alive');
+    const end = await observeRemote(world);
+    const notice =
+      '[INFO] Main server is still starting (PID: 42001). Server log: /fake-commandmate/logs/server.log. ' +
+      'Press Ctrl+C to cancel; the server will be stopped and nothing will be published.';
+    expect({
+      exitCode: end.exitCode,
+      stdout: shownLines(world, 'stdout'),
+      stderr: shownLines(world, 'stderr'),
+    }).toStrictEqual({
+      exitCode: 3,
+      stdout: [
+        '[✓] Provider: tailscale-serve',
+        '[INFO] Starting the CommandMate server...',
+        '[INFO] Starting Main server in background...',
+        '[INFO] Starting server at http://127.0.0.1:39471',
+        '[INFO] Server log: /fake-commandmate/logs/server.log',
+        // At 10, 70, 130, 190 and 250 seconds; the wait ends at 300.
+        notice,
+        notice,
+        notice,
+        notice,
+        notice,
+      ],
+      stderr: ['[ERROR] The server did not start listening in time.'],
+    });
+  });
+
+  const REFUSED_CASES: ReadonlyArray<{
+    label: string;
+    auth: boolean;
+    options: Parameters<typeof runRemoteUp>[0];
+  }> = [
+    {
+      label: '認証つきのサーバーが稼働中',
+      auth: true,
+      options: { provider: 'tailscale', yes: true },
+    },
+    {
+      label: '認証なしのサーバーが稼働中で、非対話で --yes が無い',
+      auth: false,
+      options: { provider: 'tailscale' },
+    },
+  ];
+
+  for (const refused of REFUSED_CASES) {
+    it(`${refused.label}時は 2 で断り、そのサーバーにも前の remote の合言葉のファイルにも触らない`, async () => {
+      const world = freshWorld('opens-now');
+      world.interactive = false;
+      world.startOldServer({ listening: true, auth: refused.auth });
+      writeFileSync(world.pairingPath, STALE_PAIRING, { mode: 0o600 });
+      const end = await observeRemote(world, refused.options);
+      expect({
+        end,
+        spawned: world.generation,
+        fileBody: existsSync(world.pairingPath) ? readFileSync(world.pairingPath, 'utf8') : null,
+        oldServerRunning: world.oldRunning,
+        recordedPid: world.recordedPid(),
+      }).toStrictEqual({
+        end: { ...unpublishedEnd(2, 0), pairingFileLeft: true },
+        spawned: 0,
+        fileBody: STALE_PAIRING,
+        oldServerRunning: true,
+        recordedPid: OLD_PID,
+      });
+    });
+  }
+
+  const AFTER_RESTART_CASES: ReadonlyArray<{
+    label: string;
+    scene: StartScene;
+    cancelled: boolean;
+  }> = [
+    { label: '待つ間に Ctrl+C を押した', scene: 'stays-alive', cancelled: true },
+    { label: '開く前に終わった', scene: 'exits-before-open', cancelled: false },
+  ];
+
+  for (const restart of AFTER_RESTART_CASES) {
+    it(`認証なしのサーバーを止めて起こし直した後に${restart.label}時は、自分の物も片付け、前のサーバーは戻らない`, async () => {
+      const world = freshWorld(restart.scene);
+      world.startOldServer({ listening: true, auth: false });
+      if (restart.cancelled) {
+        world.afterSpawn.push({ ms: 5_500, run: () => world.pressCtrlC() });
+      }
+      const end = await observeRemote(world);
+      expect({
+        end,
+        spawned: world.generation,
+        stopTargets: world.stopTargets,
+        oldServerRunning: world.oldRunning,
+        startedServerRunning: world.childAliveAt(world.finishTime),
+        recordedPid: world.recordedPid(),
+        cancelLines: countExact(world, CANCEL_LINE),
+      }).toStrictEqual({
+        end: unpublishedEnd(3, 2),
+        spawned: 1,
+        stopTargets: [OLD_PID, FAKE_PID],
+        oldServerRunning: false,
+        startedServerRunning: false,
+        recordedPid: null,
+        cancelLines: restart.cancelled ? 1 : 0,
+      });
+    });
+  }
+
+  it('Ctrl+C の後に、起こした後の生存の確かめが例外を投げた時も、公開せず、サーバーを 1 回止めて 99', async () => {
+    const world = freshWorld('opens-now');
+    const originalIsRunning = DaemonManager.prototype.isRunning;
+    const order: string[] = [];
+    vi.spyOn(DaemonManager.prototype, 'isRunning').mockImplementation(function (
+      this: DaemonManager
+    ): Promise<boolean> {
+      if (world.generation > 0 && order.length === 0) {
+        world.pressCtrlC();
+        order.push(`Ctrl+C: ${world.presses[0]?.handler}`);
+        order.push('例外');
+        return Promise.reject(new Error('LIVENESS_CHECK_FAILED_5002'));
+      }
+      return originalIsRunning.call(this);
+    });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      order,
+      presses: world.presses.length,
+      startResult: world.startCalls[0]?.result ?? null,
+      cancelLines: countExact(world, CANCEL_LINE),
+    }).toStrictEqual({
+      end: unpublishedEnd(99, 1),
+      order: ['Ctrl+C: called', '例外'],
+      presses: 1,
+      startResult: { ok: false, exitCode: 99, pid: FAKE_PID },
+      cancelLines: 1,
+    });
+  });
+
+  const FAILURE_LOG_CASES: ReadonlyArray<{
+    label: string;
+    arrange: (world: TestWorld) => void;
+    details: string;
+  }> = [
+    {
+      label: '身元が合わない',
+      arrange: (world) => {
+        world.identityOk = false;
+      },
+      details: 'up: listener identity not verified, nothing published (tailscale-serve)',
+    },
+    {
+      label: 'Provider の起動が失敗した',
+      arrange: (world) => {
+        world.providerFailure = 'PROVIDER_START_FAILED_5002';
+      },
+      details: 'up: provider start failed (tailscale-serve)',
+    },
+  ];
+
+  for (const failure of FAILURE_LOG_CASES) {
+    it(`${failure.label}時の remote の安全の記録は failure が 1 つだけで、平文の合言葉が無い`, async () => {
+      const world = freshWorld('opens-now');
+      failure.arrange(world);
+      const end = await observeRemote(world);
+      const logged = JSON.stringify(world.securityEvents);
+      expect({
+        exitCode: end.exitCode,
+        remoteEvents: world.securityEvents
+          .filter((event) => event.command === 'remote')
+          .map((event) => ({ ...event, timestamp: '<TIME>' })),
+        secretsMade: world.secrets.length > 0,
+        secretsLogged: world.secrets.filter((secret) => logged.includes(secret)).length,
+      }).toStrictEqual({
+        exitCode: 3,
+        remoteEvents: [
+          {
+            timestamp: '<TIME>',
+            command: 'remote',
+            action: 'failure',
+            details: failure.details,
+          },
+        ],
+        secretsMade: true,
+        secretsLogged: 0,
+      });
+    });
+  }
+
+  it('待つ間に別の端末が別の口でサーバーを起こし直していたら、公開せず、そのサーバーを止めない', async () => {
+    const world = freshWorld('stays-alive');
+    world.afterSpawn.push({
+      ms: 20_000,
+      run: () => world.replaceWithOtherServer(FAKE_PORT + 1),
+    });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      otherStillRunning: world.otherRunning,
+      recordedPid: world.recordedPid(),
+      leftAloneLines: countExact(
+        world,
+        '[WARN] Another CommandMate server (PID: 43001) is running now, so it was left alone.'
+      ),
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 0),
+      otherStillRunning: true,
+      recordedPid: OTHER_PID,
+      leftAloneLines: 1,
+    });
+  });
+
+  it('待つ間に別の端末がサーバーを止めていたら、公開せず、止まった事を確かめられないと 1 行出して 3', async () => {
+    const world = freshWorld('stays-alive');
+    world.afterSpawn.push({ ms: 20_000, run: () => world.stopFromOtherTerminal() });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      stopTargets: world.stopTargets,
+      couldNotConfirmLines: countExact(
+        world,
+        '[WARN] Could not confirm that the server that was just started has stopped. Check with "commandmate status".'
+      ),
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 1),
+      stopTargets: [null],
+      couldNotConfirmLines: 1,
+    });
   });
 });

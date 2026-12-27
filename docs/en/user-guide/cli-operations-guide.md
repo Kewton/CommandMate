@@ -3575,7 +3575,14 @@ Between starting the server and publishing it, `up` works like this:
 - **When it publishes**: it waits up to 5 minutes for the server to start listening. It publishes only once the server is listening, is alive, and has been verified to be the one it started
 - **When the server does not open**: if the server exits before listening, it prints the reason from the log and exits 3. If the server is still not listening after 5 minutes, it stops the server and exits 3. Nothing is published in either case
 - **Ctrl+C before publishing starts**: nothing is published, the server it started is stopped, and it exits 3. The cleanup takes up to about 16 seconds; pressing Ctrl+C again meanwhile does not interrupt it
-- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. Check with `commandmate status` and stop it with `commandmate stop`
+- **If it stopped a server running without authentication in order to restart it**: cancelling or failing after that does not bring the earlier server back (you end up with nothing running). Start it again if you need it
+- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. Besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. **Do not run `commandmate start` without authentication while the outward door is still open** (on the same port, a server without authentication would be reachable from outside). Clean up in this order
+  1. Run `commandmate remote status` to see whether a session is recorded
+  2. If one is recorded, close it with `commandmate remote stop`. The record may be from an earlier run, so still check for leftovers with step 3
+  3. If none is recorded, `commandmate remote stop` cleans up nothing. Check the provider you used
+     - **Cloudflare**: look up the number in `~/.commandmate/cloudflared.pid` with `ps -ww -p <number> -o command=`. Only if it is still `cloudflared` and its `--pidfile` points at this file, stop that one process and nothing else. If it is a different process, the number is stale: do not stop it. The tunnel can still be open when the file is missing or the number is stale, so check with `ps -axww -o pid=,command=` whether a `cloudflared` with the same `--pidfile` is running
+     - **Tailscale**: check with `tailscale serve status`. What CommandMate creates is the path `/` on HTTPS port 443, pointing at `http://127.0.0.1:<port>`. Remove only what you created, and always name its path
+  4. Check the server with `commandmate status` and stop it with `commandmate stop`
 - **If you restarted the server from another terminal**: a server started from another terminal during the wait is not stopped by the cleanup
 
 #### Options
@@ -3694,6 +3701,8 @@ Server:          stopped
 #### Expiry closes the outward door only
 
 Running `commandmate remote status` after `--expires` (`8h` by default) has elapsed closes the provider session there and then. **The CommandMate server is not stopped** — stopping it would take your local use of the machine down with it. `up` starts the server as a daemon and returns, so no long-running process is left behind and the expiry is evaluated when `status` runs.
+
+The authentication expiry is counted from when the server starts, while the expiry shown on screen and by `remote status` is counted from after publishing. If the server is slow to start, authentication ends up to about 5 minutes before the expiry shown.
 
 #### remote stop does not guess
 
