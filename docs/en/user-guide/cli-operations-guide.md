@@ -619,7 +619,7 @@ finished, `wait` does not report completion then: it **holds that `stop` for up 
   opens a new turn (the `stop` of that turn completes the wait), when the next `stop` arrives, when the session or
   the agent's process ends, or at the 30-minute limit below
 - In these two cases `wait` can still report completion while the background work is running:
-  - A `wait` started after the permission prompt came up, one started again after an exit 10 or 124 included. It does not
+  - A `wait` started after the permission prompt came up, one started again after an exit 10 or 124 included. It may not
     know of the background work. When a `wait` started again could not know, both exit 10 and exit 124 print one line on
     stderr, `Note: ... background work was still running ...` (not once 30 minutes have passed since the `stop`; the JSON
     on stdout does not change). To avoid this, wait with `--on-prompt human` from the start and answer the prompt from

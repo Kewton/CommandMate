@@ -1346,7 +1346,7 @@ A turn the agent will resume by itself (Issue #2614):
 
   A permission prompt in between does not end the hold either (Issue #4879).
   But a wait started after that prompt came up, one started again after an
-  exit 10 or 124 included, does not know of the background work and can report
+  exit 10 or 124 included, may not know of the background work and can report
   completion too early. A Note: line on stderr says so with an exit 10 or 124
   when a wait started again could not know (not past the 1800 s below).
   Answering the agent's question (AskUserQuestion) opens a new turn and so ends
