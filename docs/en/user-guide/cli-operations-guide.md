@@ -3570,6 +3570,14 @@ commandmate remote --auth remote-only           # authenticate the provider rout
 commandmate remote status --json                # machine-readable output
 ```
 
+Between starting the server and publishing it, `up` works like this:
+
+- **When it publishes**: it waits up to 5 minutes for the server to start listening. It publishes only once the server is listening, is alive, and has been verified to be the one it started
+- **When the server does not open**: if the server exits before listening, it prints the reason from the log and exits 3. If the server is still not listening after 5 minutes, it stops the server and exits 3. Nothing is published in either case
+- **Ctrl+C before publishing starts**: nothing is published, the server it started is stopped, and it exits 3. The cleanup takes up to about 16 seconds; pressing Ctrl+C again meanwhile does not interrupt it
+- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. Check with `commandmate status` and stop it with `commandmate stop`
+- **If you restarted the server from another terminal**: a server started from another terminal during the wait is not stopped by the cleanup
+
 #### Options
 
 | Option | Description | Default |
@@ -3591,7 +3599,7 @@ commandmate remote status --json                # machine-readable output
 | 0 | SUCCESS | Published, reported, or stopped successfully (including a `stop` that found nothing recorded to clean up) |
 | 1 | DEPENDENCY_ERROR | No provider is usable / the provider named by `--provider` is unusable on this machine |
 | 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved |
-| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) |
+| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) / cancelled with Ctrl+C before publishing started |
 | 4 | STOP_FAILED | The provider session could not be closed (the state file is kept, so you can retry) |
 | 99 | UNEXPECTED_ERROR | Unexpected error |
 
@@ -3648,7 +3656,7 @@ Under `remote-only` the server opens **a second listener on a separate `127.0.0.
 
 #### Pairing code
 
-- **Single-use**, and expires after 10 minutes by default (`--pairing-expires`)
+- **Single-use**, and expires after 10 minutes by default (`--pairing-expires`). The time is counted from just before publishing, so waiting for the server to start does not use it up
 - 26 Crockford Base32 characters (128 bits). **The plaintext is never stored anywhere**
 - The QR code is shown **once**, during `up`. Only when the terminal is too narrow to draw a scannable QR code is the URL printed as text instead (that URL contains the code, so it stays in your scrollback)
 - The handoff file `~/.commandmate/remote-pairing.json` is mode 0600. **"Already used" is the file's absence**, not a flag inside it — it is deleted the instant pairing succeeds

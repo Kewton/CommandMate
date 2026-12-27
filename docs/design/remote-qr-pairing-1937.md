@@ -338,14 +338,14 @@ commandmate remote
        running かつ auth 有効 → 平文トークンを持たないので再利用できない旨を告げて中断（U-4）
        stopped → 次へ
   3. token = generateToken();  hash = hashToken(token)
-  4. pairingCode = 生成;  pairingHash = hashToken(pairingCode)
-  5. runStart({ daemon: true, port, ... }) を、次の env を追加して呼ぶ
+  4. runStart({ daemon: true, port, ... }) を、次の env を追加して呼ぶ（待ち受けが開くまで最大 5 分待つ）
        CM_AUTH_TOKEN_HASH      = hash        （既存。start --auth と同じ）
        CM_AUTH_EXPIRE          = --expires   （既存）
        CM_REMOTE_PAIRING_FILE  = <path>      （新規。**秘匿値ではなくパス**）
-     併せて <path> に mode 0600 で次を書く（§7.2）:
+  5. waitForServer() で待ち受けを、verifyLaunchedServer() で自分が起こしたサーバであることを確かめる
+  6. pairingCode = 生成;  pairingHash = hashToken(pairingCode)
+     <path> に mode 0600 で次を書く（§7.2）:
        { schemaVersion, pairingHash, expiresAt, sessionToken }
-  6. waitForServer()
   7. Provider.start({ port })  → URL
   8. 状態ファイル書き出し
   9. QR 表示（URL + '/login#code=' + pairingCode）
@@ -515,7 +515,7 @@ Remote は「外から届く経路」を新設する機能なので、その資�
 |---|---|---|
 | ペアリングコードの**平文** | **どこにも保存しない**。`remote` プロセスのメモリ上にだけ存在し、QR にして端末へ出したら捨てる | 保存すれば漏洩面が増える。再表示は「もう一度 `remote` を実行する」で足りる |
 | ペアリングコードの**ハッシュ**、有効期限、**長期トークンの平文** | **1 つのハンドオフファイル**（`~/.commandmate/remote-pairing.json`、mode **0600**）。パスだけを env `CM_REMOTE_PAIRING_FILE` で渡す | サーバは起動時にしか値を受け取れず、かつ env には置きたくない。パスは秘匿値ではないので pane に継承されても害は無い |
-| **消費済みフラグ** | **ファイルの不在そのもの**。ペアリング成功と同時に `unlinkSync` する | モジュールレベル変数を使わない理由が 2 つある。(1) `server.ts` の module registry と Next の route handler の bundle は**別インスタンス**なので、`server.ts` 側で読んで変数に持っても route からは見えない。(2) ファイル削除なら**消費と同時に平文が消える**ので、露出時間が「remote 起動〜初回ペアリング」に縮む |
+| **消費済みフラグ** | **ファイルの不在そのもの**。ペアリング成功と同時に `unlinkSync` する | モジュールレベル変数を使わない理由が 2 つある。(1) `server.ts` の module registry と Next の route handler の bundle は**別インスタンス**なので、`server.ts` 側で読んで変数に持っても route からは見えない。(2) ファイル削除なら**消費と同時に平文が消える**ので、露出時間が「公開の直前〜初回ペアリング」に縮む |
 
 **ファイルは route handler が読む。** `POST /api/remote/pair` が毎リクエストで `CM_REMOTE_PAIRING_FILE` を読み、
 検証に成功したら **cookie を作る前に unlink する**。読めなければ（＝存在しない）そのまま 404 / 410 になる。
@@ -523,7 +523,7 @@ Remote は「外から届く経路」を新設する機能なので、その資�
 この形の効果:
 
 - サーバの env に増える秘匿値は **0 件**。`SENSITIVE_ENV_KEYS` を触る必要が無い（U-5 は「触らなくてよいことの確認」に縮む）
-- 平文トークンがディスクに存在する時間は **remote 起動から初回ペアリングまで**（既定でも最大 10 分＝ペアリング TTL。TTL 切れ時と `remote stop` でも削除する）
+- 平文トークンがディスクに存在する時間は **公開の直前から初回ペアリングまで**（既定でも最大 10 分＝ペアリング TTL。TTL 切れ時と `remote stop` でも削除する）
 - 同一 UID のエージェントは原理的にこのファイルを読めるが、**露出窓がサーバの生存期間全体（remote セッションの 8 時間を超えうる）から数分に縮む**うえ、`env` ダンプ・ログエクスポート・プロセス一覧のいずれにも現れない
 
 ### 7.3 一度限りの消費
@@ -590,15 +590,18 @@ Tunnel / Serve 越しは**外側が HTTPS でオリジンは平文 HTTP** なの
 PC (commandmate remote)                サーバ (Next.js, 127.0.0.1:3000)          スマホ
 ──────────────────────────             ─────────────────────────────────        ────────────
 token   = generateToken()
-code    = pairingCode()
-
-~/.commandmate/remote-pairing.json  (mode 0600)
-  { pairingHash: sha256(code), expiresAt, sessionToken: token }
 
 runStart({daemon:true}) ────────────►  起動 env（**秘匿値なし**）:
                                          CM_AUTH_TOKEN_HASH     = sha256(token)
                                          CM_AUTH_EXPIRE         = 8h
-                                         CM_REMOTE_PAIRING_FILE = <上のパス>
+                                         CM_REMOTE_PAIRING_FILE = <下のファイルのパス>
+
+待ち受けと身元の確かめ ─────────────►  応答
+
+code    = pairingCode()
+
+~/.commandmate/remote-pairing.json  (mode 0600)
+  { pairingHash: sha256(code), expiresAt, sessionToken: token }
 
 Provider.start({port}) ──► https://host.ts.net ──► 127.0.0.1:3000
 
