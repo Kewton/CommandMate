@@ -267,10 +267,10 @@ export function isPortAnswering(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let timer: NodeJS.Timeout | undefined;
-    let lastTurn: NodeJS.Immediate | undefined;
+    let lastWait: NodeJS.Immediate | undefined;
     const finish = (answering: boolean): void => {
       clearTimeout(timer);
-      clearImmediate(lastTurn);
+      clearImmediate(lastWait);
       socket.destroy();
       resolve(answering);
     };
@@ -279,7 +279,7 @@ export function isPortAnswering(host: string, port: number): Promise<boolean> {
         timer = setTimeout(() => wait(left - 1), PORT_LOOK_WAIT_MS);
       } else {
         // An answer that came during the last wait is read before this runs.
-        lastTurn = setImmediate(() => finish(false));
+        lastWait = setImmediate(() => finish(false));
       }
     };
     socket.once('connect', () => finish(true));
