@@ -98,6 +98,8 @@ export interface LiveRegion {
   readonly startRow: number;
   /** For `'composer'`: the last row of the input box block. */
   readonly composerEndRow?: number;
+  /** For `'composer'`: the tool's own rows under the input box, when it measured them. */
+  readonly footer?: LiveRegionFooter;
   /**
    * True when the input box is the bottom of the pane: nothing an operator
    * could answer is drawn below it. Every tool hides (or replaces) its input
@@ -115,10 +117,24 @@ export interface LiveRegion {
   readonly lines: readonly string[];
 }
 
+/** The footer a tool draws under its input box (Issue #4933). */
+export interface LiveRegionFooter {
+  /** Index into `contentLines` of the last row that is the box's or its footer's. */
+  readonly endRow: number;
+  /**
+   * Whether the tool judged, from the colours and the shape of the rows, that the
+   * footer ends there. When it did not, a row below may still be the tool's own, so
+   * it is no evidence that something is asked.
+   */
+  readonly decided: boolean;
+}
+
 /** What a {@link LiveRegionMarker} found. Indices are into `contentLines`. */
 export interface LiveRegionHit {
   readonly start: number;
   readonly end?: number;
+  /** Composer markers only; see {@link LiveRegion.footer}. */
+  readonly footer?: LiveRegionFooter;
   /** Composer markers only; see {@link LiveRegion.composerAtBottom}. */
   readonly atBottom?: boolean;
 }
