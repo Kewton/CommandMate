@@ -299,7 +299,8 @@ afterEach(async () => {
     for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
   } finally {
     // Last: until its processes are gone, the port of the Issue may still be in use.
-    await Promise.all([...claims.keys()].map(releaseIssue));
+    // The first one taken goes last: it may be the turn of `raceNumbers`.
+    for (const issue of [...claims.keys()].reverse()) await releaseIssue(issue);
   }
 });
 
@@ -934,6 +935,17 @@ async function canListen(port: number, host: string): Promise<boolean> {
 }
 
 /**
+ * Every address first. macOS lets a narrower one be taken next to it, and whoever does that gets the connections
+ * to it, so a look at 127.0.0.1 would cut into a server that is there; this order ends before that.
+ */
+const ADDRESSES = ['::', '0.0.0.0', '127.0.0.1', '::1'];
+
+async function isFree(port: number, hosts: readonly string[] = ADDRESSES): Promise<boolean> {
+  for (const host of hosts) if (!(await canListen(port, host))) return false;
+  return true;
+}
+
+/**
  * The Issues this process holds. Test files run at the same time, and a number that one of them chose has no
  * listener yet, so "nobody listens on its port" does not keep another one from it. Its mark does: a second port,
  * 21000-22767, listened on for as long as the box is there. No mark can be left behind by a run that was cut
@@ -950,10 +962,12 @@ const markPortOf = (issue: number): number => {
 /**
  * Takes the Issue for this process; null when its mark is in use. Whoever has it is neither asked nor stopped,
  * be it a test or a stranger: the caller takes another number. Any other failure is not an answer, and throws.
+ * The other addresses are looked at first, as macOS would give 127.0.0.1 away under a server that has them all.
  */
 export async function claimIssue(issue: number): Promise<number | null> {
   const server = net.createServer((socket) => socket.destroy());
   const port = markPortOf(issue);
+  if (!(await isFree(port, ADDRESSES.filter((host) => host !== '127.0.0.1')))) return null;
   try {
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
@@ -983,8 +997,25 @@ async function untilEnded(ended: readonly Fixture[]): Promise<void> {
 
 const usedIssues = new Set<number>();
 
-/** Never given out by `freeIssue`: for the one test that lets go of its marks, where another file could take them. */
-export const ISSUES_OF_THE_RACE: readonly number[] = Array.from({ length: 21 }, (_, i) => 2747 + i);
+/** Never given out by `freeIssue`: for the tests of the marks themselves. The first is the turn, see `raceNumbers`. */
+const ISSUES_OF_THE_RACE: readonly number[] = Array.from({ length: 22 }, (_, i) => 2746 + i);
+
+/**
+ * The 21 numbers for a test of the marks. They are the same in every run, so a run in another worktree is waited
+ * for: whoever holds the turn, until the end of its test, is the only one to use them.
+ */
+export async function raceNumbers(): Promise<number[]> {
+  const [turn, ...issues] = ISSUES_OF_THE_RACE;
+  const deadline = Date.now() + 20_000;
+  while ((await claimIssue(turn)) === null) {
+    if (Date.now() > deadline) throw new Error(`the mark of Issue ${turn} is still in use after 20 s: 別の走りか、よその待ち受けが在る`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const inUse: number[] = [];
+  for (const issue of issues) if (!(await isFree(markPortOf(issue)))) inUse.push(issue);
+  if (inUse.length > 0) throw new Error(`a process outside this test has the marks of the Issues ${inUse.join(', ')}`);
+  return issues;
+}
 
 /** An Issue number that no other test holds and whose port nobody listens on, tried by listening there. */
 export async function freeIssue(): Promise<number> {
@@ -993,15 +1024,13 @@ export async function freeIssue(): Promise<number> {
     if (usedIssues.has(issue)) continue;
     usedIssues.add(issue);
     if ((await claimIssue(issue)) === null) continue;
-    let free = true;
-    for (const host of ['127.0.0.1', '0.0.0.0', '::1', '::']) free = free && (await canListen(portOfIssue(issue)!, host));
-    if (free) return issue;
+    if (await isFree(portOfIssue(issue)!)) return issue;
     await releaseIssue(issue);
   }
-  throw new Error('no free port between 31000 and 32746: 別の試験が持っているか、待ち受けが在る');
+  throw new Error('no free port between 31000 and 32745: 別の試験が持っているか、待ち受けが在る');
 }
 
-/** Another process that takes marks by itself: `first` at once, the others when it is told to. */
+/** Another process that takes marks by itself: `first` at once, the others when it is told to. For `raceNumbers` only. */
 const RIVAL_JS = `
 const net = require('node:net');
 const { once } = require('node:events');

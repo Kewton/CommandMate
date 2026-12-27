@@ -7,12 +7,13 @@
  *
  * @vitest-environment node
  */
+import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  ISSUES_OF_THE_RACE,
   REPO_ROOT,
   SKIP_CLEANUP,
   TIMEOUT,
@@ -25,6 +26,7 @@ import {
   isRunning,
   makeCleanupBox,
   portOfIssue,
+  raceNumbers,
   recordOf,
   removedDirs,
   runCleanup,
@@ -255,7 +257,7 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the fake lsof', () => {
 
 describe('Issue #4919: the number of an Issue', () => {
   it('is held by one process at a time, and is free again when that one ended', async () => {
-    const [first, ...issues] = ISSUES_OF_THE_RACE;
+    const [first, ...issues] = await raceNumbers();
     const rival = await startRival(first, [...issues].reverse());
     expect(rival.hasFirst, `a process outside this test has the mark of Issue ${first}`).toBe(true);
     expect(await claimIssue(first)).toBeNull();
@@ -274,6 +276,25 @@ describe('Issue #4919: the number of an Issue', () => {
     const again: number[] = [];
     for (const issue of [first, ...theirs]) if ((await claimIssue(issue)) !== null) again.push(issue);
     expect(again, 'not free after the process that held them ended, or taken by one outside this test').toEqual([first, ...theirs]);
+  });
+
+  it.each([['0.0.0.0'], [undefined]])('is not taken under a server that listens on every address (%s), which keeps its connections', async (host) => {
+    const [issue] = await raceNumbers();
+    const port = portOfIssue(issue)! - 10_000;
+    const stranger = net.createServer((socket) => socket.end('stranger'));
+    stranger.listen({ port, host });
+    await once(stranger, 'listening');
+    try {
+      expect(await claimIssue(issue)).toBeNull();
+      const client = net.connect(port, '127.0.0.1');
+      let heard = '';
+      client.on('data', (chunk) => (heard += chunk));
+      await once(client, 'close');
+      expect(heard).toBe('stranger');
+    } finally {
+      stranger.close();
+      await once(stranger, 'close');
+    }
   });
 });
 
