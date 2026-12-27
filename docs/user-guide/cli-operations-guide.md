@@ -4461,7 +4461,7 @@ commandmate remote status --json                # 機械可読出力
   2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください
   3. 記録が無ければ `commandmate remote stop` は何も片付けません。使った Provider ごとに確かめます
      - **Cloudflare**: `~/.commandmate/cloudflared.pid` の番号を `ps -ww -p <番号> -o command=` で調べ、いまも `cloudflared` で、`--pidfile` がこのファイルを指している時だけ、その番号のプロセスだけを止めます。違うプロセスなら古い番号なので、止めないでください。ファイルが無い・番号が古い時も Tunnel は残り得るので、同じ `--pidfile` を持つ `cloudflared` が動いていないかを `ps -axww -o pid=,command=` で確かめてください
-     - **Tailscale**: 先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
+     - **Tailscale**: 先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。画面が残っていないなどで番号が分からない時は、推測で消さないでください。手順 4 でサーバを止めると、その番号で受ける物も止まります。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
   4. サーバは `commandmate status` で確かめ、`commandmate stop` で止めます。`~/.commandmate/remote-pairing.json` が残っていれば、サーバを止めた後に消してかまいません（次の `commandmate remote` でも消えます）
 - **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めないようにしています（起動し直した直後など、まれに止めてしまう事があります）
 
