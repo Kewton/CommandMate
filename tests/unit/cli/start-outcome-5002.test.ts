@@ -7,12 +7,17 @@
  * rows under `start --daemon` use a real child process on a free ephemeral
  * port to cover the boundaries that mocks cannot show.
  *
+ * Ctrl+C is never a real signal: the rows call only the SIGINT listeners the
+ * command added, at a time set on the fake clock.
+ *
  * Everything lives under os.tmpdir() and is restored or removed after each
  * test, including on failure.
  *
  * @vitest-environment node
  */
 
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   chmodSync,
@@ -21,6 +26,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -48,12 +54,6 @@ interface SceneSpec {
   otherProcess?: boolean;
 }
 
-interface CounterSnapshot {
-  waitForServer: number;
-  isPortInUse: number;
-  liveness: number;
-}
-
 interface StartResultShape {
   ok: boolean;
   exitCode: number;
@@ -68,8 +68,6 @@ interface StartCallRecord {
   waitOptions: unknown;
   argsLength: number;
   result?: StartResultShape;
-  countersAfter?: CounterSnapshot;
-  eventsDuring?: ConsoleEvent[];
 }
 
 interface ConsoleEvent {
@@ -115,7 +113,43 @@ interface NpxSpawnResult {
 
 interface SpawnEvent {
   env: NodeJS.ProcessEnv;
-  countersAtSpawn: CounterSnapshot;
+  pairingFilePresent: boolean;
+}
+
+/** Places where the fakes can hold the command until a time on the fake clock. */
+type HoldPoint =
+  | 'start-precheck'
+  | 'port-check'
+  | 'server-probe'
+  | 'remote-probe'
+  | 'identity-check'
+  | 'stop';
+
+interface HoldSpec {
+  answerAfterMs: number;
+  /** Ctrl+C at these times after the hold began. */
+  pressAtMs?: readonly number[];
+  /** Ctrl+C right after the answer was given, before the command reads it. */
+  pressOnAnswer?: boolean;
+}
+
+interface CtrlCPress {
+  place: string;
+  spawned: number;
+  identityChecks: number;
+  handler: 'called' | '受け手なし';
+}
+
+interface PairingFileSnapshot {
+  path: string;
+  mode: number;
+  body: unknown;
+}
+
+interface ProviderStartRecord {
+  time: number;
+  sigintAdded: number;
+  pairing: PairingFileSnapshot | null;
 }
 
 const h = vi.hoisted(() => ({
@@ -376,6 +410,9 @@ vi.mock('../../../src/cli/utils/server-ready', async (importOriginal) => {
       if (world.mode === 'real-child') {
         return h.actualIsPortInUse(host, port, timeoutMs);
       }
+      if (world.generation === 0 && world.holds['port-check'] !== undefined) {
+        return world.holdThen('port-check', () => world.fakeIsPortInUse(host, port));
+      }
       return Promise.resolve(world.fakeIsPortInUse(host, port));
     }) as unknown as typeof actual.isPortInUse,
   };
@@ -385,8 +422,14 @@ vi.mock('../../../src/cli/utils/server-identity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/cli/utils/server-identity')>();
   return {
     ...actual,
-    verifyLaunchedServer: async (): Promise<{ ok: true } | { ok: false; reason: string }> =>
-      h.world!.identityVerdict(),
+    verifyLaunchedServer: (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      const world = h.world!;
+      world.identityChecks += 1;
+      if (world.holds['identity-check'] !== undefined) {
+        return world.holdThen('identity-check', () => world.identityVerdict());
+      }
+      return Promise.resolve(world.identityVerdict());
+    },
   };
 });
 
@@ -414,6 +457,8 @@ vi.mock('../../../src/lib/remote', async (importOriginal) => {
             }),
             start: async (): Promise<unknown> => {
               world.publishCount += 1;
+              world.recordProviderStart();
+              if (world.providerFailure !== null) throw new Error(world.providerFailure);
               return {
                 provider: 'tailscale-serve',
                 url: 'https://stub-5002.example-tailnet.ts.net',
@@ -436,7 +481,23 @@ vi.mock('../../../src/lib/remote', async (importOriginal) => {
       ];
     },
     createRemoteProviders: (): unknown[] => [],
-    findFreeLoopbackPort: async (): Promise<number> => h.world!.ingressPort,
+    findFreeLoopbackPort: async (): Promise<number> => {
+      const world = h.world!;
+      if (world.ingressPortFailure !== null) throw new Error(world.ingressPortFailure);
+      return world.ingressPort;
+    },
+  };
+});
+
+vi.mock('../../../src/lib/security/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/lib/security/auth')>();
+  return {
+    ...actual,
+    generateToken: (): string => {
+      const token = actual.generateToken();
+      h.world?.secrets.push(token);
+      return token;
+    },
   };
 });
 
@@ -446,7 +507,7 @@ vi.mock('../../../src/lib/security/pairing-code', async (importOriginal) => {
     ...actual,
     createPairingHandoff: (options?: Parameters<typeof actual.createPairingHandoff>[0]) => {
       const created = actual.createPairingHandoff(options);
-      h.world?.onPairingCreated?.();
+      h.world?.secrets.push(created.code);
       return created;
     },
   };
@@ -470,13 +531,13 @@ vi.mock('../../../src/cli/commands/start', async (importOriginal) => {
     runStart: async (...args: unknown[]) => {
       const world = h.world!;
       const [options, waitOptions] = args as [unknown, unknown?];
-      const eventsAtEntry = world.consoleEvents.length;
       const record: StartCallRecord = {
         options,
         waitOptions,
         argsLength: args.length,
       };
       world.startCalls.push(record);
+      world.onStartEntered?.();
       const realRun = actual.runStart as unknown as (
         startOptions: unknown,
         waitArg?: unknown
@@ -484,8 +545,6 @@ vi.mock('../../../src/cli/commands/start', async (importOriginal) => {
       const result =
         args.length > 1 ? await realRun(options, waitOptions) : await realRun(options);
       record.result = result;
-      record.countersAfter = world.snapshotCounters();
-      record.eventsDuring = world.consoleEvents.slice(eventsAtEntry);
       return result;
     },
   };
@@ -504,6 +563,7 @@ const FAKE_INGRESS_PORT = 39499;
 const FAKE_PID_BASE = 42000;
 const FAKE_PID = FAKE_PID_BASE + 1;
 const OLD_PID = 41001;
+const OTHER_PID = 43001;
 const MAX_UPDATE_RETRIES = 20_000;
 const MAX_IDLE_TURNS = 500;
 const FAKE_LOG_REASON = 'FAKE_LOG_REASON: server exited during startup (Issue #5002)';
@@ -547,6 +607,7 @@ const REMOTE_ENV_KEYS = [
   'CM_AUTH_EXPIRE',
   'CM_REMOTE_PAIRING_FILE',
   'CM_AUTH_SCOPE',
+  'CM_REMOTE_INGRESS_PORT',
 ] as const;
 
 const START_ENV_KEYS = [
@@ -575,10 +636,19 @@ const ORIGINAL_ENV: NodeJS.ProcessEnv = { ...process.env };
 const ORIGINAL_DAEMON_STOP = DaemonManager.prototype.stop;
 const roots: string[] = [];
 const worlds: TestWorld[] = [];
+/** SIGINT listeners in place before the test; only later ones are ever called or removed. */
+let sigintBefore: ReturnType<typeof process.rawListeners> = [];
 
 function delay(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function addedSigintListeners(): Array<(signal: NodeJS.Signals) => void> {
+  return process
+    .rawListeners('SIGINT')
+    .filter((listener) => !sigintBefore.includes(listener))
+    .map((listener) => listener as (signal: NodeJS.Signals) => void);
 }
 
 function formatArgs(args: unknown[]): string {
@@ -718,7 +788,6 @@ class TestWorld {
   startCalls: StartCallRecord[] = [];
   spawnEvents: SpawnEvent[] = [];
   livenessCheckTimes: number[] = [];
-  livenessChecks = 0;
   lockReleases = 0;
 
   generation = 0;
@@ -750,7 +819,7 @@ class TestWorld {
   replaceLogWithOldOnSpawn = false;
   unlinkLogOnSpawn = false;
   afterLogWrite: ((world: TestWorld) => void) | null = null;
-  onPairingCreated: (() => void) | null = null;
+  onStartEntered: (() => void) | null = null;
   customFetch: ((world: TestWorld, url: string, init?: RequestInit) => Promise<Response>) | null =
     null;
 
@@ -762,6 +831,24 @@ class TestWorld {
   npxRelaunch = false;
 
   finishTime = BASE_TIME;
+
+  holds: Partial<Record<HoldPoint, HoldSpec>> = {};
+  activeHold: string | null = null;
+  pendingProbes = 0;
+  identityChecks = 0;
+  afterSpawn: Array<{ ms: number; run: () => void }> = [];
+  presses: CtrlCPress[] = [];
+  pressTimes: number[] = [];
+  stopCallTimes: number[] = [];
+  stopsFinished = 0;
+  /** Replaces the answer of stop(); the real cleanup still runs. */
+  stopAnswer: boolean | null = null;
+  providerStarts: ProviderStartRecord[] = [];
+  providerFailure: string | null = null;
+  ingressPortFailure: string | null = null;
+  otherRunning = false;
+  /** Every token and pairing code made during the run, in plaintext. */
+  secrets: string[] = [];
 
   constructor(root: string, scene: StartScene) {
     this.root = root;
@@ -826,14 +913,6 @@ class TestWorld {
     return [...this.stdout, ...this.stderr].join('\n');
   }
 
-  snapshotCounters(): CounterSnapshot {
-    return {
-      waitForServer: this.waitForServerCalls.length,
-      isPortInUse: this.portInUseCalls.length,
-      liveness: this.livenessChecks,
-    };
-  }
-
   lastExitCode(): number {
     if (this.exitCalls.length === 0) {
       throw new Error('process.exit was not called');
@@ -882,6 +961,76 @@ class TestWorld {
     });
   }
 
+  /** Another terminal stopped our server and started its own on the same port. */
+  replaceWithOtherServer(): void {
+    this.stoppedBySignal = true;
+    this.otherRunning = true;
+    this.identityOk = false;
+    this.writeStateFile(OTHER_PID, { port: this.mainPort, bind: '127.0.0.1', auth: false });
+  }
+
+  /** Hold the caller at `point` until the fake clock reaches the answer time. */
+  holdThen<T>(point: HoldPoint, answer: () => T): Promise<T> {
+    const spec = this.holds[point];
+    if (spec === undefined) return Promise.resolve(answer());
+    delete this.holds[point];
+    this.activeHold = point;
+    for (const ms of spec.pressAtMs ?? []) setTimeout(() => this.pressCtrlC(), ms);
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(answer());
+        if (spec.pressOnAnswer) {
+          this.activeHold = `${point}-answered`;
+          this.pressCtrlC();
+        }
+        this.activeHold = null;
+      }, spec.answerAfterMs);
+    });
+  }
+
+  private place(): string {
+    if (this.activeHold !== null) return this.activeHold;
+    const call = this.startCalls[this.startCalls.length - 1];
+    const starting = call !== undefined && call.result === undefined;
+    return starting && this.generation > 0 && this.pendingProbes > 0 ? 'start-wait' : 'elsewhere';
+  }
+
+  /** Ctrl+C without a signal: call the listeners the command added, and nothing else. */
+  pressCtrlC(): void {
+    const added = addedSigintListeners();
+    this.pressTimes.push(Date.now());
+    this.presses.push({
+      place: this.place(),
+      spawned: this.generation,
+      identityChecks: this.identityChecks,
+      handler: added.length > 0 ? 'called' : '受け手なし',
+    });
+    for (const listener of added) listener.call(process, 'SIGINT');
+  }
+
+  /** The pairing file at the path the started server was given. */
+  readPairingFile(): PairingFileSnapshot | null {
+    const path = this.spawnEvents[this.spawnEvents.length - 1]?.env.CM_REMOTE_PAIRING_FILE;
+    if (path === undefined) return null;
+    try {
+      return {
+        path,
+        mode: statSync(path).mode & 0o777,
+        body: JSON.parse(readFileSync(path, 'utf8')) as unknown,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  recordProviderStart(): void {
+    this.providerStarts.push({
+      time: Date.now(),
+      sigintAdded: addedSigintListeners().length,
+      pairing: this.readPairingFile(),
+    });
+  }
+
   upgradeInstalledVersion(): void {
     this.installedVersion = this.latestVersion;
     writeFileSync(
@@ -897,7 +1046,7 @@ class TestWorld {
   }
 
   mainListeningAt(time: number): boolean {
-    if (this.existingListener) return true;
+    if (this.existingListener || this.otherRunning) return true;
     if (this.generation === 0) return this.oldListening;
     if (!this.scene.otherProcess && !this.childAliveAt(time)) return false;
     if (this.stoppedBySignal) return false;
@@ -941,6 +1090,24 @@ class TestWorld {
       options: options ? { ...options } : undefined,
       time: now,
     });
+    const point = port === this.ingressPort ? 'remote-probe' : 'server-probe';
+    const startReturned = this.startCalls[0]?.result !== undefined;
+    if (startReturned && this.holds[point] !== undefined) {
+      return this.holdThen(point, () => true);
+    }
+    this.pendingProbes += 1;
+    try {
+      return await this.probeUntil(port, now, options);
+    } finally {
+      this.pendingProbes -= 1;
+    }
+  }
+
+  private async probeUntil(
+    port: number,
+    now: number,
+    options: WaitOptions | undefined
+  ): Promise<boolean> {
     const timeoutMs = options?.timeoutMs ?? 30_000;
     const deadline = now + timeoutMs;
     const next = this.nextListeningTime(port, now);
@@ -953,16 +1120,17 @@ class TestWorld {
   }
 
   recordedRunning(state: { pid: number } | null): boolean {
-    this.livenessChecks += 1;
     this.livenessCheckTimes.push(Date.now());
     if (state === null) return false;
     if (state.pid === this.oldPid) return this.oldRunning;
+    if (state.pid === OTHER_PID) return this.otherRunning;
     if (state.pid === this.currentPid) return this.childAliveAt(Date.now());
     return false;
   }
 
   private pidAliveAt(pid: number, now: number): boolean {
     if (pid === this.oldPid) return this.oldRunning;
+    if (pid === OTHER_PID) return this.otherRunning;
     if (pid === this.currentPid) return this.childAliveAt(now);
     return false;
   }
@@ -981,6 +1149,10 @@ class TestWorld {
     if (abs === this.oldPid) {
       this.oldRunning = false;
       this.oldListening = false;
+      return true;
+    }
+    if (abs === OTHER_PID) {
+      this.otherRunning = false;
       return true;
     }
     if (abs === this.currentPid) {
@@ -1017,8 +1189,9 @@ class TestWorld {
     this.afterLogWrite?.(this);
     this.spawnEvents.push({
       env,
-      countersAtSpawn: this.snapshotCounters(),
+      pairingFilePresent: existsSync(this.pairingPath),
     });
+    for (const { ms, run } of this.afterSpawn) setTimeout(run, ms);
 
     const child: Record<string, unknown> = {
       pid: this.currentPid,
@@ -1228,6 +1401,7 @@ beforeEach(() => {
   restoreEnv(ORIGINAL_ENV);
   h.world = null;
   vi.useRealTimers();
+  sigintBefore = process.rawListeners('SIGINT');
 
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     if (!h.world) return;
@@ -1254,8 +1428,17 @@ beforeEach(() => {
     force?: boolean
   ): Promise<boolean> {
     const world = h.world;
-    if (world) world.stopCalls += 1;
-    return ORIGINAL_DAEMON_STOP.call(this, force);
+    if (!world) return ORIGINAL_DAEMON_STOP.call(this, force);
+    world.stopCalls += 1;
+    world.stopCallTimes.push(Date.now());
+    const stop = async (): Promise<boolean> => {
+      const stopped = await ORIGINAL_DAEMON_STOP.call(this, force);
+      world.stopsFinished += 1;
+      return world.stopAnswer ?? stopped;
+    };
+    return world.holds.stop === undefined
+      ? stop()
+      : world.holdThen('stop', () => undefined).then(stop);
   });
   vi.stubGlobal('fetch', (input: unknown, init?: RequestInit) => {
     const world = h.world;
@@ -1266,6 +1449,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  for (const listener of addedSigintListeners()) process.removeListener('SIGINT', listener);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   for (const world of worlds) world.cleanupRealChildren();
@@ -2174,10 +2358,226 @@ describe('引数なしの起動の見分け（Issue #5002）', () => {
   });
 });
 
-describe('remote（対照）: Issue #5002', () => {
-  const remoteControlNames = new Set(
-    START_SCENES.map((scene) => `entry=remote, scene=${SCENE_LABEL[scene]}`)
-  );
+interface RemoteEnd {
+  exitCode: number | null;
+  thrown: string | null;
+  publishCount: number;
+  stopCount: number;
+  pairingFileLeft: boolean;
+  envRestored: boolean;
+  sigintLeft: number;
+}
+
+/** What every way that does not publish must leave behind. */
+function unpublishedEnd(exitCode: number, stopCount: number): RemoteEnd {
+  return {
+    exitCode,
+    thrown: null,
+    publishCount: 0,
+    stopCount,
+    pairingFileLeft: false,
+    envRestored: true,
+    sigintLeft: 0,
+  };
+}
+
+/** Run `remote`; an exception becomes part of the observed value instead of ending the test. */
+async function observeRemote(
+  world: TestWorld,
+  options: Parameters<typeof runRemoteUp>[0] = { provider: 'tailscale', yes: true }
+): Promise<RemoteEnd> {
+  // One name already has a value, so "restored" also means "not merely deleted".
+  process.env.CM_AUTH_EXPIRE = '2h';
+  const beforeEnv = pickRemoteEnv();
+  const ended: { exitCode: number | null; thrown: string | null } = {
+    exitCode: null,
+    thrown: null,
+  };
+  await withModelRun(async () => {
+    try {
+      ended.exitCode = await runRemoteUp(options);
+    } catch (error) {
+      ended.thrown = error instanceof Error ? error.message : String(error);
+    }
+  });
+  return {
+    ...ended,
+    publishCount: world.publishCount,
+    stopCount: world.stopCalls,
+    pairingFileLeft: existsSync(world.pairingPath),
+    envRestored: isDeepStrictEqual(pickRemoteEnv(), beforeEnv),
+    sigintLeft: addedSigintListeners().length,
+  };
+}
+
+function outputLines(world: TestWorld): string[] {
+  return linesFromEvents(world.consoleEvents, world);
+}
+
+function countExact(world: TestWorld, line: string): number {
+  return outputLines(world).filter((entry) => entry === line).length;
+}
+
+function countContaining(world: TestWorld, text: string): number {
+  return outputLines(world).filter((entry) => entry.includes(text)).length;
+}
+
+/** Follow `keys` into parsed JSON; anything missing on the way is null. */
+function dig(value: unknown, ...keys: string[]): unknown {
+  let current: unknown = value;
+  for (const key of keys) {
+    if (typeof current !== 'object' || current === null) return null;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current ?? null;
+}
+
+function parseJsonOrNull(text: string | undefined): unknown {
+  try {
+    return JSON.parse(text ?? '') as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+const CANCEL_LINE = '[WARN] Cancelling: nothing will be published.';
+const STARTED_URL = `http://127.0.0.1:${FAKE_PORT}`;
+
+interface CancelCase {
+  label: string;
+  arrange: (world: TestWorld) => void;
+  options?: Parameters<typeof runRemoteUp>[0];
+  /** Longest allowed time from Ctrl+C to the start of the cleanup. */
+  withinMs: number;
+  stopCount: number;
+  press: Omit<CtrlCPress, 'handler'>;
+  saidSuccess: boolean;
+  startResult: StartResultShape;
+}
+
+const CANCELLED_AFTER_SPAWN: StartResultShape = {
+  ok: false,
+  exitCode: 3,
+  url: STARTED_URL,
+  pid: FAKE_PID,
+  outcome: 'aborted',
+};
+const LISTENING_RESULT: StartResultShape = {
+  ok: true,
+  exitCode: 0,
+  url: STARTED_URL,
+  pid: FAKE_PID,
+  outcome: 'listening',
+};
+
+/** Hold runStart's own "already running?" check, which comes before anything is spawned. */
+function holdStartPrecheck(world: TestWorld): void {
+  const original = DaemonManager.prototype.isRunning;
+  vi.spyOn(DaemonManager.prototype, 'isRunning').mockImplementation(function (
+    this: DaemonManager
+  ): Promise<boolean> {
+    if (
+      world.startCalls.length > 0 &&
+      world.generation === 0 &&
+      world.holds['start-precheck'] !== undefined
+    ) {
+      return world.holdThen('start-precheck', () => false);
+    }
+    return original.call(this);
+  });
+}
+
+const CANCEL_CASES: readonly CancelCase[] = [
+  {
+    label: 'サーバーを起こす前の確かめの間',
+    arrange: (world) => {
+      world.holds['start-precheck'] = { answerAfterMs: 1_000, pressAtMs: [500] };
+      holdStartPrecheck(world);
+    },
+    withinMs: 2_000,
+    stopCount: 0,
+    press: { place: 'start-precheck', spawned: 0, identityChecks: 0 },
+    saidSuccess: false,
+    startResult: { ok: false, exitCode: 3 },
+  },
+  {
+    label: '起こす直前の、口が空いているかの確かめの間',
+    arrange: (world) => {
+      world.scene = SCENE_SPECS['stays-alive'];
+      world.holds['port-check'] = { answerAfterMs: 1_000, pressAtMs: [500] };
+    },
+    // The port check itself has 500 ms left; waiting one more second after it is too long.
+    withinMs: 900,
+    stopCount: 1,
+    press: { place: 'port-check', spawned: 0, identityChecks: 0 },
+    saidSuccess: false,
+    startResult: CANCELLED_AFTER_SPAWN,
+  },
+  {
+    label: '開くのを待つ間（押した 0.1 秒後に開く）',
+    arrange: (world) => {
+      world.scene = { listenAfterMs: 20_000, exitAfterMs: null };
+      world.afterSpawn.push({ ms: 19_900, run: () => world.pressCtrlC() });
+    },
+    withinMs: 2_000,
+    stopCount: 1,
+    press: { place: 'start-wait', spawned: 1, identityChecks: 0 },
+    saidSuccess: false,
+    startResult: CANCELLED_AFTER_SPAWN,
+  },
+  {
+    label: '開いた後の、待ち受けの確かめの間',
+    arrange: (world) => {
+      world.holds['server-probe'] = { answerAfterMs: 30_000, pressAtMs: [5_000] };
+    },
+    withinMs: 2_000,
+    stopCount: 1,
+    press: { place: 'server-probe', spawned: 1, identityChecks: 0 },
+    saidSuccess: true,
+    startResult: LISTENING_RESULT,
+  },
+  {
+    label: '遠隔の口の確かめの間',
+    arrange: (world) => {
+      world.holds['remote-probe'] = { answerAfterMs: 30_000, pressAtMs: [5_000] };
+    },
+    options: { provider: 'tailscale', yes: true, auth: 'remote-only' },
+    withinMs: 2_000,
+    stopCount: 1,
+    press: { place: 'remote-probe', spawned: 1, identityChecks: 0 },
+    saidSuccess: true,
+    startResult: LISTENING_RESULT,
+  },
+  {
+    label: '身元の確かめの間',
+    arrange: (world) => {
+      world.holds['identity-check'] = { answerAfterMs: 30_000, pressAtMs: [5_000] };
+    },
+    withinMs: 2_000,
+    stopCount: 1,
+    press: { place: 'identity-check', spawned: 1, identityChecks: 1 },
+    saidSuccess: true,
+    startResult: LISTENING_RESULT,
+  },
+  {
+    label: '身元の確かめが済んだ直後',
+    arrange: (world) => {
+      world.holds['identity-check'] = { answerAfterMs: 5_000, pressOnAnswer: true };
+    },
+    withinMs: 2_000,
+    stopCount: 1,
+    press: { place: 'identity-check-answered', spawned: 1, identityChecks: 1 },
+    saidSuccess: true,
+    startResult: LISTENING_RESULT,
+  },
+];
+
+describe('remote: Issue #5002', () => {
+  const remoteControlNames = new Set([`entry=remote, scene=${SCENE_LABEL['opens-now']}`]);
 
   defineTableTest<StartOutcomeObservation>(
     {
@@ -2220,7 +2620,7 @@ describe('remote（対照）: Issue #5002', () => {
   it('起こす直前に既に動いていた時も runStart の番号のまま、stop を呼ばず、合言葉のファイルを消して環境を戻す（対照）', async () => {
     const world = freshWorld('opens-now');
     world.startOldServer({ listening: false, auth: false, port: FAKE_PORT, running: false });
-    world.onPairingCreated = (): void => {
+    world.onStartEntered = (): void => {
       world.oldRunning = true;
     };
     const beforeEnv = pickRemoteEnv();
@@ -2237,15 +2637,6 @@ describe('remote（対照）: Issue #5002', () => {
     expect(pickRemoteEnv()).toStrictEqual(beforeEnv);
   });
 
-  it('ずっと開かない時の待ちは約 30 秒で、5 分ではない（対照）', async () => {
-    const world = freshWorld('stays-alive');
-    const { exitCode } = await runRemoteUnderModel();
-    expect(exitCode).toBe(ExitCode.START_FAILED);
-    const elapsed = world.finishTime - world.spawnTime;
-    expect(elapsed).toBeGreaterThanOrEqual(29_500);
-    expect(elapsed).toBeLessThanOrEqual(31_500);
-  });
-
   it('--auth remote-only で遠隔の口が開かない時は 3・公開 0・stop 1（対照）', async () => {
     const world = freshWorld('opens-now');
     world.ingressListening = false;
@@ -2260,35 +2651,467 @@ describe('remote（対照）: Issue #5002', () => {
     expect(existsSync(world.pairingPath)).toBe(false);
   });
 
-  it('runStart から返る値の欄は ok・exitCode・url・pid の 4 つだけ（すぐ開く・開く前に終わる。対照）', async () => {
-    for (const scene of ['opens-now', 'exits-before-open'] as const) {
-      const world = freshWorld(scene);
-      const { exitCode } = await runRemoteUnderModel();
-      expect(exitCode).toBe(scene === 'opens-now' ? ExitCode.SUCCESS : ExitCode.START_FAILED);
-      const result = world.startCalls[0]?.result;
-      expect(result).toBeDefined();
-      expect(Object.keys(result ?? {}).sort()).toEqual(['exitCode', 'ok', 'pid', 'url']);
-    }
+  it('すぐ開く時に出る行の全体と順（対照）', async () => {
+    const world = freshWorld('opens-now');
+    const end = await observeRemote(world);
+    const shown = (stream: ConsoleEvent['stream']): string[] =>
+      linesFromEvents(
+        world.consoleEvents.filter((event) => event.stream === stream),
+        world
+      ).map((line) =>
+        line
+          .replace(/#code=[0-9A-Z]{26}$/, '#code=<CODE>')
+          .replace(/^(\[INFO\] Pairing expires: )\d{2}:\d{2} /, '$1<HH:MM> ')
+      );
+    expect({
+      exitCode: end.exitCode,
+      stdout: shown('stdout'),
+      stderr: shown('stderr'),
+    }).toStrictEqual({
+      exitCode: 0,
+      stdout: [
+        '[✓] Provider: tailscale-serve',
+        '[INFO] Starting the CommandMate server...',
+        '[INFO] Starting Main server in background...',
+        '[INFO] Starting server at http://127.0.0.1:39471',
+        '[INFO] Server log: /fake-commandmate/logs/server.log',
+        '[✓] Main server started in background (PID: 42001)',
+        '[INFO] URL: http://127.0.0.1:39471',
+        '[INFO] Waiting for the server to become ready...',
+        '[✓] Server: http://127.0.0.1:39471 (pid 42001)',
+        '[✓] URL: https://stub-5002.example-tailnet.ts.net',
+        '',
+        '[WARN] This terminal is too narrow for a scannable QR code. Open this URL instead:',
+        '[INFO]   https://stub-5002.example-tailnet.ts.net/login#code=<CODE>',
+        '',
+        '[INFO] Pairing expires: <HH:MM> (in 10m), works once (2026-12-27T00:10:00.000Z)',
+      ],
+      stderr: [],
+    });
   });
 
-  it('runStart から戻るまで、待ち受けも生存も新しく見ず、出る行の全体は 3 場面とも同じ一覧（対照）', async () => {
-    const lineScenes = new Set<StartScene>(['opens-now', 'exits-before-open', 'stays-alive']);
-    for (const scene of START_SCENES) {
+  it('ずっと開かない時は 5 分待ってから止め、使えるかのような行を出さない', async () => {
+    const world = freshWorld('stays-alive');
+    const end = await observeRemote(world);
+    const stopStartedAt = world.stopCallTimes[0];
+    const waitedMs = stopStartedAt === undefined ? -1 : stopStartedAt - world.spawnTime;
+    expect({
+      end,
+      waitedFiveMinutes: waitedMs >= 300_000 && waitedMs <= 302_000,
+      didNotStartLines: countContaining(world, 'did not start listening in time'),
+      notConfirmedLines: countContaining(world, 'NOT been confirmed'),
+      keepsRunningLines: countContaining(world, 'keeps running'),
+      statusCommandLines: countContaining(world, 'commandmate status'),
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 1),
+      waitedFiveMinutes: true,
+      didNotStartLines: 1,
+      notConfirmedLines: 0,
+      keepsRunningLines: 0,
+      statusCommandLines: 0,
+    });
+  });
+
+  it('40 秒後に開く時の知らせは約 10 秒で 1 回だけで、取り消せばサーバーを止めると言う', async () => {
+    const world = freshWorld('opens-after-40s');
+    const end = await observeRemote(world);
+    const notices = world.consoleEvents.filter((event) => /still starting/i.test(event.text));
+    expect({
+      exitCode: end.exitCode,
+      noticeLines: linesFromEvents(notices, world),
+      aroundTenSeconds: notices.map((event) => {
+        const offsetMs = event.time - world.spawnTime;
+        return offsetMs >= 10_000 && offsetMs <= 12_000;
+      }),
+      keepsRunningLines: countContaining(world, 'keeps running'),
+    }).toStrictEqual({
+      exitCode: 0,
+      noticeLines: [
+        '[INFO] Main server is still starting (PID: 42001). Server log: /fake-commandmate/logs/server.log. ' +
+          'Press Ctrl+C to cancel; the server will be stopped and nothing will be published.',
+      ],
+      aroundTenSeconds: [true],
+      keepsRunningLines: 0,
+    });
+  });
+
+  it('runStart の 1 つ目の引数の欄は daemon・port だけで、返る値に outcome が在る（すぐ開く・開く前に終わる）', async () => {
+    const seen: Record<string, unknown> = {};
+    for (const scene of ['opens-now', 'exits-before-open'] as const) {
       const world = freshWorld(scene);
-      await runRemoteUnderModel();
-      const call = world.startCalls[0];
-      const spawn = world.spawnEvents[0];
-      expect(call).toBeDefined();
-      expect(spawn).toBeDefined();
-      if (call === undefined || spawn === undefined || call.countersAfter === undefined) continue;
-      expect(call.countersAfter.waitForServer - spawn.countersAtSpawn.waitForServer).toBe(0);
-      expect(call.countersAfter.isPortInUse - spawn.countersAtSpawn.isPortInUse).toBe(0);
-      expect(call.countersAfter.liveness - spawn.countersAtSpawn.liveness).toBe(0);
-      if (lineScenes.has(scene)) {
-        expect(linesFromEvents(call.eventsDuring ?? [], world)).toStrictEqual([
-          ...SUCCESS_START_LINES,
-        ]);
-      }
+      await observeRemote(world);
+      seen[scene] = world.startCalls.map((call) => ({
+        optionKeys: Object.keys(call.options as object).sort(),
+        resultKeys: Object.keys(call.result ?? {}).sort(),
+        outcome: call.result?.outcome ?? null,
+      }));
     }
+    const resultKeys = ['exitCode', 'ok', 'outcome', 'pid', 'url'];
+    expect(seen).toStrictEqual({
+      'opens-now': [{ optionKeys: ['daemon', 'port'], resultKeys, outcome: 'listening' }],
+      'exits-before-open': [{ optionKeys: ['daemon', 'port'], resultKeys, outcome: 'exited' }],
+    });
+  });
+
+  it('起こした後の生存の確かめが例外を投げた時は、公開せず、サーバーを 1 回止めて 99', async () => {
+    const world = freshWorld('opens-now');
+    const originalIsRunning = DaemonManager.prototype.isRunning;
+    let thrown = false;
+    vi.spyOn(DaemonManager.prototype, 'isRunning').mockImplementation(function (
+      this: DaemonManager
+    ): Promise<boolean> {
+      if (world.generation > 0 && !thrown) {
+        thrown = true;
+        return Promise.reject(new Error('LIVENESS_CHECK_FAILED_5002'));
+      }
+      return originalIsRunning.call(this);
+    });
+    expect(await observeRemote(world)).toStrictEqual(unpublishedEnd(99, 1));
+  });
+
+  it('stop() が false を返した時は、止まった事を確かめられないと 1 行出し、番号は 3 のまま', async () => {
+    const world = freshWorld('exits-before-open');
+    world.stopAnswer = false;
+    const end = await observeRemote(world);
+    expect({
+      end,
+      couldNotConfirmLines: countExact(
+        world,
+        '[WARN] Could not confirm that the server that was just started has stopped. Check with "commandmate status".'
+      ),
+    }).toStrictEqual({ end: unpublishedEnd(3, 1), couldNotConfirmLines: 1 });
+  });
+
+  for (const cancel of CANCEL_CASES) {
+    it(`公開の前の Ctrl+C（${cancel.label}）は、公開せず、起こした物だけを止めて 3`, async () => {
+      const world = freshWorld('opens-now');
+      cancel.arrange(world);
+      const end = await observeRemote(world, cancel.options);
+      const pressedAt = world.pressTimes[0];
+      const settledAt = world.stopCallTimes[0] ?? world.finishTime;
+      expect({
+        end,
+        presses: world.presses,
+        spawned: world.generation,
+        cancelLines: countExact(world, CANCEL_LINE),
+        settledInTime: pressedAt !== undefined && settledAt - pressedAt <= cancel.withinMs,
+        saidSuccess: countContaining(world, 'started in background') > 0,
+        startResult: world.startCalls[0]?.result ?? null,
+        processExits: world.exitCalls.length,
+      }).toStrictEqual({
+        end: unpublishedEnd(3, cancel.stopCount),
+        presses: [{ ...cancel.press, handler: 'called' }],
+        // Whatever was spawned is stopped, and nothing else.
+        spawned: cancel.stopCount,
+        cancelLines: 1,
+        settledInTime: true,
+        saidSuccess: cancel.saidSuccess,
+        startResult: cancel.startResult,
+        processExits: 0,
+      });
+    });
+  }
+
+  it('取り消しの片付けの間にもう 2 回押しても、片付けは最後まで進み、行は増えない', async () => {
+    const world = freshWorld('stays-alive');
+    world.afterSpawn.push({ ms: 5_500, run: () => world.pressCtrlC() });
+    world.holds.stop = { answerAfterMs: 9_000, pressAtMs: [3_000, 6_000] };
+    const end = await observeRemote(world);
+    expect({
+      end,
+      stopsFinished: world.stopsFinished,
+      cancelLines: countExact(world, CANCEL_LINE),
+      presses: world.presses.map(({ place, handler }) => ({ place, handler })),
+      processExits: world.exitCalls.length,
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 1),
+      stopsFinished: 1,
+      cancelLines: 1,
+      presses: [
+        { place: 'start-wait', handler: 'called' },
+        { place: 'stop', handler: 'called' },
+        { place: 'stop', handler: 'called' },
+      ],
+      processExits: 0,
+    });
+  });
+
+  it('開く前に終わった時の片付けの間に押しても、片付けは最後まで進む', async () => {
+    const world = freshWorld('exits-before-open');
+    world.holds.stop = { answerAfterMs: 9_000, pressAtMs: [3_000] };
+    const end = await observeRemote(world);
+    expect({
+      end,
+      stopsFinished: world.stopsFinished,
+      presses: world.presses.map(({ place, handler }) => ({ place, handler })),
+      processExits: world.exitCalls.length,
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 1),
+      stopsFinished: 1,
+      presses: [{ place: 'stop', handler: 'called' }],
+      processExits: 0,
+    });
+  });
+
+  it('Provider を起こす時と終わった後に、足した SIGINT の受け手が残っていない（対照）', async () => {
+    const world = freshWorld('opens-now');
+    const end = await observeRemote(world);
+    expect({
+      exitCode: end.exitCode,
+      addedAtProviderStart: world.providerStarts.map((start) => start.sigintAdded),
+      sigintLeft: end.sigintLeft,
+    }).toStrictEqual({ exitCode: 0, addedAtProviderStart: [0], sigintLeft: 0 });
+  });
+
+  it('Provider の起動が失敗した時は、サーバーを 1 回止めて 3（対照）', async () => {
+    const world = freshWorld('opens-now');
+    world.providerFailure = 'PROVIDER_START_FAILED_5002';
+    const end = await observeRemote(world);
+    expect(end).toStrictEqual({
+      ...unpublishedEnd(3, 1),
+      // The fake counts the attempt; it threw, so nothing was published.
+      publishCount: 1,
+    });
+  });
+
+  it('40 秒待っても、--pairing-expires 1m の期限は Provider を起こす時から 60 秒で、3 か所とも同じ', async () => {
+    const world = freshWorld('opens-after-40s');
+    const end = await observeRemote(world, {
+      provider: 'tailscale',
+      yes: true,
+      json: true,
+      pairingExpires: '1m',
+    });
+    const providerStart = world.providerStarts[0];
+    const remainingMs = (expiresAt: unknown): number | null =>
+      providerStart !== undefined && typeof expiresAt === 'number'
+        ? expiresAt - providerStart.time
+        : null;
+    const statePath = join(world.configDir, 'remote.json');
+    const state = parseJsonOrNull(
+      existsSync(statePath) ? readFileSync(statePath, 'utf8') : undefined
+    );
+    const printed = dig(
+      parseJsonOrNull(world.stdout[world.stdout.length - 1]),
+      'pairing',
+      'expiresAt'
+    );
+    expect({
+      exitCode: end.exitCode,
+      file: remainingMs(dig(providerStart?.pairing?.body, 'expiresAt')),
+      state: remainingMs(dig(state, 'pairing', 'expiresAt')),
+      json: remainingMs(typeof printed === 'string' ? Date.parse(printed) : null),
+    }).toStrictEqual({ exitCode: 0, file: 60_000, state: 60_000, json: 60_000 });
+  });
+
+  it('合言葉のファイルは待つ間は無く、Provider を起こす時に、サーバーへ渡した道に 0600 で在る', async () => {
+    const world = freshWorld('opens-after-40s');
+    const whileWaiting: boolean[] = [];
+    world.afterSpawn.push({
+      ms: 20_000,
+      run: () => whileWaiting.push(existsSync(world.pairingPath)),
+    });
+    const end = await observeRemote(world);
+    const file = world.providerStarts[0]?.pairing ?? null;
+    const shownCode = /\/login#code=([0-9A-Z]+)/.exec(world.allOutput())?.[1];
+    const sessionToken = dig(file?.body, 'sessionToken');
+    expect({
+      exitCode: end.exitCode,
+      whileWaiting,
+      atProviderStart:
+        file === null
+          ? null
+          : {
+              defaultPath: file.path === world.pairingPath,
+              mode: file.mode,
+              hashOfShownCode:
+                shownCode !== undefined &&
+                dig(file.body, 'pairingHash') === sha256(shownCode),
+              tokenOfStartedServer:
+                typeof sessionToken === 'string' &&
+                world.spawnEvents[0]?.env.CM_AUTH_TOKEN_HASH === sha256(sessionToken),
+            },
+    }).toStrictEqual({
+      exitCode: 0,
+      whileWaiting: [false],
+      atProviderStart: {
+        defaultPath: true,
+        mode: 0o600,
+        hashOfShownCode: true,
+        tokenOfStartedServer: true,
+      },
+    });
+  });
+
+  const STALE_PAIRING = 'STALE_PAIRING_FILE_5002';
+
+  it('前の remote の古い合言葉のファイルは子を起こす時に無く、すぐ開けば新しい物に替わる', async () => {
+    const world = freshWorld('opens-now');
+    writeFileSync(world.pairingPath, STALE_PAIRING, { mode: 0o600 });
+    const end = await observeRemote(world);
+    const left = existsSync(world.pairingPath) ? readFileSync(world.pairingPath, 'utf8') : null;
+    expect({
+      exitCode: end.exitCode,
+      presentAtSpawn: world.spawnEvents.map((spawn) => spawn.pairingFilePresent),
+      replaced: left !== null && left !== STALE_PAIRING,
+    }).toStrictEqual({ exitCode: 0, presentAtSpawn: [false], replaced: true });
+  });
+
+  it('前の remote の古い合言葉のファイルは子を起こす時に無く、開く前に終わった後も無い', async () => {
+    const world = freshWorld('exits-before-open');
+    writeFileSync(world.pairingPath, STALE_PAIRING, { mode: 0o600 });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      presentAtSpawn: world.spawnEvents.map((spawn) => spawn.pairingFilePresent),
+    }).toStrictEqual({ end: unpublishedEnd(3, 1), presentAtSpawn: [false] });
+  });
+
+  it('remote-only で遠隔の口を探せない時は、起こさずに 3 で、前の remote の古い合言葉のファイルも残らない（対照）', async () => {
+    const world = freshWorld('opens-now');
+    writeFileSync(world.pairingPath, STALE_PAIRING, { mode: 0o600 });
+    world.ingressPortFailure = 'NO_FREE_PORT_5002';
+    const end = await observeRemote(world, {
+      provider: 'tailscale',
+      yes: true,
+      auth: 'remote-only',
+    });
+    expect({ end, spawned: world.generation }).toStrictEqual({
+      end: unpublishedEnd(3, 0),
+      spawned: 0,
+    });
+  });
+
+  it('合言葉のファイルを作れない時は、例外を出さず、公開せず、サーバーを 1 回止めて 3', async () => {
+    const world = freshWorld('opens-now');
+    mkdirSync(world.pairingPath);
+    const end = await observeRemote(world);
+    expect(end).toStrictEqual({
+      ...unpublishedEnd(3, 1),
+      // The folder this test put at the path is what is still there.
+      pairingFileLeft: true,
+    });
+  });
+
+  it('平文の合言葉は、出力（QR の代わりの URL の行を除く）・安全の記録・子の環境に出ない（対照）', async () => {
+    const cases: ReadonlyArray<readonly [string, StartScene, boolean]> = [
+      ['成功', 'opens-now', false],
+      ['終わった', 'exits-before-open', false],
+      ['開かない', 'stays-alive', false],
+      ['中止', 'stays-alive', true],
+    ];
+    const seen: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const [label, scene, cancelled] of cases) {
+      const world = freshWorld(scene);
+      if (cancelled) world.afterSpawn.push({ ms: 5_500, run: () => world.pressCtrlC() });
+      await observeRemote(world);
+      const count = (text: string): number =>
+        world.secrets.filter((secret) => text.includes(secret)).length;
+      seen[label] = {
+        secretsMade: world.secrets.length > 0,
+        spawned: world.spawnEvents.length,
+        inOutput: count(
+          outputLines(world)
+            .filter((line) => !/^\[INFO\] {3}https:\/\/\S+\/login#code=[0-9A-Z]{26}$/.test(line))
+            .join('\n')
+        ),
+        inSecurityLog: count(JSON.stringify(world.securityEvents)),
+        inChildEnv: count(JSON.stringify(world.spawnEvents.map((spawn) => spawn.env))),
+      };
+      expected[label] = {
+        secretsMade: true,
+        spawned: 1,
+        inOutput: 0,
+        inSecurityLog: 0,
+        inChildEnv: 0,
+      };
+    }
+    expect(seen).toStrictEqual(expected);
+  });
+
+  it('start の安全の記録は、中止と終わったが failure、まだ起動中が warning で、1 つずつ', async () => {
+    const cases: ReadonlyArray<readonly [string, StartScene, boolean]> = [
+      ['中止', 'stays-alive', true],
+      ['終わった', 'exits-before-open', false],
+      ['まだ起動中', 'stays-alive', false],
+    ];
+    const seen: Record<string, unknown> = {};
+    for (const [label, scene, cancelled] of cases) {
+      const world = freshWorld(scene);
+      if (cancelled) world.afterSpawn.push({ ms: 5_500, run: () => world.pressCtrlC() });
+      await observeRemote(world);
+      seen[label] = world.securityEvents
+        .filter((event) => event.command === 'start')
+        .map(({ action, details }) => ({ action, details }));
+    }
+    expect(seen).toStrictEqual({
+      中止: [{ action: 'failure', details: 'Daemon start cancelled (PID: 42001)' }],
+      終わった: [{ action: 'failure', details: 'Daemon exited before listening (PID: 42001)' }],
+      まだ起動中: [{ action: 'warning', details: 'Daemon still starting (PID: 42001)' }],
+    });
+  });
+
+  it('待つ間に別の端末がサーバーを起こし直していたら、公開せず、そのサーバーを止めない', async () => {
+    const world = freshWorld('stays-alive');
+    world.afterSpawn.push({ ms: 20_000, run: () => world.replaceWithOtherServer() });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      otherStillRunning: world.otherRunning,
+      leftAloneLines: countExact(
+        world,
+        '[WARN] Another CommandMate server (PID: 43001) is running now, so it was left alone.'
+      ),
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 0),
+      otherStillRunning: true,
+      leftAloneLines: 1,
+    });
+  });
+
+  const UNKNOWN_STATUS_CASES: ReadonlyArray<{
+    label: string;
+    answer: () => ReturnType<DaemonManager['getStatus']>;
+  }> = [
+    {
+      label: '例外を投げた',
+      answer: () => Promise.reject(new Error('STATUS_CHECK_FAILED_5002')),
+    },
+    {
+      label: '動いていると言うが pid が無い',
+      answer: () => Promise.resolve({ running: true }),
+    },
+  ];
+
+  for (const status of UNKNOWN_STATUS_CASES) {
+    it(`片付けの前の getStatus() が${status.label}時は、自分の物と言えないので止めない`, async () => {
+      const world = freshWorld('opens-now');
+      world.identityOk = false;
+      const originalGetStatus = DaemonManager.prototype.getStatus;
+      vi.spyOn(DaemonManager.prototype, 'getStatus').mockImplementation(function (
+        this: DaemonManager
+      ) {
+        return world.generation > 0 ? status.answer() : originalGetStatus.call(this);
+      });
+      const end = await observeRemote(world);
+      expect({
+        end,
+        leftAloneLines: countExact(
+          world,
+          '[WARN] Could not confirm which server is running, so it was left alone. Check with "commandmate status".'
+        ),
+      }).toStrictEqual({ end: unpublishedEnd(3, 0), leftAloneLines: 1 });
+    });
+  }
+
+  it('開いて生きていても身元が合わなければ、公開せず、サーバーを 1 回止めて 3（対照）', async () => {
+    const world = freshWorld('opens-now');
+    world.identityOk = false;
+    const end = await observeRemote(world);
+    expect({
+      end,
+      refusingLines: countContaining(world, 'Refusing to publish'),
+    }).toStrictEqual({ end: unpublishedEnd(3, 1), refusingLines: 1 });
   });
 });
