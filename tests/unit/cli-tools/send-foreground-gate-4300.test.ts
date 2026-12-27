@@ -192,6 +192,13 @@ function pasteCalls(): number {
     .length;
 }
 
+/** codex is given a short body as a paste (Issue #4759): none typed, and one `paste-buffer` reached. */
+function expectPastedOnce(error: unknown): void {
+  expect(bodyKeysSent()).toBe(0);
+  expect(h.execCalls.filter((c) => c.file === 'tmux' && c.args[0] === 'paste-buffer')).toHaveLength(1);
+  expect((error as Error).message).toContain(BODY_REACHED);
+}
+
 function anyKeys(): number {
   return (
     bodyKeysSent() +
@@ -245,7 +252,8 @@ describe('[#4300] a send into a pane whose shell is in the foreground types noth
     h.bypassCheck = true;
     h.loadBufferPasses = id === 'codex';
     const error = await send(id, SHORT_BODY);
-    expect(bodyKeysSent()).toBeGreaterThan(0);
+    if (id === 'codex') expectPastedOnce(error);
+    else expect(bodyKeysSent()).toBeGreaterThan(0);
     expect((error as Error).message).toContain(BODY_REACHED);
   });
 
@@ -262,7 +270,8 @@ describe('[#4300] negative: a foreground that is not the shell, or is not known,
     h.foreground = NODE;
     h.loadBufferPasses = id === 'codex';
     const error = await send(id, SHORT_BODY);
-    expect(bodyKeysSent()).toBeGreaterThan(0);
+    if (id === 'codex') expectPastedOnce(error);
+    else expect(bodyKeysSent()).toBeGreaterThan(0);
     expect((error as Error).message).toContain(BODY_REACHED);
     expect(h.execCalls.some((c) => c.file === 'ps')).toBe(false);
   });
@@ -270,15 +279,17 @@ describe('[#4300] negative: a foreground that is not the shell, or is not known,
   it.each(ROWS)('%s — a non-exec wrapper (bash, tpgid != pane_pid): the body is typed', async (id) => {
     h.foreground = WRAPPER_BASH;
     h.loadBufferPasses = id === 'codex';
-    await send(id, SHORT_BODY);
-    expect(bodyKeysSent()).toBeGreaterThan(0);
+    const error = await send(id, SHORT_BODY);
+    if (id === 'codex') expectPastedOnce(error);
+    else expect(bodyKeysSent()).toBeGreaterThan(0);
   });
 
   it.each(ROWS)('%s — foreground unreadable (unknown): the body is typed', async (id) => {
     h.foreground = UNREADABLE;
     h.loadBufferPasses = id === 'codex';
-    await send(id, SHORT_BODY);
-    expect(bodyKeysSent()).toBeGreaterThan(0);
+    const error = await send(id, SHORT_BODY);
+    if (id === 'codex') expectPastedOnce(error);
+    else expect(bodyKeysSent()).toBeGreaterThan(0);
   });
 });
 

@@ -14,7 +14,9 @@ export const logger = createLogger('cli-tools/submit-verified-sender');
 
 /**
  * Largest body typed as keystrokes (`send-keys -l`); anything longer is pasted
- * (Issue #2464).
+ * (Issue #2464), for every tool. A tool that passes
+ * {@link SubmitVerifiedSendParams.pasteShortBody} has most bodies up to this
+ * size pasted too (Issue #4759, {@link pastesBody}).
  *
  * The limit is the pty's, not tmux's. tmux hands the pane the whole argv —
  * 16,320 bytes arrived intact on tmux 3.5a, and past ~16.3 KB `send-keys`
@@ -180,12 +182,25 @@ export interface SubmitVerifiedSendParams {
    * part; for any other the flag is ignored. A body that does not appear within
    * {@link typedBodyAttempts} reads THROWS before Enter, with nothing submitted.
    * Default false: the fixed {@link textInputWaitMs} alone, as before.
+   *
+   * Only about a body that is typed. One pasted because of
+   * {@link pasteShortBody} gets the same check whatever this says.
    */
   awaitTypedBody?: boolean;
   /**
-   * Composer reads while waiting for a typed body (only with
-   * {@link awaitTypedBody}). Default DEFAULT_TYPED_BODY_ATTEMPTS (100, i.e. 5 s
-   * at the poll interval).
+   * Paste a body of at most {@link LITERAL_SEND_MAX_BYTES} as well, instead of
+   * typing it (Issue #4759). {@link pastesBody} names the ones still typed.
+   *
+   * Enter then waits, as for a typed body under {@link awaitTypedBody}, until
+   * the composer shows the whole body. So only a tool whose whole composer can
+   * be read may pass this (codex alone today): for any other, every such send
+   * waits 5 s and fails. Default false.
+   */
+  pasteShortBody?: boolean;
+  /**
+   * Composer reads while waiting for a typed body (with {@link awaitTypedBody})
+   * or a short pasted one ({@link pasteShortBody}). Default
+   * DEFAULT_TYPED_BODY_ATTEMPTS (100, i.e. 5 s at the poll interval).
    */
   typedBodyAttempts?: number;
   /**
@@ -223,6 +238,22 @@ export interface SubmitVerifiedSendParams {
    * changes.
    */
   beforeBody?: () => void;
+}
+
+/**
+ * Whether a body is pasted rather than typed: every body longer than
+ * {@link LITERAL_SEND_MAX_BYTES} (Issue #2464), and with `pasteShortBody` the
+ * shorter ones too (Issue #4759), except
+ *
+ *   - one whose first character that is not a blank is `/` or `!`: the TUI reads
+ *     it as a command while it is typed;
+ *   - an empty or blank one: `load-buffer` is expected to make no buffer from
+ *     empty input, and `paste-buffer` would then fail.
+ */
+export function pastesBody(message: string, pasteShortBody = false): boolean {
+  if (Buffer.byteLength(message, 'utf8') > LITERAL_SEND_MAX_BYTES) return true;
+  const first = message.trimStart().charAt(0);
+  return pasteShortBody && first !== '' && first !== '/' && first !== '!';
 }
 
 /** A tool's readiness test for the frames read under the input lock (Issue #4040). */

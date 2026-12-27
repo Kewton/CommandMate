@@ -3,7 +3,8 @@
  * `src/`, and none of the test's fakes).
  *
  * A body of 512 bytes or fewer is pasted unless its first character that is not a blank is `/` or
- * `!`. A longer one was pasted before. Enter follows only when the composer shows the whole body.
+ * `!`, or it has no such character. A longer one was pasted before. Enter follows only
+ * when the composer shows the whole body.
  */
 
 export type Route = 'paste' | 'keys';
@@ -75,6 +76,8 @@ export const CARRIED: readonly CarriedBody[] = [
   { name: '[対照] `/` first and `;` last', body: '/status;', route: 'keys', chars: 8, bytes: 8 },
   { name: '[先に赤] a blank line between lines', body: 'one\ntwo\n\nthree', route: 'paste', chars: 14, bytes: 14 },
   { name: '[先に赤] `/` first on the second line', body: 'read\n/tmp/a', route: 'paste', chars: 11, bytes: 11 },
+  { name: '[対照] an empty message', body: '', route: 'keys', chars: 0, bytes: 0 },
+  { name: '[対照] only blanks', body: '   ', route: 'keys', chars: 3, bytes: 3 },
 ];
 
 export type CarriedObservation = Observation & { chars: number; bytes: number };

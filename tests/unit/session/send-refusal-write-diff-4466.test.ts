@@ -504,7 +504,14 @@ describe('the gate itself', () => {
     const w = await world(tool, 'on');
     w.run(ready(tool));
     await send({});
-    expect(tmux.typed).toEqual([`send-keys -t =${resolveSessionName(tool, WT)}: -l -- ${BODY}`]);
+    const target = `=${resolveSessionName(tool, WT)}:`;
+    // Issue #4759: codex is given it as a paste. The buffer's number is the process's own.
+    const buffer = /^load-buffer -b (cm-send-\d+-\d+) -$/.exec(tmux.typed[0] ?? '')?.[1];
+    expect(tmux.typed).toEqual(
+      tool === 'codex'
+        ? [`load-buffer -b ${buffer} -`, `stdin ${BODY}`, `paste-buffer -p -r -d -b ${buffer} -t ${target}`]
+        : [`send-keys -t ${target} -l -- ${BODY}`]
+    );
   });
 
   it('sees the body in the rows of a send that went through', async () => {

@@ -537,7 +537,10 @@ describe('a call that carries the body comes after the ticket was marked', () =>
 
   // Past the size the shared sender types, so it pastes.
   const LONG = `${BODY} ${'x'.repeat(4_000)}`;
-  it.each(TOOLS.flatMap((tool) => [[tool, 'typed', BODY], [tool, 'pasted', LONG]] as const))('%s, %s', async (tool, way, content) => {
+  /** codex is given a short body as a paste too (Issue #4759). */
+  const short = (tool: Tool) =>
+    tool === 'codex' ? ([tool, 'a short body, pasted', BODY, 'pasted'] as const) : ([tool, 'typed', BODY, 'typed'] as const);
+  it.each(TOOLS.flatMap((tool) => [short(tool), [tool, 'pasted', LONG, 'pasted']] as const))('%s, %s', async (tool, _title, content, way) => {
     const w = setup(tool);
     await settled(callRoute(JSON.stringify({ content, cliToolId: tool })));
     expect(unmarked()).toEqual([]);
