@@ -118,7 +118,7 @@ commandmate stop
 DB=~/.commandmate/data/cm.db
 ls -l "$(dirname "$DB")/db-backups/"
 
-# 3. Save the current database with SQLite's backup feature (includes committed updates still in the WAL)
+# 3. Save the current database with the backup feature of SQLite. It includes committed updates still in the WAL
 sqlite3 "$DB" ".backup '$DB.before-restore'"
 
 # 4. Put the copy in its place and delete -wal and -shm
@@ -153,7 +153,7 @@ CommandMate cannot use its database, so it stopped before opening the port.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
-| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on (a wrong certificate file is `2`) | Read `Reason:` and `Next step:`, fix the cause, then start it again |
+| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on (a certificate file that is missing, unreadable or too large is `2`) | Read `Reason:` and `Next step:`, fix the cause, then start it again |
 | `1` | Another process is using the port or the database | Stop the server or tool that uses it, then start again. It may work once the port or database is free |
 
 - While another process is using the database, the server waits a second after each failed try and opens it again. A try may itself wait several seconds, so the tries are more than a second apart. Once 60 seconds have passed since the first failure, it makes no new try and ends
@@ -167,13 +167,15 @@ Follow these steps when `Next step:` says `The file is damaged or is not a Comma
 
 1. **First check that the location in `Database:` is your database.** If it is another file, correct `CM_DB_PATH` and start again. Overwrite nothing at that location, and do not go on to the steps below
 2. Stop all servers that use this database (including `--issue` servers), then move **every one that exists** of the main file, `-wal` and `-shm` to another folder and keep them. Step 3 of the section above (`.backup`) can fail on a damaged database, so in this case only, save it by moving
-3. Check that none of the three (the main file, `-wal` and `-shm`) is left in its original place. **If even one is left, do not go on.** If none is, put a copy from `db-backups/`, or your own backup, in the database's place with `cp -n` (which does not overwrite an existing file)
-4. Start the CommandMate version you have now. It applies the migrations that are needed when it starts
+3. Check that none of the three (the main file, `-wal` and `-shm`) is left in its original place. **If even one is left, do not go on.** If none is, put a copy from `db-backups/`, or your own backup, in the database's place with `cp -n` (which does not overwrite an existing file). Of the copies whose name starts with the file name of your database, pick the one with the newest time
+4. Check with `ls -l` that the copy is in place. **If it is not, do not start the server** (it would create a new, empty database). If it is, start the CommandMate version you have now. It applies the migrations that are needed when it starts
 
 **Updates made after the copy was taken (conversation history, settings changes, and so on) do not come back.**
 
+Paste the commands one block at a time, in order, in the same terminal. In `DB=`, write the location shown after `Database:` in the log.
+
 ```bash
-# 2. Stop, then move everything that exists to another folder (DB is the location in the log's Database: line)
+# 2. Stop, then move everything that exists to another folder
 commandmate stop
 DB=~/.commandmate/data/cm.db
 KEEP="$(dirname "$DB")/damaged-$(date +%Y%m%d-%H%M%S)"
@@ -182,15 +184,23 @@ for f in "$DB" "$DB-wal" "$DB-shm"; do
   if [ -e "$f" ]; then mv "$f" "$KEEP/"; fi
 done
 
-# 3. Check that nothing is left in the original place
-#    Go on when all three say "No such file or directory". If even one file is listed, do not go on
+# 3. Check that nothing is left in the original place, and list the copies
 ls -l "$DB" "$DB-wal" "$DB-shm"
-
-#    Pick a copy and put it in the database's place (its name starts with the file name of $DB; -n does not overwrite an existing file)
 ls -l "$(dirname "$DB")/db-backups/"
+```
+
+Go on when the first `ls` says `No such file or directory` for all three. If even one file is listed, do not go on. In the `cp` below, change the name of the copy to the one you picked from the list before you paste it.
+
+```bash
+# 3. Put the copy you picked where the database was, and check that it is there
 cp -n "$(dirname "$DB")/db-backups/cm.db.v61-to-v62.<time>.<id>.sqlite" "$DB"
 chmod 600 "$DB"
+ls -l "$DB"
+```
 
+If the last `ls` lists the database file, start the server. If it says `No such file or directory`, do not start it. Correct the name of the copy and put it in place again.
+
+```bash
 # 4. Start the version you have now
 commandmate start --daemon
 ```
