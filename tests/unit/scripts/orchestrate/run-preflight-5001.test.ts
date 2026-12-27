@@ -5,14 +5,16 @@
  * `deps.spawnSync` of this bench. `git` is the real one, on repositories under os.tmpdir() that are
  * made once and never written to by a row; a row may put one false answer in the place of one git call.
  * `commandmate` is always a fake that answers with raw text. Any other command fails the test. Nothing
- * reaches the real origin, a server, the network or a person's settings. Only B1 and B21 start the
- * product as a child.
+ * reaches the real origin, a server, the network or a person's settings. Only B1, B21 and
+ * B40 start the product as a child.
  *
- * Each row carries one mark: `[先に赤]` calls the product and is red until it exists, by the value it
- * observes and not by a failed import; `[対照]` checks the test's own tools and is green from the start.
+ * Each row up to B35 carries one mark: `[先に赤]` calls the product and was red until it existed, by the
+ * value it observed and not by a failed import; `[対照]` checks the test's own tools and was green from the
+ * start. The rows after B35 came with the product and carry none.
  *
  * What the product is held to here, beside the exits:
- *   - the line for people of a row starts with `<name>:` and holds `given` and `found` as they are in the JSON;
+ *   - the line for people of a row starts with `<name>:`, and when the row disagrees it holds `given` and `found`
+ *     as they are in the JSON;
  *   - `base` is given the HEAD of the worktree and finds the develop of the remote;
  *   - a place is given and found as an absolute path; a thing that is not there is found as `missing`;
  *   - an Issue outside the range is given as the Issue and finds the range.
@@ -28,6 +30,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { walkTree } from '@tests/helpers/tolerant-walk';
+import { main as productMain } from '../../../../scripts/orchestrate/run-preflight.mjs';
 import {
   type Branch,
   type Named,
@@ -368,9 +371,7 @@ const NO_ROW: Row = {
 };
 
 async function loadMain(): Promise<Main | null> {
-  if (!fs.existsSync(PRODUCT)) return null;
-  const loaded = (await import(/* @vite-ignore */ pathToFileURL(PRODUCT).href)) as { main: Main };
-  return loaded.main;
+  return productMain as Main;
 }
 
 type Key = 'wt' | 'worktree' | 'run-dir' | 'issues' | 'issue' | 'head' | 'log' | 'contract' | 'task';
@@ -586,6 +587,22 @@ describe('in front of a heavy run (#5001)', () => {
       timeout: CHILD_TIMEOUT_MS,
     });
     expect({ code: child.status, out: child.stdout }).toEqual({ code: 2, out: '' });
+  });
+
+  it('B40 started through a symlink without arguments it still runs: 2 with its usage, not a silent 0', () => {
+    const link = path.join(mkTemp(), 'linked.mjs');
+    fs.symlinkSync(PRODUCT, link);
+    const child = spawnSync(process.execPath, [link], {
+      cwd: elsewhere,
+      encoding: 'utf8',
+      env: { ...gitEnv(), PATH: path.join(root, 'template') },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect({ code: child.status, out: child.stdout, usage: child.stderr.includes('usage: run-preflight.mjs') }).toEqual({
+      code: 2,
+      out: '',
+      usage: true,
+    });
   });
 });
 
@@ -865,6 +882,12 @@ describe('the run folder, the record and the log (#5001)', () => {
     expect(seen(result, 'record')).toEqual(held ? { exit: 0, record: 'ok' } : { exit: 63, record: 'mismatch' });
     if (!held) expect(namedOf(result, 'record')).toEqual(names(issue, issues));
   });
+
+  it('B37 without a log the range is still read: an Issue outside it is 63, and both are named', async () => {
+    const result = await run({ place: 'contains' }, { issues: '4368-4370', issue: '4371', log: 'none' });
+    expect(seen(result, 'record')).toEqual({ exit: 63, record: 'mismatch' });
+    expect(namedOf(result, 'record')).toEqual(names('4371', '4368-4370'));
+  });
 });
 
 describe('the contract and the task (#5001)', () => {
@@ -928,6 +951,18 @@ describe('the contract and the task (#5001)', () => {
     },
   ])('[先に赤] B33 $title: $expected.exit', async ({ task, contract, expected }) => {
     expect(seen(await run({ place: 'contains', task: task() }, { contract }), 'task', 'contract')).toEqual(expected);
+  });
+
+  it('B38 the answer is of another task: 61, and its contract is not held against the given one', async () => {
+    const result = await run({ place: 'contains', task: taskAnswer({ id: 'task-4999' }) });
+    expect(seen(result, 'task', 'contract')).toEqual({ exit: 61, task: 'unreadable', contract: 'unreadable' });
+  });
+
+  it('B49 the contract is a folder: 63', async () => {
+    const folder = '.commandmate/tasks';
+    const result = await run({ place: 'contains', task: taskAnswer({ contractPath: folder }) }, { contract: folder });
+    expect(seen(result, 'contract', 'task')).toEqual({ exit: 63, contract: 'mismatch', task: 'ok' });
+    expect(namedOf(result, 'contract')).toEqual(names(path.join(at('contains'), folder), 'not a file'));
   });
 });
 
@@ -994,6 +1029,132 @@ describe('what cannot be read is not read as agreeing (#5001)', () => {
     const people = await runArgv(world, request(world, given));
     expect({ code: people.code, out: people.out }).toEqual({ code: 61, out: [] });
     for (const name of ['path', 'head', 'task'] as const) expect(people.err).toContain(lineOf(result, name));
+  });
+
+  it('B41 the worktree is not there and ls fails: 61, and the line has both reasons', async () => {
+    const result = await run({ place: 'contains', worktree: path.join(root, 'no-such-worktree'), ls: failed(1) });
+    expect(seen(result, 'path')).toEqual({ exit: 61, path: 'unreadable' });
+    expect(lineOf(result, 'path')).toContain('commandmate ls: exit 1');
+    expect(lineOf(result, 'path')).toContain('フォルダーが無い');
+  });
+
+  it('B42 the given place is a folder outside any git repository: 61, and what would be read there is not checked', async () => {
+    const result = await run({ place: 'contains', worktree: elsewhere });
+    expect(seen(result, 'path', 'base', 'head', 'contract')).toEqual({
+      exit: 61,
+      path: 'unreadable',
+      base: 'not-checked',
+      head: 'not-checked',
+      contract: 'not-checked',
+    });
+  });
+
+  it('B48 the run folder is a symlink that leads to itself: 61, not read as missing', async () => {
+    const dir = mkTemp();
+    const loop = path.join(dir, 'loop');
+    fs.symlinkSync(path.join(dir, 'back'), loop);
+    fs.symlinkSync(loop, path.join(dir, 'back'));
+    const result = await run({ place: 'contains' }, { 'run-dir': loop });
+    expect(seen(result, 'run-dir')).toEqual({ exit: 61, 'run-dir': 'unreadable' });
+    expect(lineOf(result, 'run-dir')).toContain('ELOOP');
+  });
+
+  it.each([
+    { title: 'ls ends 1', row: 'path', world: () => ({ ls: { ...lsAnswer(at('contains')), status: 1 } }) },
+    {
+      title: 'ls-remote ends 128',
+      row: 'base',
+      world: () => ({ git: instead(isLsRemote, { ...text(`${commits[2]}\trefs/heads/develop\n`), status: 128 }) }),
+    },
+  ] satisfies { title: string; row: RowName; world: () => Partial<World> }[])(
+    'B51 $title with a whole answer printed: 61, and the answer is not used',
+    async ({ row, world }) => {
+      expect(seen(await run({ place: 'contains', ...world() }), row)).toEqual({ exit: 61, [row]: 'unreadable' });
+    }
+  );
+
+  it('B52 a shallow clone without the commit: the line says how to get the whole history', async () => {
+    const result = await run({ place: 'shallowStale' });
+    expect(seen(result, 'base')).toEqual({ exit: 61, base: 'unreadable' });
+    expect(lineOf(result, 'base')).toContain('git fetch --unshallow');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Table B: the lines for people
+// ---------------------------------------------------------------------------
+
+describe('the lines for people (#5001)', () => {
+  it.each([
+    { place: 'contains', exit: 0, last: 'run-preflight: exit 0', stops: 0 },
+    { place: 'behind', exit: 63, last: '始めない。対応は docs/orchestrate/exit-codes.md の run-preflight の節', stops: 1 },
+    { place: 'unreadable', exit: 61, last: '始めない。対応は docs/orchestrate/exit-codes.md の run-preflight の節', stops: 1 },
+  ] satisfies { place: Place; exit: number; last: string; stops: number }[])(
+    'B43 at $exit the last line is "$last"',
+    async ({ place, exit, last, stops }) => {
+      const result = await run({ place });
+      expect({
+        exit: result.code,
+        last: result.err[result.err.length - 1],
+        stops: result.err.filter((line) => line.includes('始めない')).length,
+      }).toEqual({ exit, last, stops });
+    }
+  );
+
+  it('B44 an id the list does not have: the line says to sync, or to look at the port', async () => {
+    const result = await run({ place: 'contains', ls: json([{ id: 'thing', path: at('contains') }]) });
+    expect(lineOf(result, 'path')).toContain('commandmate sync');
+    expect(lineOf(result, 'path')).toContain('CM_PORT');
+  });
+
+  it('B44 no record file yet: the line says it will be made, and the exit is still 0', async () => {
+    const result = await run({ place: 'contains' }, { 'run-dir': mkTemp() });
+    expect(result.code).toBe(0);
+    expect(lineOf(result, 'record')).toContain('run-4368-4370,5001.jsonl は新しく作られる');
+  });
+
+  it('B44 the record file is there: the line does not say it will be made', async () => {
+    const dir = mkTemp();
+    fs.writeFileSync(path.join(dir, 'run-4368-4370,5001.jsonl'), '');
+    const result = await run({ place: 'contains' }, { 'run-dir': dir });
+    expect(seen(result, 'record')).toEqual({ exit: 0, record: 'ok' });
+    expect(lineOf(result, 'record')).not.toContain('新しく作られる');
+  });
+
+  it('B45 a listed place with a line break and an ESC: no line more, no control character, and the JSON keeps it', async () => {
+    const listed = `${at('contains')}\nbase: ok\u001b[31m`;
+    const plain = await run({ place: 'contains', ls: lsAnswer(path.join(root, 'no-such-worktree')) });
+    const result = await run({ place: 'contains', ls: lsAnswer(listed) });
+    expect(seen(plain, 'path')).toEqual({ exit: 63, path: 'mismatch' });
+    expect({
+      ...seen(result, 'path'),
+      found: rowOf(result, 'path').found,
+      lines: result.err.length,
+      control: result.err.filter((line) => /\p{Cc}/u.test(line)),
+    }).toEqual({ exit: 63, path: 'mismatch', found: listed, lines: plain.err.length, control: [] });
+  });
+
+  it('B50 a log that is not there yet is told as such, not as missing', async () => {
+    const result = await run({ place: 'contains' });
+    expect(seen(result, 'record')).toEqual({ exit: 0, record: 'ok' });
+    expect(lineOf(result, 'record')).toContain('まだ無い（これから書く）');
+    expect(lineOf(result, 'record')).not.toContain('missing');
+  });
+
+  it('B46 an output that throws is unexpected: 1', () => {
+    const world: World = { place: 'contains' };
+    const err: string[] = [];
+    const code = productMain([...request(world), '--json'], {
+      spawnSync: benchSpawn(world, [], []),
+      cwd: elsewhere,
+      env: gitEnv(),
+      fs,
+      stdout: () => {
+        throw new Error('the output is closed');
+      },
+      stderr: (line: string) => err.push(line),
+    });
+    expect({ code, last: err[err.length - 1] }).toEqual({ code: 1, last: 'run-preflight: unexpected error: the output is closed' });
   });
 });
 
@@ -1064,6 +1225,25 @@ describe('the arguments (#5001)', () => {
     { title: 'the override twice', argv: () => request(contains, {}, [...BASE_OVERRIDE, ...BASE_OVERRIDE]) },
   ])('[先に赤] B15 $title: 2, and nothing is read', async ({ argv }) => {
     const result = await runArgv(contains, [...argv(), '--json']);
+    expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
+  });
+
+  it.each(['4368..4370', '4368-', 'all'])('B36 the range is written as %s: 2, and nothing is read', async (issues) => {
+    const result = await runArgv(contains, [...request(contains, { issues }), '--json']);
+    expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
+  });
+
+  it.each([
+    { title: 'ESC', character: '\u001b' },
+    { title: 'NEL', character: '\u0085' },
+    { title: 'U+2028', character: '\u2028' },
+  ])('B39 $title in the reason of the override: 2, and nothing is read', async ({ character }) => {
+    const result = await runArgv(contains, [...request(contains, {}, [`base=one${character}two`]), '--json']);
+    expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
+  });
+
+  it('B47 a value that starts with - is not a value: 2, and nothing is read', async () => {
+    const result = await runArgv(contains, [...request(contains, { task: '-h' }), '--json']);
     expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
   });
 });
