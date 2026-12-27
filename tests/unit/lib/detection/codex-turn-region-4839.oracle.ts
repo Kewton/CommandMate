@@ -264,6 +264,11 @@ function runningWithInactiveTurn(): CoreReading {
   return { status: RUNNING, activePrompt: false, turnActive: false, interrupted: false, atBottom: true, dialog: null };
 }
 
+/** One of the five yes/no spellings under the footer is a question, whatever the turn does (Issue #4933). */
+function waitingOnQuestion(reading: CoreReading): CoreReading {
+  return { ...reading, status: WAITING_PROMPT, activePrompt: true };
+}
+
 function alikeEntries<T extends { key: string }>(
   all: readonly T[],
   keys: readonly string[],
@@ -962,12 +967,13 @@ function buildT5Scenes(): T5Scene[] {
     '  enter to submit',
   ];
   for (const shape of confirmationShapes) {
+    const asks = shape === '  Continue? (y/n)';
     scenes.push(
       t5(
         `confirmation|${shape.trim()}`,
-        `[対照] confirmation shape under the closing rule (${shape.trim()}) -> running, turnActive stays false`,
+        `[対照] confirmation shape under the closing rule (${shape.trim()}) -> ${asks ? 'waiting, a prompt' : 'running'}, turnActive stays false`,
         [E1_LINE],
-        runningWithInactiveTurn(),
+        asks ? waitingOnQuestion(runningWithInactiveTurn()) : runningWithInactiveTurn(),
         DEFAULT_DRAFT,
         [MODEL, shape]
       )
@@ -976,9 +982,9 @@ function buildT5Scenes(): T5Scene[] {
   scenes.push(
     t5(
       'confirmation-none|Continue? (y/n)',
-      '[先に赤か未確認] confirmation shape under the closing rule with no end evidence -> running, turnActive true',
+      '[先に赤か未確認] confirmation shape under the closing rule with no end evidence -> waiting, a prompt, turnActive true',
       [REPLY_OK],
-      running(),
+      waitingOnQuestion(running()),
       DEFAULT_DRAFT,
       [MODEL, '  Continue? (y/n)']
     )

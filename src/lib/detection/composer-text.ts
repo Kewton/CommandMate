@@ -371,6 +371,215 @@ function isCodexFooterRow(chars: AttributedChar[], ruleColour: string | null, hi
   return text.startsWith('  ') && inked.length > 0 && inked.every((c) => !c.dim && c.fg !== null && c.fg !== ruleColour);
 }
 
+/** What the caller's own tables say about the text of one row; this module imports neither. */
+export interface CodexFooterRowTests {
+  isStatusBar(text: string): boolean;
+  endsInYesNo(text: string): boolean;
+  /** Whether it begins with the token codex folds a pasted text into: a draft, not a footer. */
+  startsWithPaste(text: string): boolean;
+}
+
+/** Where the footer under codex's composer ends. */
+export interface CodexFooterEnd {
+  /** Index of the last raw row that is the composer's or its footer's. */
+  row: number;
+  /** Whether its colours and shape say that the footer ends there, so that what is below is not codex's. */
+  decided: boolean;
+}
+
+/** What the footer hangs from. */
+interface CodexFooterTop {
+  /** The closing rule, or the last row before the footer when no rules are drawn. */
+  row: number;
+  ruled: boolean;
+  ruleColour: string | null;
+  /** Whether the composer was told from its look-alikes by its attributes. */
+  live: boolean;
+}
+
+/** One row under the composer, scanned with the attributes the rows above it left. */
+interface CodexFooterRow {
+  chars: AttributedChar[];
+  text: string;
+  /** Its characters but blanks and `\u00B7`: the ones whose colour says whose they are. */
+  inked: AttributedChar[];
+}
+
+/**
+ * The last row of the footer that runs on under codex's composer (Issue #4933).
+ *
+ * The footer ends in the thread's name, which can be any text, a `(y/n)` too, and
+ * can fold over rows; a shell's question can be drawn right under it. Only colour
+ * tells the two apart: a folded name goes on in the colour it had, or beside the
+ * `\u00B7` it was cut at. Key hints end the walk, because nothing after them is a name.
+ *
+ * A question that looks like a folded name (coloured, indented by two columns or more,
+ * no key hints between, and starting in the colour the row above ends in or with a
+ * `\u00B7`) is read as the name. So is one with a ` \u00B7 ` in it right under the rule, where
+ * a status bar would be. One that starts in that colour but is no footer row, like the
+ * rest of a row tmux cut at column 0, is left out of the footer, whose end is then not decided.
+ *
+ * @returns null when no end can be given: no composer, a ruled one without its
+ *   closing rule, no footer row under one without rules, or a broken escape sequence
+ */
+export function findCodexFooterEnd(rows: string[], is: CodexFooterRowTests): CodexFooterEnd | null {
+  const top = findCodexFooterTop(rows);
+  if (top === null) return null;
+  const under = codexRowsUnder(rows, top.row);
+  const first = under.next().value;
+  if (first === null) return null;
+  const kind = first === undefined ? 'none' : readFirstFooterRow(first, top, is);
+  if (first === undefined || kind === 'none') return top.ruled ? { row: top.row, decided: false } : null;
+  if (kind === 'bar') return followCodexFooter(under, first, top);
+  return { row: top.row + 1, decided: kind === 'whole' && top.live };
+}
+
+function findCodexFooterTop(rows: string[]): CodexFooterTop | null {
+  const composer = findCodexLiveComposerRow(rows);
+  if (composer < 0) return findUncolouredFooterTop(rows);
+  if (!isCodexRuleRow(rows[composer - 1])) {
+    let last = composer;
+    while (last + 1 < rows.length && !isBlankRow(rows[last + 1])) last++;
+    return { row: lastBlankRowAfter(rows, last), ruled: false, ruleColour: null, live: true };
+  }
+  const closing = rows.findIndex((row, i) => i > composer && isCodexRuleRow(row) && isCodexRulePair(rows, composer - 1, i));
+  return closing < 0 ? null : { row: closing, ruled: true, ruleColour: ruleInk(rows, closing), live: true };
+}
+
+/**
+ * The same where no live composer row is found: the bottom-most `\u203A` row has to do for
+ * the composer. A pane whose attributes are gone comes here, and so does a coloured one
+ * whose bottom-most `\u203A` row is a dialog's option.
+ */
+function findUncolouredFooterTop(rows: string[]): CodexFooterTop | null {
+  let glyph = rows.length - 1;
+  while (glyph >= 0 && !CODEX_PROMPT_GLYPH_PATTERN.test(stripAnsi(rows[glyph]))) glyph--;
+  if (glyph < 0) return null;
+  const rule = rows.findIndex((row, i) => i > glyph && isCodexRuleRow(row));
+  const ruled = rule >= 0;
+  return { row: ruled ? rule : lastBlankRowAfter(rows, glyph), ruled, ruleColour: null, live: false };
+}
+
+/** The last of the blank rows right after `row`, or `row` itself. */
+function lastBlankRowAfter(rows: string[], row: number): number {
+  let last = row;
+  while (last + 1 < rows.length && isBlankRow(rows[last + 1])) last++;
+  return last;
+}
+
+/**
+ * The rows under `top`, one at a time; null, and no more, at the first broken escape
+ * sequence. Lazy, so that one further down than the footer does not count.
+ */
+function* codexRowsUnder(rows: string[], top: number): Generator<CodexFooterRow | null, undefined> {
+  let state = NO_ATTRIBUTES;
+  for (let i = attributeScanStart(rows, top); i < rows.length; i++) {
+    if (!hasWholeEscapes(rows[i])) {
+      yield null;
+      return undefined;
+    }
+    const scanned = scanAttributedChars(`${rows[i]}\n`, state);
+    state = scanned[scanned.length - 1];
+    if (i <= top) continue;
+    const chars = scanned.slice(0, -1);
+    yield {
+      chars,
+      text: chars.map((c) => c.ch).join(''),
+      inked: chars.filter((c) => c.ch.trim() !== '' && c.ch !== '\u00B7'),
+    };
+  }
+  return undefined;
+}
+
+/**
+ * What the row right under the composer is: `none` of the footer; a footer row
+ * `alone`, since nothing shows whether the next one belongs to it; the `whole`
+ * footer; or a status `bar` that may go on. A row that begins with a paste token is
+ * never a bar: it is the draft of a box whose `\u203A` is not drawn.
+ */
+function readFirstFooterRow(
+  row: CodexFooterRow,
+  top: CodexFooterTop,
+  is: CodexFooterRowTests
+): 'none' | 'alone' | 'whole' | 'bar' {
+  const { text, inked } = row;
+  if (top.ruled && isCodexContextRow(text)) return 'whole';
+  if (!isCodexFooterRow(row.chars, top.ruleColour, false)) {
+    // Without a colour only the shape is left, and it covers this one row.
+    return inked.length > 0 && inked.every((c) => c.fg === null) && is.isStatusBar(text) ? 'alone' : 'none';
+  }
+  // A coloured question right under the composer: a bar has something before its name.
+  if (is.endsInYesNo(text) && !text.includes(' \u00B7 ')) return 'none';
+  if (is.startsWithPaste(text)) return 'alone';
+  const isBar = top.ruled ? / \u00B7(?: |$)/.test(text.trimEnd()) : is.isStatusBar(text);
+  return isBar ? 'bar' : 'alone';
+}
+
+/** The one footer row codex draws with its status bar off: key hints, if any, then `NN% context left`. */
+function isCodexContextRow(text: string): boolean {
+  const left = /\b\d{1,3}% context left$/.exec(text.trim());
+  if (left === null) return false;
+  const hints = text.trim().slice(0, left.index).trim();
+  return hints === '' || hints.split(' \u00B7 ').every((part) => CODEX_FOOTER_HINT.test(part));
+}
+
+/** Follow a status bar over the rows it folds onto. The end is decided unless the bar may still go on. */
+function followCodexFooter(
+  under: Iterable<CodexFooterRow | null>,
+  first: CodexFooterRow,
+  top: CodexFooterTop
+): CodexFooterEnd | null {
+  let at = top.row + 1;
+  let end = at;
+  let last = first;
+  let hasBadge = hasCodexBadge(first);
+  let open = isCutAtDot(first);
+  for (const row of under) {
+    if (row === null) return null;
+    at++;
+    if (row.text.trim() === '\u00B7') {
+      open = true;
+      continue;
+    }
+    const joined = open || row.text.trimStart().startsWith('\u00B7');
+    const sameColour = continuesColour(last, row);
+    const isFooter = isCodexFooterRow(row.chars, top.ruleColour, false);
+    if (!isFooter || !(joined || sameColour)) {
+      open = joined || sameColour || mayBeBarRow(row, hasBadge);
+      break;
+    }
+    end = at;
+    last = row;
+    hasBadge ||= hasCodexBadge(row);
+    open = isCutAtDot(row);
+  }
+  return { row: end, decided: top.live && !open };
+}
+
+/** Whether the bar was folded right after a separator. */
+function isCutAtDot(row: CodexFooterRow): boolean {
+  return row.text.trimEnd().endsWith('\u00B7');
+}
+
+/** Whether `row` starts in the colour `above`, a footer row, ended in, as folded text does. A blank row does not. */
+function continuesColour(above: CodexFooterRow, row: CodexFooterRow): boolean {
+  return row.inked.length > 0 && row.inked[0].fg === above.inked[above.inked.length - 1].fg;
+}
+
+/** Whether something is drawn at the right edge (`Plan mode`): the row below then starts in a colour of its own. */
+function hasCodexBadge(row: CodexFooterRow): boolean {
+  return /\S {2,}\S/.test(row.text);
+}
+
+/**
+ * Whether the row the walk stopped at may still be the bar. Its FIRST character has to
+ * be coloured: key hints with a warning have a coloured word further on.
+ */
+function mayBeBarRow(row: CodexFooterRow, hasBadge: boolean): boolean {
+  const startsInColour = row.text.startsWith('  ') && row.inked.length > 0 && row.inked[0].fg !== null;
+  return startsInColour && (hasBadge || row.text.includes(' \u00B7 '));
+}
+
 /**
  * The rule that closes a codex composer drawn between two rules (Issue #4837).
  *
@@ -694,9 +903,10 @@ export interface AttributedChar {
   bold: boolean;
   /**
    * The foreground colour as its SGR arguments (`'5;6'`, `'2;255;178;66'`,
-   * `'36'`), or null for the default. Only {@link readCodexGlyphRow} reads it
+   * `'36'`), or null for the default. {@link readCodexGlyphRow} reads it
    * (Issue #3927): a dialog paints its highlighted row's glyph and label in one
-   * colour.
+   * colour. So do the readers of codex's footer ({@link isCodexFooterRow},
+   * {@link findCodexFooterEnd}), which tell its rows by their colours.
    */
   fg: string | null;
   /** SGR 7 / 27: reverse video (Issue #4839 PR-3; only `turn-region.ts` reads it). */

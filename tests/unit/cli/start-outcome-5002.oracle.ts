@@ -2,8 +2,10 @@
  * Expected startup outcomes for Issue #5002.
  *
  * Written from the required behavior alone; this module imports nothing and
- * never reads the product. The remote rows are controls for the current
- * behavior (the remote command is intentionally unchanged here).
+ * never reads the product. The remote rows say what `commandmate remote` must
+ * do: publish only a server that opened, and otherwise stop the server it
+ * started exactly once and leave no pairing file. Only its `opens-now` row is a
+ * control (the behavior before the fix already matches it).
  */
 
 export type StartEntry = 'start-daemon' | 'quickstart' | 'update' | 'remote';
@@ -99,11 +101,11 @@ const UPDATE_ROWS: Record<StartScene, StartOutcomeObservation> = {
 
 const REMOTE_ROWS: Record<StartScene, StartOutcomeObservation> = {
   'opens-now': o(0, { success: true }, { publish: 1, pairing: true }),
-  'opens-after-40s': o(3, { success: true }, { stop: 1 }),
-  'exits-before-open': o(3, { success: true }, { stop: 1 }),
-  'exits-after-40s': o(3, { success: true }, { stop: 1 }),
-  'other-process-answers': o(3, { success: true }, { stop: 1 }),
-  'stays-alive': o(3, { success: true }, { stop: 1 }),
+  'opens-after-40s': o(0, { success: true, still: true }, { publish: 1, pairing: true }),
+  'exits-before-open': o(3, { reason: true }, { stop: 1 }),
+  'exits-after-40s': o(3, { reason: true, still: true }, { stop: 1 }),
+  'other-process-answers': o(3, { reason: true }, { stop: 1 }),
+  'stays-alive': o(3, { still: true }, { stop: 1 }),
 };
 
 const MAIN_EXPECTATIONS: Record<MainEntry, Record<StartScene, StartOutcomeObservation>> = {

@@ -66,6 +66,7 @@ export function locateLiveRegion(
       anchor: 'composer',
       startRow: composer.start,
       composerEndRow: composer.end ?? composer.start,
+      ...(composer.footer && { footer: composer.footer }),
       composerAtBottom: composer.atBottom ?? true,
       composerHidesDialogs: spec.composerHidesDialogs,
       lines: contentLines.slice(composer.start),
@@ -112,18 +113,21 @@ function composerClosingRow(region: LiveRegion): number {
 }
 
 /**
- * Is one of the five yes/no spellings drawn under the input box? (Issue #4921)
+ * Is one of the five yes/no spellings drawn under the input box, and under the
+ * footer of a tool that measured it? (Issue #4921, #4933) A footer can carry any
+ * text: codex's ends in the thread's name.
  *
  * Read on the text the generic parser reads (borders stripped), from the top of
  * the region, so a question wrapped across rows matches here as it does there.
  * What counts is the row the spelling itself is on.
  */
 function hasYesNoUnderComposer(region: LiveRegion): boolean {
-  const closing = composerClosingRow(region);
+  const footerEnd = (region.footer?.endRow ?? region.startRow) - region.startRow;
+  const lastOwnRow = Math.max(composerClosingRow(region), footerEnd);
   const text = region.lines.map(stripBoxDrawing).join('\n');
   return matchYesNoSpellings(text).some(({ match }) => {
     const upToSpelling = text.slice(0, match.index) + match[0].trimEnd();
-    return upToSpelling.split('\n').length - 1 > closing;
+    return upToSpelling.split('\n').length - 1 > lastOwnRow;
   });
 }
 
@@ -140,9 +144,9 @@ function hasYesNoUnderComposer(region: LiveRegion): boolean {
  *   pickers are drawn over it), and their numbered candidates stay with their
  *   own dialog rules — the Auto-Yes gate, which both enforce, and opencode-v2's
  *   `requireVouchedPrompt`.
- * - `yes_no`: for every tool, unless one is drawn UNDER the box. "At the bottom"
- *   holds whatever is under the box, and a question there is live — a shell's,
- *   after the tool has died with its box still on the pane.
+ * - `yes_no`: for every tool, unless one is drawn UNDER the box and its footer.
+ *   "At the bottom" holds whatever is under the box, and a question there is live —
+ *   a shell's, after the tool has died with its box still on the pane.
  *
  * The one rule the status chain (`run-detection.ts`), the Auto-Yes path
  * (`response-checker.ts`'s `detectPromptOnCleanFrame`) and the reading before an

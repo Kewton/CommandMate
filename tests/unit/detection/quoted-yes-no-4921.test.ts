@@ -19,9 +19,10 @@
  * suite says of the 611 is only that none holds a yes/no candidate; it does not
  * compare the three readings before and after the fix.
  *
- * One hole is known in codex's own files, older than this fix: Issue #4933.
- * Ordinary tests hold what the product does there TODAY, whole; a fix turns
- * them red, and their expectation is then reversed.
+ * codex's status missed a question under its box until Issue #4933. It is now
+ * held to what every other tool's is. What codex draws under its box itself, a
+ * thread's name that ends in `(y/n)` included, is in that Issue's own table
+ * (`codex-yes-no-below-box-4933.test.ts`).
  *
  * Comparisons are made at the product's own grain: a reading with its whole
  * `promptData` (question, options, default, and the capture's rows it carries)
@@ -340,12 +341,6 @@ describe('[#4921] a draft that holds a rule of its own (the 限界 of the closin
 });
 
 describe('[#4921] live, under the input box: still a confirmation', () => {
-  // Known hole, Issue #4933: codex's own `isStalePrompt` drops any prompt on a
-  // frame with its composer at the bottom, so its STATUS misses these. That is
-  // held as it is today; when #4933 closes it, reverse this: drop the exception.
-  const expected = (base: Base, reader: Reader, raw: string, prompt: Prompt, reach: Reach) =>
-    (base.tool === 'codex' && reader === 'status' ? silent(base)[reader] : asking(reader, raw, base.tool, prompt, reach));
-
   /** Where the question's target begins, by reader, quotation above and rows below. */
   const reachOf = (base: Base, reader: Reader, quoted: boolean, under: number): Reach => {
     const own = reader === 'status' ? base.statusAsks : undefined;
@@ -377,7 +372,7 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
             const at = `${reader} ${form.name} quote=${quote !== undefined}`;
             expect(isCandidate(reader, raw, base.tool), `candidate ${at}`).toBe(true);
             expect(READ[reader](raw, base.tool), at).toEqual(
-              expected(base, reader, raw, CONFIRMATION[form.name](LIVE), reachOf(base, reader, quote !== undefined, under.rows.length)));
+              asking(reader, raw, base.tool, CONFIRMATION[form.name](LIVE), reachOf(base, reader, quote !== undefined, under.rows.length)));
           }
         }
       }
@@ -388,7 +383,7 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
         const raw = liveUnderBox(base, liveRows, []);
         for (const reader of READERS) {
           expect(READ[reader](raw, base.tool), `${reader} ${liveRows[0]}`)
-            .toEqual(expected(base, reader, raw, CONFIRMATION['(y/n)'](LIVE),
+            .toEqual(asking(reader, raw, base.tool, CONFIRMATION['(y/n)'](LIVE),
               ((reader === 'status' ? base.statusAsks : undefined) ?? base.asks).flushLeft));
         }
       }
@@ -528,18 +523,56 @@ const TWO_ROW_DRAFT = 'human draft\n  continued (y/n)';
 
 const IDLE_BASES = TOOLS.map(tool => BASES.find(b => b.tool === tool && b.state === 'idle')!);
 
-/** One send over `raw`: the answer, what the driver was handed, and any key typed past it. */
+/** One send over `raw`: the whole answer, what the driver was handed, and any key typed past it. */
 async function sendOver(tool: CLIToolType, raw: string) {
   const handed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
   capture.frame = raw;
   const response = await post(send, 'send', { content: 'go on', cliToolId: tool });
-  const { code, content } = await response.json();
-  return { http: response.status, code, content, handed: handed.mock.calls, keys: [...typing.calls] };
+  return { http: response.status, body: await response.json(), handed: handed.mock.calls, keys: [...typing.calls] };
 }
 
-const refusedSend = { http: 409, code: 'PROMPT_WAITING', content: undefined, handed: [], keys: [] };
-/** No instance was named, so the driver is handed none. */
-const deliveredSend = { http: 201, code: undefined, content: 'go on', handed: [[WT, 'go on', undefined]], keys: [] };
+/** The `respond` it names carries no `--agent`: each send names the worktree's own tool. */
+const refusedSend = {
+  http: 409,
+  body: {
+    error: 'wt-4921 is waiting on a prompt. Sending now would type into the prompt\'s input line instead of '
+      + 'reaching the agent, and would leave that text in place for the next answer. Answer the prompt first: '
+      + '`commandmate respond wt-4921 <answer>`.',
+    code: 'PROMPT_WAITING',
+    sendOutcome: 'not_sent',
+  },
+  handed: [],
+  keys: [],
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/**
+ * What a send that went in answers: the row it wrote. The id and the time differ
+ * from run to run, so they are read off the one user row in the database, once
+ * their form is checked. No instance was named, so the driver is handed none.
+ */
+function deliveredSend(tool: CLIToolType) {
+  const rows = db!.prepare("SELECT id, timestamp FROM chat_messages WHERE role = 'user'").all() as
+    { id: string; timestamp: number }[];
+  expect(rows, 'the user rows the send wrote').toEqual([{ id: expect.stringMatching(UUID), timestamp: expect.any(Number) }]);
+  const [{ id, timestamp }] = rows;
+  return {
+    http: 201,
+    body: {
+      id,
+      worktreeId: WT,
+      role: 'user',
+      content: 'go on',
+      messageType: 'normal',
+      timestamp: new Date(timestamp).toISOString(),
+      cliToolId: tool,
+      archived: false,
+    },
+    handed: [[WT, 'go on', undefined]],
+    keys: [],
+  };
+}
 
 /** One `prompt-response` of `yes` over `raw`: the whole answer, and every key typed. */
 async function answerOver(tool: CLIToolType, raw: string) {
@@ -574,18 +607,15 @@ describe('[#4921] the routes', () => {
     });
 
     it('send goes through over a quotation', async () => {
-      expect(await sendOver(tool, quotedInReply(base, FORMS[0].row(SUBJECT), 1))).toEqual(deliveredSend);
+      expect(await sendOver(tool, quotedInReply(base, FORMS[0].row(SUBJECT), 1))).toEqual(deliveredSend(tool));
     });
 
     it('send is refused by a question in a shell, as waiting on a prompt', async () => {
       expect(await sendOver(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(refusedSend);
     });
 
-    // Known hole, Issue #4933: codex's status misses the question, so the send
-    // goes in. When #4933 closes it, reverse this: codex is refused like the rest.
-    it(`send ${tool === 'codex' ? 'still goes in over' : 'is refused by'} a question under the box`, async () => {
-      expect(await sendOver(tool, liveUnderBox(base, [FORMS[0].row(LIVE)], [])))
-        .toEqual(tool === 'codex' ? deliveredSend : refusedSend);
+    it('send is refused by a question under the box', async () => {
+      expect(await sendOver(tool, liveUnderBox(base, [FORMS[0].row(LIVE)], []))).toEqual(refusedSend);
     });
   });
 
