@@ -15,6 +15,9 @@
  * @vitest-environment node
  */
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Every call that would type into a pane, by the function's own name. */
@@ -45,6 +48,7 @@ import { recheckComposerBeforeInput } from '@/lib/session/composer-clear';
 import { INPUT_RECHECK_PROMPT_WAITING_CODE } from '@/lib/session/send-attempt-types';
 import { capturePane } from '@/lib/tmux/tmux';
 import { defineTableTest, type AxisSpec } from '@tests/helpers/table-test';
+import { walkTree } from '@tests/helpers/tolerant-walk';
 import {
   CONTROL_NEUTRAL,
   CONTROL_SCREENS,
@@ -135,5 +139,57 @@ describe('Issue #4933: the pane is read again right before a send types', () => 
     await expect(recheckComposerBeforeInput('mcbd-codex-w', 'codex')).resolves.toBe(QUESTION_FRAME_WITHOUT_IT);
     expect(capturePane).toHaveBeenCalledTimes(1);
     expect(typing.calls).toEqual([]);
+  });
+});
+
+const TOOLS_DIR = path.resolve(__dirname, '../../../src/lib/detection/tools');
+
+/**
+ * How many times a source names `composerAtBottom` in code. Comments do not count;
+ * a destructured name and a quoted key do.
+ */
+function readsOfComposerAtBottom(source: string): number {
+  let reads = 0;
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'composerAtBottom') reads++;
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile('detect.ts', source, ts.ScriptTarget.Latest, true));
+  return reads;
+}
+
+/**
+ * Whether a prompt is a quotation is decided in one place, `isQuotedPrompt` in
+ * `tools/live-region.ts`. A `detect.ts` that asks `composerAtBottom` for itself may
+ * decide it a second time, which is how codex's status came to miss these questions.
+ *
+ * This finds a reference added by accident, and no more: a copy of the decision under
+ * another name, or in another file, goes unseen.
+ */
+describe('Issue #4933: which detectors ask for themselves whether the composer is at the bottom', () => {
+  it('[対照] one line added to a detector is one more read, and a comment is none', () => {
+    const source = readFileSync(path.join(TOOLS_DIR, 'codex/detect.ts'), 'utf8');
+    const before = readsOfComposerAtBottom(source);
+    for (const line of [
+      "export const added = (frame: NormalizedFrame) => liveRegionOf(frame, 'codex').composerAtBottom;",
+      'export const added = ({ composerAtBottom }: LiveRegion) => 1;',
+      "export const added = (region: LiveRegion) => region['composerAtBottom'];",
+    ]) {
+      expect(readsOfComposerAtBottom(`${source}\n${line}\n`), line).toBe(before + 1);
+    }
+    for (const comment of ['// composerAtBottom', '/** {@link LiveRegion.composerAtBottom} */']) {
+      expect(readsOfComposerAtBottom(`${source}\n${comment}\n`), comment).toBe(before);
+    }
+  });
+
+  it('[対照] only the detectors on the list do, as many times as it says', () => {
+    const found: Record<string, number> = {};
+    walkTree(TOOLS_DIR, (full, name, stat) => {
+      if (stat.isDirectory() || name !== 'detect.ts') return;
+      const reads = readsOfComposerAtBottom(readFileSync(full, 'utf8'));
+      if (reads > 0) found[path.relative(TOOLS_DIR, full).split(path.sep).join('/')] = reads;
+    });
+    // Written by hand. codex: its dialog branches, `isStalePrompt`, `detectDialog`.
+    expect(found).toEqual({ 'codex/detect.ts': 3, 'command-code/detect.ts': 1 });
   });
 });
