@@ -310,6 +310,8 @@ sudo systemctl start commandmate
 sudo systemctl status commandmate
 ```
 
+On a failure that starting again does not fix (it cannot use its database, a setting is wrong, and so on), the server ends with exit code 78 without opening its port ([how to read the log](./user-guide/troubleshooting.md#server-ends-because-it-cannot-use-its-database)). The settings meant to keep it from being restarted over and over in that case are `RestartPreventExitStatus=78` under `[Service]` for systemd, and `--stop-exit-codes 78` on `pm2 start` (before the `--`) for PM2. Both have not been tested with CommandMate on a real machine.
+
 ## Security
 
 ### Reverse Proxy Authentication (Recommended)

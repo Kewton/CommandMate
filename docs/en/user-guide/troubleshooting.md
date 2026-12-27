@@ -103,7 +103,7 @@ When the database still has one or more migrations (schema updates) to apply at 
 - **Name:** `<database file name>.v<from>-to-v<target>.<UTC time>.<short id>.sqlite` (e.g. `cm.db.v61-to-v62.20261029T010203456Z.1a2b3c4d.sqlite`). A file still being written ends in `.partial` and never counts as a completed copy
 - **Generations:** up to 3 completed copies are kept. Older ones are deleted only after the new copy has been verified. The original restore point (the newest copy whose source version is the "last completed version", whatever its target) is never deleted and takes one of the 3 slots. The last completed version is recorded in `db-backups/<database file name>.last-complete-version` (0600) whenever every migration succeeds. When nothing is recorded (the first copy, or a `db-backups/` made by an older version), the copy with the oldest source version (the newest of those on a tie) is kept as the original restore point. When the recorded version is newer than the database's current version (after restoring an older copy by hand), the record is ignored, the same rule applies, and one line is logged. So if a migration fails partway (e.g. v59 → v60 succeeds, v61 fails) and every restart — or another version aiming at, say, v62 — takes a new copy from v60, the v59 copy, the one the last working CommandMate can open, is not pushed out. Once a migration run completes, the record moves forward and older copies are pruned as usual from the next update on. Failing to write the record never stops startup (it is logged, and the next run follows the no-record rule)
 - **Contents:** a single-point-in-time copy made with SQLite's `VACUUM INTO`, including committed updates still in the WAL. After writing it, CommandMate checks `integrity_check` and the schema version
-- **On failure:** if the copy cannot be made or verified, no migration runs. The server stays up, but data does not load (the API returns 500). The server log shows `Could not back up the database before migrating it` with the reason. Stop the server, fix the cause, and start it again. To start without the copy (e.g. not enough disk space), set `CM_DB_SKIP_MIGRATION_BACKUP=1` (the default is to take it)
+- **On failure:** if the copy cannot be made or verified, no migration runs, and the server ends without opening its port. The server log shows `Could not back up the database before migrating it` with the reason, so fix the cause and start it again (how to read the log: [the section below](#server-ends-because-it-cannot-use-its-database)). Only when the copy **could not be written** (disk space, permissions) does `Next step` in the log also offer `CM_DB_SKIP_MIGRATION_BACKUP=1`, which starts without the copy (the default is to take it; without it there is no copy to go back to). Do not skip the copy when it failed its check, when the database is damaged, or when another process is using the database
 
 **Restoring loses every update made after the copy was taken (conversation history, settings changes, and so on).** To restore:
 
@@ -134,6 +134,32 @@ commandmate start --daemon
 - Saving the current database with `mv` or `cp` takes the main file only, and leaves out committed updates still in `-wal` (e.g. after a crash). Save it with `.backup` as in step 3
 - The copy is a self-contained, consistent file, so `cp` is enough to restore it (with the server stopped)
 - After restoring, the "last completed version" record in `db-backups/` is newer than the database; it is ignored at startup (no need to delete it) and overwritten the next time every migration succeeds
+
+## Server ends because it cannot use its database?
+
+Before it opens its port, the server opens the database and applies any pending migrations. When it cannot, it ends without opening the port. No screen appears at all, so look for the reason in the server log. The [table in the CLI Setup Guide](./cli-setup-guide.md#going-back-to-an-earlier-version-database-version-75) says where the log is; for PM2 and systemd, see the [Deployment Guide](../DEPLOYMENT.md#checking-logs).
+
+The log ends with a block that starts with this line:
+
+```
+CommandMate cannot use its database, so it stopped before opening the port.
+```
+
+- `Reason:` — why it stopped. A reason of several lines, or one too long for this line, is also printed before the block (up to its first 8,000 characters)
+- `Database:` — the database it tried to use. It says `not resolved` when a wrong setting kept the location from being decided
+- `Next step:` — what to do next
+- `No migration was applied.` or `The database is now at schema v<version>.` — whether migrations moved the database forward. Not shown when the schema version could not be read
+- `Exit code:` — the server's exit code
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on | Read `Reason:` and `Next step:`, fix the cause, then start it again |
+| `1` | Another process is using the port or the database | Stop the server or tool that uses it, then start again. It may work once the port or database is free |
+
+- While another process is using the database, the server tries to open it again every second. Once 60 seconds have passed since the first failure, it makes no new try and ends
+- When it finds the port already in use, it ends before opening the database. The block above is not printed, only `Port <port> is already in use`
+- Exit code `1` with `The startup stopped before opening the port, on an unexpected error:` is an unexpected failure. Read what follows that line
+- `commandmate start --daemon` and the other ways to start return exit codes of their own, not this one ([Startup Outcomes](./cli-setup-guide.md#startup-outcomes-issue-5002))
 
 ## The screen stays on "Updating to the latest version" / breaks when you move between screens?
 

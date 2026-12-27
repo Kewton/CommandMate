@@ -307,6 +307,8 @@ sudo systemctl start commandmate
 sudo systemctl status commandmate
 ```
 
+サーバーは、起動し直しても直らない失敗（データベースを使えない、設定が誤っているなど）では、待ち受けを開かずに終了コード 78 で終わります（[ログの読み方](./user-guide/troubleshooting.md#データベースを使えずサーバーが終わる)）。このときに何度も起動し直さないようにする設定は、systemd では `[Service]` の `RestartPreventExitStatus=78`、PM2 では `pm2 start` の `--stop-exit-codes 78`（`--` より前に付けます）です。どちらも CommandMate では実機で確かめていません。
+
 ## セキュリティ
 
 ### リバースプロキシ認証（推奨）
