@@ -66,14 +66,22 @@ export interface StartResult {
   pid?: number;
   /** Foreground mode exits from the child 'close' handler, so the caller must not exit */
   foreground?: boolean;
-  /** Set only after a daemon child was spawned and watched (not when waiting is skipped) */
+  /**
+   * Set only after a daemon child was spawned and watched. A failure with neither
+   * `outcome` nor `pid` means nothing was spawned.
+   */
   outcome?: StartOutcome;
 }
 
 /** Optional behavior of a start run, passed as the second argument of runStart. */
 export interface StartWaitOptions {
-  /** false: return right after spawning without watching listening or liveness (remote) */
-  wait?: boolean;
+  /** Cancels the start: nothing is spawned, or the wait for the spawned server ends */
+  signal?: AbortSignal;
+  /**
+   * true: the caller stops the server unless it opens (remote), so do not say it keeps
+   * running or how to check on it later
+   */
+  callerStops?: boolean;
 }
 
 /**
@@ -87,6 +95,9 @@ export async function runStart(
   options: StartOptions,
   waitOptions: StartWaitOptions = {}
 ): Promise<StartResult> {
+  // Lets the outer catch tell the caller that there is a server to clean up.
+  let spawnedPid: number | undefined;
+
   try {
     // Issue #136: Validate issue number if provided
     if (options.issue !== undefined) {
@@ -242,6 +253,10 @@ export async function runStart(
         process.env.CM_TRUST_PROXY = 'true';
       }
 
+      if (waitOptions.signal?.aborted) {
+        return { ok: false, exitCode: ExitCode.START_FAILED };
+      }
+
       const startCalledAt = Date.now();
       let pid: number;
       try {
@@ -270,6 +285,7 @@ export async function runStart(
 
         return { ok: false, exitCode: ExitCode.START_FAILED };
       }
+      spawnedPid = pid;
 
       // dotenv never overrides a pre-existing process.env, but daemon.ts hands the child
       // {...process.env, ...parsed}. Resolve with the same precedence or the reported URL
@@ -300,11 +316,6 @@ export async function runStart(
         });
       };
 
-      if (waitOptions.wait === false) {
-        reportListeningSuccess();
-        return { ok: true, exitCode: ExitCode.SUCCESS, url, pid };
-      }
-
       // Wait for the listening check from the same env layering daemon.ts gives the child:
       // process.env, then the main .env, then --port.
       const waitEnv: NodeJS.ProcessEnv = {
@@ -329,11 +340,23 @@ export async function runStart(
         serverLabel,
         getLogPath: () => getServerLogPath(options.issue),
         isRunning: () => daemonManager.isRunning(),
+        signal: waitOptions.signal,
+        callerStops: waitOptions.callerStops,
       });
 
       if (outcome === 'listening') {
         reportListeningSuccess();
         return { ok: true, exitCode: ExitCode.SUCCESS, url, pid, outcome };
+      }
+
+      if (outcome === 'aborted') {
+        logSecurityEvent({
+          timestamp: new Date().toISOString(),
+          command: 'start',
+          action: 'failure',
+          details: `Daemon start cancelled (PID: ${pid})`,
+        });
+        return { ok: false, exitCode: ExitCode.START_FAILED, url, pid, outcome };
       }
 
       const logPath = getServerLogPath(options.issue);
@@ -354,12 +377,14 @@ export async function runStart(
         return { ok: false, exitCode: ExitCode.START_FAILED, url, pid, outcome };
       }
 
-      logger.warn(
-        `${serverLabel} is still starting (PID: ${pid}). It has NOT been confirmed to be usable yet.`
-      );
-      logger.info(`URL: ${url}`);
-      logger.info(`Server log: ${logPath}`);
-      logger.info('Check the server with "commandmate status".');
+      if (!waitOptions.callerStops) {
+        logger.warn(
+          `${serverLabel} is still starting (PID: ${pid}). It has NOT been confirmed to be usable yet.`
+        );
+        logger.info(`URL: ${url}`);
+        logger.info(`Server log: ${logPath}`);
+        logger.info('Check the server with "commandmate status".');
+      }
       if (authToken) {
         displayAuthToken(authToken);
       }
@@ -478,7 +503,11 @@ export async function runStart(
       details: message,
     });
 
-    return { ok: false, exitCode: ExitCode.UNEXPECTED_ERROR };
+    return {
+      ok: false,
+      exitCode: ExitCode.UNEXPECTED_ERROR,
+      ...(spawnedPid !== undefined ? { pid: spawnedPid } : {}),
+    };
   }
 }
 

@@ -91,6 +91,7 @@ UAT を起こす worktree は、run-lock を machine-lock に載せた #4288 PR1
 8. **見通しは実績の率で幅を出す。** 本文: [verify-queue.md](verify-queue.md#見通しを実績の率で幅を出す)
 9. **「使っていない」「同じ条件だ」「生きている」を、外れうる観測から推測して許可に使う設計は、同じ種類の 2 回目で形を変える。** 観測を足して塞ぐのをやめ、(a) 推測を人の確認に置き換える（#4430 → 人の確認で消すコマンド）、(b) 推測が外れても安全側に倒れる範囲にだけ使う（観測は「残す」「待つ」側にだけ効かせる）、(c) 生存・同一を示す専用の印を作る（#4463 の心拍、#4433 の env-clean の listeners: 兄弟・祖先から持ち主を推すのをやめ、起動した側〈今は `commandmate start --daemon`〉が残す記録と process group・leader の起動時刻で確かめたものだけ免除）、のどれかに設計を替える。外れたら合格になる・消える・打ち切る向きの推測は、ゲートと受入条件を弱めることになる
 10. **易しい bug の速い道**（人の承認 2026-11-21）。本文: [difficulty.md](difficulty.md#1-2b-易しい-bug-の速い道)
+11. レビュー・真因の調べ・審判を頼む前に、席ごとに `scripts/orchestrate/seat-involvement.mjs` で関わりを探す: [exit-codes.md](exit-codes.md#1-5-seat-involvement-の-exit-code)
 
 ## 7. WIP の上限とレーンの組み方
 
