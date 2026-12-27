@@ -480,7 +480,15 @@ vi.mock('../../../src/lib/remote', async (importOriginal) => {
         },
       ];
     },
-    createRemoteProviders: (): unknown[] => [],
+    createRemoteProviders: (): unknown[] => [
+      {
+        id: 'tailscale-serve',
+        stop: async (handle: unknown): Promise<unknown> => {
+          h.world!.providerStops.push(handle);
+          return { reverted: true, skipped: [], warnings: [] };
+        },
+      },
+    ],
     findFreeLoopbackPort: async (): Promise<number> => {
       const world = h.world!;
       if (world.ingressPortFailure !== null) throw new Error(world.ingressPortFailure);
@@ -846,6 +854,8 @@ class TestWorld {
   /** Replaces the answer of stop(); the real cleanup still runs. */
   stopAnswer: boolean | null = null;
   providerStarts: ProviderStartRecord[] = [];
+  /** The handle passed to each Provider stop(). */
+  providerStops: unknown[] = [];
   providerFailure: string | null = null;
   ingressPortFailure: string | null = null;
   otherRunning = false;
@@ -3386,6 +3396,80 @@ describe('remote: Issue #5002', () => {
       end: unpublishedEnd(3, 1),
       stopTargets: [null],
       couldNotConfirmLines: 1,
+    });
+  });
+
+  it('公開した後にセッションの記録を書けない時は、公開を閉じ、サーバーを 1 回止めて 3 で、合言葉を出さない', async () => {
+    const world = freshWorld('opens-now');
+    // A folder at the path makes the real write fail.
+    mkdirSync(join(world.configDir, 'remote.json'));
+    const end = await observeRemote(world);
+    expect({
+      end,
+      providerStops: world.providerStops,
+      stopTargets: world.stopTargets,
+      failedToRecordLines: countContaining(world, 'Failed to record the remote session'),
+      pairingUrlLines: countContaining(world, '/login#code='),
+    }).toStrictEqual({
+      // It was published once, and then closed again.
+      end: { ...unpublishedEnd(3, 1), publishCount: 1 },
+      providerStops: [
+        {
+          provider: 'tailscale-serve',
+          url: 'https://stub-5002.example-tailnet.ts.net',
+          owned: { pid: null, revert: null },
+          preexisting: null,
+        },
+      ],
+      stopTargets: [FAKE_PID],
+      failedToRecordLines: 1,
+      pairingUrlLines: 0,
+    });
+  });
+
+  it('stop() が例外を投げた時は、例外を外へ出さず、止められなかったと 1 行出し、番号は 3 のまま', async () => {
+    const world = freshWorld('exits-before-open');
+    vi.spyOn(DaemonManager.prototype, 'stop').mockImplementation((): Promise<boolean> => {
+      world.stopCalls += 1;
+      return Promise.reject(new Error('STOP_THREW_5002'));
+    });
+    const end = await observeRemote(world);
+    expect({
+      end,
+      couldNotStopLines: countExact(
+        world,
+        '[WARN] Could not stop the server that was just started: STOP_THREW_5002'
+      ),
+    }).toStrictEqual({ end: unpublishedEnd(3, 1), couldNotStopLines: 1 });
+  });
+
+  it('待つ間に別の端末がサーバーを起こし直し、その後に Ctrl+C を押しても、そのサーバーを止めない', async () => {
+    const world = freshWorld('stays-alive');
+    // On another port, so that the wait is still going on when Ctrl+C is pressed.
+    world.afterSpawn.push(
+      { ms: 20_000, run: () => world.replaceWithOtherServer(FAKE_PORT + 1) },
+      { ms: 25_500, run: () => world.pressCtrlC() }
+    );
+    const end = await observeRemote(world);
+    expect({
+      end,
+      presses: world.presses.map(({ place, handler }) => ({ place, handler })),
+      startOutcome: world.startCalls[0]?.result?.outcome ?? null,
+      otherStillRunning: world.otherRunning,
+      recordedPid: world.recordedPid(),
+      cancelLines: countExact(world, CANCEL_LINE),
+      leftAloneLines: countExact(
+        world,
+        '[WARN] Another CommandMate server (PID: 43001) is running now, so it was left alone.'
+      ),
+    }).toStrictEqual({
+      end: unpublishedEnd(3, 0),
+      presses: [{ place: 'start-wait', handler: 'called' }],
+      startOutcome: 'aborted',
+      otherStillRunning: true,
+      recordedPid: OTHER_PID,
+      cancelLines: 1,
+      leftAloneLines: 1,
     });
   });
 });

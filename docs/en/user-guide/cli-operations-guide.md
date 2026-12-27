@@ -3576,14 +3576,14 @@ Between starting the server and publishing it, `up` works like this:
 - **When the server does not open**: if the server exits before listening, it prints the reason from the log and exits 3. If the server is still not listening after 5 minutes, it stops the server and exits 3. Nothing is published in either case
 - **Ctrl+C before publishing starts**: nothing is published, the server it started is stopped, and it exits 3. The cleanup takes up to about 16 seconds; pressing Ctrl+C again meanwhile does not interrupt it
 - **If it stopped a server running without authentication in order to restart it**: cancelling or failing after that does not bring the earlier server back (you end up with nothing running). Start it again if you need it
-- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. Besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. **Do not run `commandmate start` without authentication while the outward door is still open** (on the same port, a server without authentication would be reachable from outside). Clean up in this order
+- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. If `Cancelling: nothing will be published.` is printed, you cancelled before publishing and `remote` does the cleanup. If the command ended without that line, check with the steps below. Once publishing has started, besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. **Do not run `commandmate start` without authentication while the outward door is still open** (on the same port, a server without authentication would be reachable from outside). Clean up in this order
   1. Run `commandmate remote status` to see whether a session is recorded
   2. If one is recorded, close it with `commandmate remote stop`. The record may be from an earlier run, so still check for leftovers with step 3
   3. If none is recorded, `commandmate remote stop` cleans up nothing. Check the provider you used
      - **Cloudflare**: look up the number in `~/.commandmate/cloudflared.pid` with `ps -ww -p <number> -o command=`. Only if it is still `cloudflared` and its `--pidfile` points at this file, stop that one process and nothing else. If it is a different process, the number is stale: do not stop it. The tunnel can still be open when the file is missing or the number is stale, so check with `ps -axww -o pid=,command=` whether a `cloudflared` with the same `--pidfile` is running
-     - **Tailscale**: check with `tailscale serve status`. What CommandMate creates is the path `/` on HTTPS port 443, pointing at `http://127.0.0.1:<port>`. Remove only what you created, and always name its path
-  4. Check the server with `commandmate status` and stop it with `commandmate stop`
-- **If you restarted the server from another terminal**: a server started from another terminal during the wait is not stopped by the cleanup
+     - **Tailscale**: first check with `tailscale serve status` whether the path `/` on port 443 points at your own server (`http://127.0.0.1:<port>`). `<port>` is normally the server's port. With `--auth remote-only` it is a separate free port, the number shown on screen as `Remote listener: 127.0.0.1:<port>`. Only if it matches, run exactly this: `tailscale serve --https=443 --set-path / --yes off`. If it points anywhere else it is not yours, so do not remove it. Leaving out `--set-path /` removes every other entry on the same port as well
+  4. Check the server with `commandmate status` and stop it with `commandmate stop`. If `~/.commandmate/remote-pairing.json` is still there, you may delete it after stopping the server (the next `commandmate remote` also deletes it)
+- **If you restarted the server from another terminal**: the cleanup tries not to stop a server started from another terminal during the wait (in rare cases, such as right after you restarted it, it may still be stopped)
 
 #### Options
 
@@ -3606,7 +3606,7 @@ Between starting the server and publishing it, `up` works like this:
 | 0 | SUCCESS | Published, reported, or stopped successfully (including a `stop` that found nothing recorded to clean up) |
 | 1 | DEPENDENCY_ERROR | No provider is usable / the provider named by `--provider` is unusable on this machine |
 | 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved |
-| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) / cancelled with Ctrl+C before publishing started |
+| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) / cancelled with Ctrl+C after it began starting the server and before publishing started |
 | 4 | STOP_FAILED | The provider session could not be closed (the state file is kept, so you can retry) |
 | 99 | UNEXPECTED_ERROR | Unexpected error |
 
@@ -3711,7 +3711,7 @@ The authentication expiry is counted from when the server starts, while the expi
 - If it cannot finish closing, it exits 4 (STOP_FAILED) and keeps the state file, so `commandmate remote stop` can be retried
 - On success the **CommandMate server is still running**
 
-> **With Tailscale, tear down through `commandmate remote stop`.** After a successful `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve` with only the port and the word "off" and no path. That untargeted form removes **every** handler on that port — including your own — with exit status 0 and no warning. `remote stop` always passes the specific path it created.
+> **With Tailscale, tear down through `commandmate remote stop`.** After a successful `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve` with only the port and the word "off" and no path. That untargeted form removes **every** handler on that port — including your own — with exit status 0 and no warning. `remote stop` always passes the specific path it created. When nothing is recorded and `remote stop` does nothing, remove the entry with the steps under "What is not cleaned up" above.
 
 #### When the server is already running
 

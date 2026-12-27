@@ -4456,14 +4456,14 @@ commandmate remote status --json                # 機械可読出力
 - **開かなかった時**: 開く前にサーバが終わった時は、ログの理由を出して exit 3 で終わります。5 分たっても開かない時は、サーバを止めて exit 3 で終わります。どちらも公開しません
 - **公開を始める前の Ctrl+C**: 公開せず、起動したサーバを止めて exit 3 で終わります。片付けには最大で約 16 秒かかります。その間にもう一度押しても、片付けは最後まで進みます
 - **認証なしのサーバを止めて起動し直していた場合**: その後に取り消し・失敗しても、前のサーバは戻りません（何も動いていない状態で終わります）。要るなら起動し直してください
-- **片付かない場合**: 公開を始めた後の Ctrl+C では片付きません。起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。端末を閉じた時や SIGTERM を受けた時は、待っている間でも起動したサーバが残ります。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
+- **片付かない場合**: 公開を始めた後の Ctrl+C では片付きません。`Cancelling: nothing will be published.` が出れば公開の前の取り消しで、片付けは `remote` がします。この行が出ずに終わったら、下の手順で確かめてください。公開を始めた後は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。端末を閉じた時や SIGTERM を受けた時は、待っている間でも起動したサーバが残ります。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
   1. `commandmate remote status` で、セッションの記録が在るかを見ます
   2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください
   3. 記録が無ければ `commandmate remote stop` は何も片付けません。使った Provider ごとに確かめます
      - **Cloudflare**: `~/.commandmate/cloudflared.pid` の番号を `ps -ww -p <番号> -o command=` で調べ、いまも `cloudflared` で、`--pidfile` がこのファイルを指している時だけ、その番号のプロセスだけを止めます。違うプロセスなら古い番号なので、止めないでください。ファイルが無い・番号が古い時も Tunnel は残り得るので、同じ `--pidfile` を持つ `cloudflared` が動いていないかを `ps -axww -o pid=,command=` で確かめてください
-     - **Tailscale**: `tailscale serve status` で確かめます。CommandMate が作るのは HTTPS 443 番のパス `/` で、向き先は `http://127.0.0.1:<ポート>` です。消すのは自分が作った物だけにし、必ずパスを付けて指定してください
-  4. サーバは `commandmate status` で確かめ、`commandmate stop` で止めます
-- **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めません
+     - **Tailscale**: 先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
+  4. サーバは `commandmate status` で確かめ、`commandmate stop` で止めます。`~/.commandmate/remote-pairing.json` が残っていれば、サーバを止めた後に消してかまいません（次の `commandmate remote` でも消えます）
+- **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めないようにしています（起動し直した直後など、まれに止めてしまう事があります）
 
 #### オプション
 
@@ -4486,7 +4486,7 @@ commandmate remote status --json                # 機械可読出力
 | 0 | SUCCESS | 公開・状態表示・停止に成功（`stop` で片付ける記録が無かった場合も含む） |
 | 1 | DEPENDENCY_ERROR | 使える Provider が1つも無い／`--provider` で指定した Provider がこのマシンで使えない |
 | 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった |
-| 3 | START_FAILED | サーバまたは Provider の起動に失敗（開きかけたものはロールバックされる）／公開を始める前に Ctrl+C で取り消した |
+| 3 | START_FAILED | サーバまたは Provider の起動に失敗（開きかけたものはロールバックされる）／サーバを起動し始めてから公開を始める前に、Ctrl+C で取り消した |
 | 4 | STOP_FAILED | Provider を閉じきれなかった（状態ファイルは残るので再実行できる） |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
@@ -4588,7 +4588,7 @@ Server:          stopped
 - 閉じきれなかった場合は exit 4（STOP_FAILED）で終了し、状態ファイルは残るので `commandmate remote stop` を再実行できます
 - 成功した場合も **CommandMate サーバは動いたまま**です
 
-> **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。
+> **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。記録が無くて `remote stop` が何もしない時は、上の「片付かない場合」の手順で消してください。
 
 #### サーバがすでに起動している場合
 
