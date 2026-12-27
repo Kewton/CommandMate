@@ -48,8 +48,9 @@ export interface StartupDbDeps {
 const EXIT_MAY_PASS = 1;
 const EXIT_NEEDS_A_PERSON = 78;
 
-/** How long the look at the port may take. */
-const PORT_LOOK_MS = 1000;
+/** The look at the port waits a second for an answer, counted in this many short waits. */
+const PORT_LOOK_WAITS = 10;
+const PORT_LOOK_WAIT_MS = 100;
 /** How long the version read waits for a lock. */
 const VERSION_READ_WAIT_MS = 1000;
 
@@ -254,24 +255,41 @@ async function addressOf(host: string): Promise<string> {
  * Whether something accepts connections on the port.
  *
  * Connects instead of listening: a listener opened only to look would tell
- * whoever waits for this server that it is up. Anything but an accepted
- * connection counts as no; the real `listen` then reports what is wrong.
+ * whoever waits for this server that it is up. An accepted connection counts as
+ * yes, and so does a reset one: a closed port refuses, it does not reset.
+ * Anything else counts as no; the real `listen` then reports what is wrong.
+ *
+ * One timer for the whole second is not enough: loading modules at startup can
+ * hold this thread longer than that, and the timer then runs before an answer
+ * that has already arrived. Of several short waits, a hold uses up only one.
  */
 export function isPortAnswering(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
+    let timer: NodeJS.Timeout | undefined;
+    let lastTurn: NodeJS.Immediate | undefined;
     const finish = (answering: boolean): void => {
       clearTimeout(timer);
+      clearImmediate(lastTurn);
       socket.destroy();
       resolve(answering);
     };
-    const timer = setTimeout(() => finish(false), PORT_LOOK_MS);
+    const wait = (left: number): void => {
+      if (left > 0) {
+        timer = setTimeout(() => wait(left - 1), PORT_LOOK_WAIT_MS);
+      } else {
+        // An answer that came during the last wait is read before this runs.
+        lastTurn = setImmediate(() => finish(false));
+      }
+    };
     socket.once('connect', () => finish(true));
     // Never removed: an error that comes after the answer must find a listener.
-    socket.on('error', () => finish(false));
+    socket.on('error', (error: NodeJS.ErrnoException) => finish(error.code === 'ECONNRESET'));
     addressOf(host)
       .then((address) => {
-        if (!socket.destroyed) socket.connect({ host: address, port });
+        // Counted from here, so a slow name lookup does not use up the second.
+        wait(PORT_LOOK_WAITS);
+        socket.connect({ host: address, port });
       })
       .catch(() => finish(false));
   });
