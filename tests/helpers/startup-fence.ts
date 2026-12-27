@@ -7,8 +7,8 @@
  *
  *  - connect: a connect to port 3000, to 60301, or to a port the suite was
  *    started with is refused before anything is sent;
- *  - tmux: `PATH` holds fakes only, `HOME` and the tmux socket directory are
- *    private;
+ *  - tmux: `PATH` holds fakes only, `HOME` is private, and `TMUX` names a
+ *    socket that does not exist;
  *  - process list: the listing of all processes is refused before it starts;
  *  - signals: a signal to a process this test did not start is refused unsent.
  *
@@ -210,8 +210,6 @@ const FAKE_TMUX_BODY = [
   'exit 0',
 ].join('\n');
 
-const TMUX_ENV_KEYS = ['TMUX', 'TMUX_TMPDIR'] as const;
-
 /** The file `PATH` resolves `name` to, or null. */
 export function resolveOnPath(name: string, searchPath: string = process.env.PATH ?? ''): string | null {
   for (const dir of searchPath.split(path.delimiter)) {
@@ -238,12 +236,10 @@ export interface TmuxFence {
 }
 
 export function installTmuxFence(): TmuxFence {
-  const saved = TMUX_ENV_KEYS.map((key) => [key, process.env[key]] as const);
+  const previousTmux = process.env.TMUX;
   const fake = installFakeAgyPath({ extraBinaries: { tmux: FAKE_TMUX_BODY } });
-  const socketDir = path.join(fake.root, 'tmux');
-  fs.mkdirSync(socketDir);
-  delete process.env.TMUX;
-  process.env.TMUX_TMPDIR = socketDir;
+  // Never created: a real tmux reached by mistake finds no server here.
+  process.env.TMUX = `${path.join(fake.root, 'tmux', 'none')},0,0`;
 
   const fakeTmux = path.join(fake.root, 'bin', 'tmux');
   return {
@@ -251,10 +247,8 @@ export function installTmuxFence(): TmuxFence {
     home: path.join(fake.root, 'home'),
     isFake: () => resolveOnPath('tmux') === fakeTmux,
     restore() {
-      for (const [key, value] of saved) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
+      if (previousTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = previousTmux;
       fake.restore();
     },
   };
