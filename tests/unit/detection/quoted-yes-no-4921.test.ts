@@ -440,12 +440,12 @@ describe('[#4921] the captures', () => {
   it(`${files.length} of ${fixtures.length} fixtures are looked at; left out: ${[...counts].map(([reason, n]) => `${n} ${reason}`).join('; ')}`, () => {
     // Counted by hand from the tree. A fixture added or removed changes them:
     // check which side of `leftOut` it falls on, then write the new number.
-    expect(fixtures).toHaveLength(1170);
+    expect(fixtures).toHaveLength(1172);
     expect(files).toHaveLength(611);
     expect(Object.fromEntries(counts)).toEqual({
       'not a screen (documents, records, code, images)': 474,
       'a screen saved under another suffix (.capture / .screen)': 43,
-      'text, but no tool in its path': 42,
+      'text, but no tool in its path': 44,
     });
     expect(leftOut('tests/fixtures/strict-respond-3812/permission-run-command.txt')).toBe('text, but no tool in its path');
     expect(leftOut('tests/fixtures/long-body-2464/claude-pasted-one-line.capture')).toBe('a screen saved under another suffix (.capture / .screen)');
