@@ -95,6 +95,7 @@ UAT を起こす worktree は、run-lock を machine-lock に載せた #4288 PR1
 ## 7. WIP の上限とレーンの組み方
 
 - PM はレーンを足す前に未マージのブランチ数を数える（`node scripts/orchestrate/flow-wip.mjs check`。exit 60 なら上限で、新しいレーンを入れずマージを先にする。上限は `.commandmate/flow.yaml` の `wip.total`）
+- 計画を出す前と、レーンを起動する（依頼を送る）前に、全レーンの分を `node scripts/orchestrate/flow-preflight.mjs` で見て、出力（stderr に出る）を計画に貼る。0 以外なら始めない。`--override` は前の命令から写さず、付けずに流してから足す: [exit-codes.md](exit-codes.md#1-5-flow-preflight-の-exit-code)
 - 本文: [ci-merge.md 6-3 マージの流れを定期的に見る](ci-merge.md#6-3-マージの流れを定期的に見る)
 - 着手・再開・報告のたびに、残りの Issue を「書くファイル」で分け、重ならないものと設計（読むだけ）は別レーンで同時にリーダーへ渡す。直列にするのは同じファイルを書くものと、統合の後でないと書けないものだけ。目安は 3 レーン（PM が結果を確かめきれる数とリーダーのコンテキストが上限。WIP の上限も守る）。重い検証の待ちが詰まるときは、CPU を使わない設計・レビュー・調査を前に倒す。見込みは並列にした場合の完了時刻で報告する
 - 待ちの間の次の 1 本: 本文: [workers.md](workers.md#3-2-待ちの間の切り替え)
