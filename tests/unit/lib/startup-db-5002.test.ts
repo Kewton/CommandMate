@@ -2,8 +2,9 @@
  * The startup opens and migrates the database before it opens the port, and
  * stops with a reason when it cannot (Issue #5002).
  *
- * Four groups: how each failure is reported (A), when the database is opened
- * again (B), what the database modules throw (C), and the fences and texts (E).
+ * Five groups: how each failure is reported (A), when the database is opened
+ * again (B), what the database modules throw (C), the look at the port (D), and
+ * the fences and texts (E).
  * The real `server.ts` is run by `tests/integration/server-startup-db-5002.test.ts`.
  *
  * Row names start with `[先に赤]` (red before the product changed) or `[対照]`
@@ -19,13 +20,16 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { installRealServerFence } from '@tests/helpers/real-server-fence';
 import {
+  connectTargetOf,
   expectStartupFencesClean,
+  failConnect,
   installCleanupFence,
   installConnectFence,
   installStartupFences,
@@ -33,6 +37,7 @@ import {
   replaceSocketConnect,
   resolveOnPath,
   startupFencePorts,
+  type ConnectTarget,
   type StartupFences,
 } from '@tests/helpers/startup-fence';
 import { defineTableTest } from '@tests/helpers/table-test';
@@ -1483,6 +1488,218 @@ describe('C: reading the schema version changes nothing (Issue #5002)', () => {
       };
     };
     expect(observe()).toEqual({ refused: true, opened: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D: the look at the port
+// ---------------------------------------------------------------------------
+
+/** How long the look waits for an answer. */
+const LOOK_MS = 1000;
+/** Longer than the look, so its timer is due before the answer can be read. */
+const HOLD_MS = 1200;
+
+/** A listener on a port the system picks, never a fenced one; closed after the test. */
+async function listenSomewhere(): Promise<{ port: number; server: net.Server }> {
+  const accepted: net.Socket[] = [];
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    accepted.push(socket);
+  });
+  cleanups.push(() => {
+    for (const socket of accepted) socket.destroy();
+    if (server.listening) server.close();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as net.AddressInfo;
+  // The refused one stays open until the test ends, so the next one differs.
+  return startupFencePorts().includes(port) ? listenSomewhere() : { port, server };
+}
+
+/** A port that was open a moment ago and is closed now. */
+async function closedPort(): Promise<number> {
+  const { port, server } = await listenSomewhere();
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+  return port;
+}
+
+/** Hand each connect to `port` to `instead` until the test ends; other ports pass through. */
+function replaceConnectTo(
+  port: number,
+  instead: (socket: net.Socket, real: () => net.Socket, target: ConnectTarget) => net.Socket
+): void {
+  cleanups.push(
+    replaceSocketConnect(
+      (previous) =>
+        function replaced(this: net.Socket, ...args: unknown[]): net.Socket {
+          const real = (): net.Socket => Reflect.apply(previous, this, args) as net.Socket;
+          const target = connectTargetOf(args);
+          if (target === null || target.port !== port) return real();
+          cleanups.push(() => {
+            this.destroy();
+          });
+          return instead(this, real, target);
+        }
+    )
+  );
+}
+
+/** Keep this thread busy, as loading modules does; how long it really took. */
+function holdThread(): number {
+  const start = performance.now();
+  let held = 0;
+  while (held < HOLD_MS) held = performance.now() - start;
+  return held;
+}
+
+/** Hold the thread right after each connect to `port`; the list says for how long. */
+function holdAfterConnect(port: number, connects: 'really' | 'never'): number[] {
+  const holds: number[] = [];
+  replaceConnectTo(port, (socket, real) => {
+    if (connects === 'really') real();
+    holds.push(holdThread());
+    return socket;
+  });
+  return holds;
+}
+
+/** One hold, and it outlasted the look. */
+const heldOnce = (holds: number[]): boolean => holds.length === 1 && holds[0] > LOOK_MS;
+
+describe('D: the look at the port (Issue #5002)', () => {
+  it('[先に赤] D13 a listener is seen although the thread is held right after the connect', async () => {
+    const { port } = await listenSomewhere();
+    const holds = holdAfterConnect(port, 'really');
+    const answering = await startup.isPortAnswering('127.0.0.1', port);
+    expect({ answering, held: heldOnce(holds) }).toEqual({ answering: true, held: true });
+  });
+
+  it('[先に赤] D13b the same through the whole step: exit 1, and the database is not touched', async () => {
+    const { port } = await listenSomewhere();
+    const holds = holdAfterConnect(port, 'really');
+    const file = path.join(tempDir(), 'cm.db');
+    vi.stubEnv('CM_DB_PATH', file);
+    let opens = 0;
+    const result = await startup.openStartupDatabase(
+      { host: '127.0.0.1', port },
+      {
+        getDb: () => {
+          opens += 1;
+          return {};
+        },
+      }
+    );
+    expect({ result, opens, file: fs.existsSync(file), held: heldOnce(holds) }).toEqual({
+      result: { ok: false, exitCode: 1, message: `Port ${port} is already in use` },
+      opens: 0,
+      file: false,
+      held: true,
+    });
+  });
+
+  it('[先に赤] D13c a listener is seen although the connect really starts only after the thread was held', async () => {
+    const { port } = await listenSomewhere();
+    const holds: number[] = [];
+    let realConnects = 0;
+    replaceConnectTo(port, (socket, real) => {
+      holds.push(holdThread());
+      const timer = setTimeout(() => {
+        // A look that has given up already must not leave a connection behind.
+        if (socket.destroyed) return;
+        realConnects += 1;
+        real();
+      }, 50);
+      cleanups.push(() => clearTimeout(timer));
+      return socket;
+    });
+    const answering = await startup.isPortAnswering('127.0.0.1', port);
+    expect({ answering, held: heldOnce(holds), realConnects }).toEqual({
+      answering: true,
+      held: true,
+      realConnects: 1,
+    });
+  });
+
+  it('[対照] D14 a closed port is not in use, with the thread held in the same way', async () => {
+    const port = await closedPort();
+    const holds = holdAfterConnect(port, 'really');
+    const answering = await startup.isPortAnswering('127.0.0.1', port);
+    expect({ answering, held: heldOnce(holds) }).toEqual({ answering: false, held: true });
+  });
+
+  it('[対照] D15 no answer at all: waits about a second, then not in use', async () => {
+    let connects = 0;
+    replaceConnectTo(TARGET.port, (socket) => {
+      connects += 1;
+      return socket;
+    });
+    const start = performance.now();
+    const answering = await startup.isPortAnswering(TARGET.host, TARGET.port);
+    // No upper limit: a busy machine would break it.
+    const waited = performance.now() - start >= 950;
+    expect({ answering, connects, waited }).toEqual({ answering: false, connects: 1, waited: true });
+  });
+
+  it('[対照] D15b no answer at all, with the thread held: the look still ends, not in use', async () => {
+    const holds = holdAfterConnect(TARGET.port, 'never');
+    const answering = await startup.isPortAnswering(TARGET.host, TARGET.port);
+    expect({ answering, held: heldOnce(holds) }).toEqual({ answering: false, held: true });
+  });
+
+  it('[先に赤] D16 a slow name lookup does not use up the time of the look', async () => {
+    const { port } = await listenSomewhere();
+    const lookup = vi.spyOn(dns.promises, 'lookup').mockImplementation((async () => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, HOLD_MS);
+        cleanups.push(() => clearTimeout(timer));
+      });
+      return { address: '127.0.0.1', family: 4 };
+    }) as unknown as typeof dns.promises.lookup);
+    const answering = await startup.isPortAnswering('localhost', port);
+    expect({ answering, lookups: lookup.mock.calls.length }).toEqual({ answering: true, lookups: 1 });
+  });
+
+  it('[先に赤] D17 a connection that is reset while it is made: in use', async () => {
+    let connects = 0;
+    replaceConnectTo(TARGET.port, (socket, _real, target) => {
+      connects += 1;
+      return failConnect(socket, 'ECONNRESET', target);
+    });
+    const answering = await startup.isPortAnswering(TARGET.host, TARGET.port);
+    expect({ answering, connects }).toEqual({ answering: true, connects: 1 });
+  });
+
+  it('[対照] D18 an error after the connection is made: in use, and the error is not left uncaught', async () => {
+    const { port } = await listenSomewhere();
+    let uncaught = 0;
+    const count = (): void => {
+      uncaught += 1;
+    };
+    process.on('uncaughtException', count);
+    cleanups.push(() => {
+      process.off('uncaughtException', count);
+    });
+    let errors = 0;
+    replaceConnectTo(port, (socket, real) => {
+      // Runs after the listener of the look, which was added before the connect.
+      socket.once('connect', () => {
+        errors += 1;
+        socket.emit('error', failure('simulated late failure', 'ECONNRESET'));
+      });
+      return real();
+    });
+    const answering = await startup.isPortAnswering('127.0.0.1', port);
+    // One more turn, so that an uncaught error has been reported by now.
+    await new Promise<void>((resolve) => {
+      setImmediate(() => resolve());
+    });
+    expect({ answering, errors, uncaught }).toEqual({ answering: true, errors: 1, uncaught: 0 });
   });
 });
 
