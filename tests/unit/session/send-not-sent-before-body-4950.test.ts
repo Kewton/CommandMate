@@ -284,7 +284,7 @@ const STOP_AT: Record<Stop, (w: World) => void> = {
     serveOpencode(400);
     onDriverEntry(tool, () => { screen.override = LOADING; });
   },
-  'body key fails': ({ tool }) => onDriverEntry(tool, () => failCalls((line) => line.includes(BODY))),
+  'body key fails': ({ tool }) => onDriverEntry(tool, () => failCalls((line) => line.includes(BODY) || line.startsWith('paste-buffer'))),
   'enter fails': ({ tool }) => onDriverEntry(tool, () => failCalls((line) => / Enter$/.test(line))),
   'dispatch unanswered': () => serveOpencode(500),
 };
@@ -334,7 +334,9 @@ async function send(w: World): Promise<Omit<SendResult, 'bodyTries'>> {
   };
 }
 
-const bodyTries = (): number => world.out.filter((out) => out.line.startsWith('POST ') || (out.cls === 'change' && out.line.includes(BODY))).length;
+// A pasted body is not in its call's line (Issue #4759).
+const bodyTries = (): number =>
+  world.out.filter((out) => out.line.startsWith('POST ') || (out.cls === 'change' && (out.line.includes(BODY) || out.line.startsWith('paste-buffer')))).length;
 
 defineTableTest<SendResult>({
   name: 'what a send says, by where it stopped (Issue #4950)',

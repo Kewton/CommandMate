@@ -717,15 +717,17 @@ describe('T8 (I4, R5): a matching ticket changes no argv', () => {
       codex.startSession(WT, wtPath, 'codex-t8').then(() =>
         sendUserMessage(db, { worktreeId: WT, content: 'same argv', cliToolId: 'codex', instanceId: 'codex-t8' }),
       );
+    // Issue #4759: a pasted body's buffer is numbered per process, so the second send's number differs.
+    const calls = (): string[] => world.out.map((o) => `${o.via} ${o.line}`.replace(/\b(cm-send-\d+)-\d+\b/g, '$1-N'));
     const init = routeSendTicketInit(db, { worktreeId: WT, instanceId: 'codex-t8', cliToolId: 'codex', resolvedBy: 'roster' });
     await runWithSendTicket(init, () => sendOnce() as Promise<unknown>);
-    const ticketed = world.out.map((o) => `${o.via} ${o.line}`);
+    const ticketed = calls();
 
     world.out.length = 0;
     world.panes.clear();
     resetInstanceInputLocks();
     await sendOnce();
-    expect(world.out.map((o) => `${o.via} ${o.line}`)).toEqual(ticketed);
+    expect(calls()).toEqual(ticketed);
     expect(ticketed.some((l) => l.includes(`new-session -d -s ${S}`))).toBe(true);
   }, 60_000);
 });

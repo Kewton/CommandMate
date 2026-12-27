@@ -39,6 +39,8 @@ const h = vi.hoisted(() => ({
   foreground: { display: null, tpgid: null } as { display: string | null; tpgid: string | null },
   bypassCheck: false,
   execCalls: [] as Array<{ file: string; args: string[] }>,
+  /** Issue #4759: `load-buffer` succeeds, and the send ends at `paste-buffer` instead. */
+  loadBufferPasses: false,
 }));
 
 /** Thrown by the mocked body keys / load-buffer, so a send that got that far ends at once. */
@@ -55,7 +57,8 @@ vi.mock('child_process', async (importOriginal) => {
     };
     if (file === 'tmux' && args[0] === 'display-message') answer(h.foreground.display);
     else if (file === 'ps') answer(h.foreground.tpgid);
-    else if (file === 'tmux' && args[0] === 'load-buffer') answer(null);
+    else if (file === 'tmux' && args[0] === 'load-buffer') answer(h.loadBufferPasses ? '' : null);
+    else if (file === 'tmux' && args[0] === 'paste-buffer' && h.loadBufferPasses) callback(new Error(BODY_REACHED));
     else answer('');
     return { stdin: { end: () => undefined } };
   });
@@ -116,6 +119,7 @@ import {
   clearComposerLine,
   clearComposerPasteToken,
 } from '@/lib/tmux/tmux';
+import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
 import { classifySendFailure } from '@/lib/session/send-attempt-state';
 import { buildClaudeIdleComposerFrame } from '../../fixtures/claude-idle-composer';
 
@@ -203,7 +207,10 @@ function anyKeys(): number {
 beforeEach(() => {
   h.frame = EXITED_SCREEN;
   h.bypassCheck = false;
+  h.loadBufferPasses = false;
   h.execCalls.length = 0;
+  // Issue #4759: a failed paste leaves a mark the next send to the same session waits out, on the real clock.
+  resetInstanceInputLocks();
   vi.clearAllMocks();
 });
 
@@ -236,6 +243,7 @@ describe('[#4300] a send into a pane whose shell is in the foreground types noth
   it.each(ROWS)('positive control: %s — with the check bypassed the same pane gets the body', async (id) => {
     h.foreground = SHELL;
     h.bypassCheck = true;
+    h.loadBufferPasses = id === 'codex';
     const error = await send(id, SHORT_BODY);
     expect(bodyKeysSent()).toBeGreaterThan(0);
     expect((error as Error).message).toContain(BODY_REACHED);
@@ -252,6 +260,7 @@ describe('[#4300] a send into a pane whose shell is in the foreground types noth
 describe('[#4300] negative: a foreground that is not the shell, or is not known, sends as before', () => {
   it.each(ROWS)('%s — node in the foreground: the body is typed, ps is not asked', async (id) => {
     h.foreground = NODE;
+    h.loadBufferPasses = id === 'codex';
     const error = await send(id, SHORT_BODY);
     expect(bodyKeysSent()).toBeGreaterThan(0);
     expect((error as Error).message).toContain(BODY_REACHED);
@@ -260,12 +269,14 @@ describe('[#4300] negative: a foreground that is not the shell, or is not known,
 
   it.each(ROWS)('%s — a non-exec wrapper (bash, tpgid != pane_pid): the body is typed', async (id) => {
     h.foreground = WRAPPER_BASH;
+    h.loadBufferPasses = id === 'codex';
     await send(id, SHORT_BODY);
     expect(bodyKeysSent()).toBeGreaterThan(0);
   });
 
   it.each(ROWS)('%s — foreground unreadable (unknown): the body is typed', async (id) => {
     h.foreground = UNREADABLE;
+    h.loadBufferPasses = id === 'codex';
     await send(id, SHORT_BODY);
     expect(bodyKeysSent()).toBeGreaterThan(0);
   });
