@@ -54,6 +54,15 @@ function blockOf(number: 2 | 4): string {
 
 const NOBODY = { on3000: 'nobody' } as const;
 const saysSafe = (stdout: string, issue: number): boolean => stdout.split('\n').includes(`SAFE_TO_REMOVE issue=${issue}`);
+/** What the block of Phase 2 itself says when the worktree may go; the line above is the entry's. */
+const GO_ON = '消してよい。Phase 3 へ進む';
+
+/** Answers of an entry that do not call the worktree of this Issue safe: the exit and the last line both count. */
+const NOT_SAFE_ANSWERS: [string, (issue: number) => string][] = [
+  ['exit 0, and the line is about another Issue', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}0"\nexit 0\n`],
+  ['exit 0, and the line is not the last one', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}"\necho "and more"\nexit 0\n`],
+  ['the line, and exit 1', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}"\nexit 1\n`],
+];
 
 /** Puts something else in the place of the entry of the checkout. */
 const replaceEntry = (box: CleanupBox, text: string): void => fs.writeFileSync(entryOf(box.here), text);
@@ -67,10 +76,12 @@ describe.skipIf(SKIP_CLEANUP).each(['bash', 'zsh'] as const)('Issue #4919: the b
   row('Phase 2 stops the server of the worktree', async () => {
     const box = await makeCleanupBox();
     await start(box, 'ours', { cwd: box.work, listen: box.port! });
-    const { code, stdout } = await runCleanup(box, stop(), NOBODY);
+    const { code, stdout, screen } = await runCleanup(box, stop(), NOBODY);
     expect({ code, safe: saysSafe(stdout, box.issue), alive: await runningNames(box), entered: timesEntered(box, box.issue) }).toEqual({
       code: 0, safe: true, alive: [], entered: 1,
     });
+    // Or the rows that look for its absence would look for nothing.
+    expect(screen).toContain(GO_ON);
   });
 
   row('Phase 2 leaves the server of a neighbour alone', async () => {
@@ -120,16 +131,22 @@ describe.skipIf(SKIP_CLEANUP).each(['bash', 'zsh'] as const)('Issue #4919: the b
   row('with the file from before the change, nothing is called safe and nothing is removed', async () => {
     const box = await makeCleanupBox();
     replaceEntry(box, beforeChange('process-utils'));
-    const { stdout } = await runCleanup(box, stop(), NOBODY);
+    const { code, stdout, screen } = await runCleanup(box, stop(), NOBODY);
     await runCleanup(box, remove(), NOBODY);
     expect({ safe: saysSafe(stdout, box.issue), removed: removedDirs(box) }).toEqual({ safe: false, removed: [] });
+    expect(code).not.toBe(0);
+    expect(screen).not.toContain(GO_ON);
   });
 
-  row.each<[string, (issue: number) => string]>([
-    ['exit 0, and the line is about another Issue', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}0"\nexit 0\n`],
-    ['exit 0, and the line is not the last one', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}"\necho "and more"\nexit 0\n`],
-    ['the line, and exit 1', (issue) => `echo "SAFE_TO_REMOVE issue=${issue}"\nexit 1\n`],
-  ])('Phase 4 does not remove the worktree: %s', async (_label, answer) => {
+  row.each(NOT_SAFE_ANSWERS)('Phase 2 does not say to go on: %s', async (_label, answer) => {
+    const box = await makeCleanupBox();
+    replaceEntry(box, `#!/bin/bash\n${answer(box.issue)}`);
+    const { code, screen } = await runCleanup(box, stop(), NOBODY);
+    expect(code).not.toBe(0);
+    expect(screen).not.toContain(GO_ON);
+  });
+
+  row.each(NOT_SAFE_ANSWERS)('Phase 4 does not remove the worktree: %s', async (_label, answer) => {
     const box = await makeCleanupBox();
     replaceEntry(box, `#!/bin/bash\n${answer(box.issue)}`);
     await runCleanup(box, remove(), NOBODY);

@@ -104,7 +104,7 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the fence refuses to begin', () => {
   });
 
   const WAYS = [
-    'command kill 1', 'builtin kill 1', '/bin/kill 1', 'enable -n kill', 'pkill x', 'killall x', 'tmux kill-server',
+    'command kill 1', 'builtin kill 1', '/bin/kill 1', 'enable -n kill', 'pkill x', 'killall x', 'tmux kill-pane',
     '/usr/sbin/lsof -v', '/bin/ps', '/usr/bin/git status', '/usr/local/bin/commandmate stop', 'env -i bash', 'BASH_ENV= bash', 'PATH=/bin', 'HOME=/',
     'launchctl list', 'command -p kill 1', 'unset -f kill', 'sh -c true', 'bash -p', '/usr/bin/tmux ls', "node -e 'process.kill(1)'",
   ];
