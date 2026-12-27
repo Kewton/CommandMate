@@ -20,6 +20,10 @@
  *   is not confirmed (or its rule rows do not line up with `contentLines`) is
  *   the extent `turn-region.ts`'s {@link findCodexComposerRows} (the #1890
  *   reading), mapped onto `contentLines` by {@link findCodexComposerEndRow}.
+ * - **footer** — the status bar and the rows it folds onto (Issue #4933), read on
+ *   the RAW capture by {@link findCodexFooterEnd} and mapped onto `contentLines`.
+ *   It ends in the thread's name, which may read as a question. Left out when no
+ *   end can be given or the two spellings of the frame do not line up.
  * - **dialog top** — not declared. codex removes its composer while a dialog is
  *   open and the dialog takes the bottom of the pane (`codex-dialogs-0157/
  *   approval.txt` L987-L1000), so the whole frame is the right fallback.
@@ -35,8 +39,15 @@ import {
 import { isCodexComposerAtBottom } from './cli-patterns';
 import { findCodexComposerRows, locateCodexTurnRegion, type CodexTurnRegion } from './turn-region';
 import { stripAnsi } from '../../ansi';
+import { findCodexFooterEnd, type CodexFooterRowTests } from '../../composer-text';
+import { matchYesNoSpellings } from '../../yes-no-patterns';
 import { lastContentRow } from '../live-region';
-import type { LiveRegionHit, LiveRegionSpec } from '../types';
+import type { LiveRegionFooter, LiveRegionHit, LiveRegionRows, LiveRegionSpec } from '../types';
+
+/** Whether a stripped row has the shape of codex's status bar, with or without something after the path. */
+function isCodexStatusBar(text: string): boolean {
+  return CODEX_STATUS_BAR_PATTERN.test(text) || CODEX_TRAILED_STATUS_BAR_PATTERN.test(text);
+}
 
 /**
  * Index of the Codex status bar within the last 10 content rows, or -1.
@@ -48,8 +59,7 @@ import type { LiveRegionHit, LiveRegionSpec } from '../types';
  */
 export function findCodexFooterBoundary(contentLines: readonly string[]): number {
   for (let ci = contentLines.length - 1; ci >= Math.max(0, contentLines.length - 10); ci--) {
-    const line = contentLines[ci];
-    if (CODEX_STATUS_BAR_PATTERN.test(line) || CODEX_TRAILED_STATUS_BAR_PATTERN.test(line)) return ci;
+    if (isCodexStatusBar(contentLines[ci])) return ci;
   }
   return -1;
 }
@@ -168,16 +178,46 @@ function locateWithOldRows(
   return start < 0 ? null : { start, end: start, atBottom: true };
 }
 
+function locateComposer({ raw, contentLines }: LiveRegionRows): LiveRegionHit | null {
+  const region = locateCodexTurnRegion(raw);
+  if (region !== null) {
+    const fromRules = locateFromRules(raw, region, contentLines);
+    if (fromRules !== null) return fromRules;
+    return locateWithOldRows(raw, contentLines, true);
+  }
+  return locateWithOldRows(raw, contentLines, null);
+}
+
+/** The token codex folds a pasted text into, at the head of a row. */
+const CODEX_PASTE_TOKEN_HEAD = /^\s*\[Pasted Content \d+ chars?\]/;
+
+const FOOTER_ROW_TESTS: CodexFooterRowTests = {
+  isStatusBar: isCodexStatusBar,
+  endsInYesNo: text => matchYesNoSpellings(text).length > 0,
+  startsWithPaste: text => CODEX_PASTE_TOKEN_HEAD.test(text),
+};
+
+/**
+ * The footer in `contentLines`, counted from the bottom like the rules in
+ * {@link locateFromRules}. The row's text must be the same in both: `contentLines`
+ * may have been cut below the footer, and the count then lands on another row.
+ */
+function locateFooter({ raw, contentLines }: LiveRegionRows): LiveRegionFooter | null {
+  const rawLines = raw.split('\n');
+  const footer = findCodexFooterEnd(rawLines, FOOTER_ROW_TESTS);
+  if (footer === null) return null;
+  const endRow = contentLines.length - contentRowCountFrom(rawLines, footer.row);
+  if (stripAnsi(rawLines[footer.row]).trim() !== contentLines[endRow]?.trim()) return null;
+  return { endRow, decided: footer.decided };
+}
+
 export const CODEX_LIVE_REGION: LiveRegionSpec = {
   composer: {
-    locate({ raw, contentLines }): LiveRegionHit | null {
-      const region = locateCodexTurnRegion(raw);
-      if (region !== null) {
-        const fromRules = locateFromRules(raw, region, contentLines);
-        if (fromRules !== null) return fromRules;
-        return locateWithOldRows(raw, contentLines, true);
-      }
-      return locateWithOldRows(raw, contentLines, null);
+    locate(rows): LiveRegionHit | null {
+      const composer = locateComposer(rows);
+      if (composer === null) return null;
+      const footer = locateFooter(rows);
+      return footer === null ? composer : { ...composer, footer };
     },
   },
   composerHidesDialogs: true,
