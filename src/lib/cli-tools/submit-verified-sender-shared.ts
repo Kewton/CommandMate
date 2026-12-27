@@ -192,9 +192,11 @@ export interface SubmitVerifiedSendParams {
    * typing it (Issue #4759). {@link pastesBody} names the ones still typed.
    *
    * Enter then waits, as for a typed body under {@link awaitTypedBody}, until
-   * the composer shows the whole body. So only a tool whose whole composer can
-   * be read may pass this (codex alone today): for any other, every such send
-   * waits 5 s and fails. Default false.
+   * the composer shows the whole body. Only codex may pass this today. claude's
+   * check compares the first paragraph alone, so a body with a blank line could
+   * pass before the rest is drawn, and fail once it is. For any other tool every
+   * such send waits 5 s and fails, and the body may stay in the composer.
+   * Default false.
    */
   pasteShortBody?: boolean;
   /**

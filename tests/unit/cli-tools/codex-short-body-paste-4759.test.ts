@@ -7,6 +7,9 @@
  * draws the characters that were delivered, when and how the row says.
  *
  * `[先に赤]` marks a row that fails before the change, `[対照]` one that holds before and after it.
+ * The table of the drawings and the table of the failing tmux call say so in the comment above them
+ * instead, not in their row names. In `never: the dim hint stays`, that no mark is left is a known
+ * limit, not the behaviour to want.
  *
  * @vitest-environment node
  */
@@ -49,6 +52,7 @@ import {
   type CarriedObservation,
   type Drawing,
   type DrawnBody,
+  type DrawnObservation,
   type Failure,
   type Observation,
 } from './codex-short-body-paste-4759.oracle';
@@ -71,20 +75,24 @@ interface Draw {
   afterMs: number;
   /** What it shows for the delivered characters. */
   as: (delivered: string) => string;
-  /** What it shows until then. */
-  until: Blank;
+  /** What it shows from the delivery until then: none of the body, or this text. */
+  until: Blank | ((delivered: string) => string);
 }
 
 const whole = (delivered: string): string => delivered;
+const beginning = (delivered: string): string => delivered.slice(0, 10);
+const earlierMessage = (): string => 'an earlier message';
 const draw = (over: Partial<Draw>): Draw => ({ afterMs: 0, as: whole, until: 'dim hint', ...over });
 
 const DRAW: Record<Drawing, Draw> = {
   'at once': draw({}),
   'after 3 s': draw({ afterMs: 3_000 }),
   'after 4.9 s': draw({ afterMs: 4_900 }),
-  'only its beginning': draw({ as: (delivered) => delivered.slice(0, 10) }),
+  'its beginning, then the whole after 1 s': draw({ afterMs: 1_000, until: beginning }),
+  'the message before it, then the whole after 1 s': draw({ afterMs: 1_000, until: earlierMessage }),
+  'only its beginning': draw({ as: beginning }),
   'a placeholder that counts as many characters': draw({ as: (delivered) => `[Pasted Content ${[...delivered].length} chars]` }),
-  'the message before it': draw({ as: () => 'an earlier message' }),
+  'the message before it': draw({ as: earlierMessage }),
   'never: the dim hint stays': draw({ afterMs: Infinity }),
   'never: a bare prompt': draw({ afterMs: Infinity, until: 'bare prompt' }),
   'never: no composer': draw({ afterMs: Infinity, until: 'no composer' }),
@@ -125,6 +133,8 @@ interface Scene {
   body: string;
   draw: Draw;
   failure?: Failure;
+  /** The first read of the screen after the body was delivered fails. */
+  failFirstRead?: boolean;
   /** How long the pane is watched after the send ended. */
   watchMs?: number;
   /** Told each call that puts the body in, as it is made. */
@@ -150,7 +160,7 @@ async function settle(work: Promise<unknown>): Promise<unknown> {
 }
 
 /** Send `scene.body` to an idle codex. Leaves no clock, lock, pane or observer behind. */
-async function observe(scene: Scene): Promise<{ observation: Observation; left: string | null }> {
+async function observe(scene: Scene): Promise<{ observation: Observation; left: string | null; failedReads: number }> {
   const failure = scene.failure ?? 'none';
   let typed = 0;
   let pasted = 0;
@@ -159,10 +169,14 @@ async function observe(scene: Scene): Promise<{ observation: Observation; left: 
   let enters = 0;
   let beforeEnter: string | null = null;
   let cleared = false;
+  let failedReads = 0;
 
   const shown = (): Blank | { text: string } => {
     if (deliveredAt === null || enters > 0 || cleared) return 'dim hint';
-    if (Date.now() - deliveredAt < scene.draw.afterMs) return scene.draw.until;
+    if (Date.now() - deliveredAt < scene.draw.afterMs) {
+      const { until } = scene.draw;
+      return typeof until === 'function' ? { text: until(delivered) } : until;
+    }
     return { text: scene.draw.as(delivered) };
   };
   const deliver = (text: string): void => {
@@ -176,6 +190,10 @@ async function observe(scene: Scene): Promise<{ observation: Observation; left: 
     if (keys !== null) typed++;
     if (command === 'paste-buffer') pasted++;
     if (command === failure) throw new Error(`Command failed: tmux ${line}`);
+    if (scene.failFirstRead && command === 'capture-pane' && deliveredAt !== null && failedReads === 0) {
+      failedReads++;
+      throw new Error(`Command failed: tmux ${line}`);
+    }
 
     if (keys !== null) deliver(typedText(keys[1]));
     else if (command === 'paste-buffer') deliver(pastedText(line));
@@ -219,7 +237,7 @@ async function observe(scene: Scene): Promise<{ observation: Observation; left: 
     };
     await vi.advanceTimersByTimeAsync(scene.watchMs ?? 0);
     const left = shown();
-    return { observation, left: isBlank(left) ? null : left.text };
+    return { observation, left: isBlank(left) ? null : left.text, failedReads };
   } finally {
     vi.useRealTimers();
     resetInstanceInputLocks();
@@ -247,7 +265,7 @@ defineTableTest<CarriedObservation>({
 
 // Before the change: every `512 B` row fails (it is typed), and so do the `/` rows that end without
 // Enter (the log has no `via`). The other `/` rows and the `513 B` rows are controls.
-defineTableTest<Observation>({
+defineTableTest<DrawnObservation>({
   name: 'Issue #4759: Enter waits until the composer shows the whole message',
   axes: {
     body: { values: Object.keys(DRAWN_BODIES), neutral: '512 B' },
@@ -257,6 +275,8 @@ defineTableTest<Observation>({
       alike: [
         { value: 'after 3 s', reason: 'a late drawing is waited for, and changes nothing else' },
         { value: 'after 4.9 s', reason: 'a late drawing is waited for, and changes nothing else' },
+        { value: 'its beginning, then the whole after 1 s', reason: 'a part of the message is waited out, and changes nothing else' },
+        { value: 'the message before it, then the whole after 1 s', reason: 'another text is waited out, and changes nothing else' },
       ],
     },
   },
@@ -267,8 +287,11 @@ defineTableTest<Observation>({
     },
   ],
   oracle: drawnOracle,
-  run: async (row) =>
-    (await observe({ body: DRAWN_BODIES[row.body as DrawnBody].body, draw: DRAW[row.drawing as Drawing] })).observation,
+  run: async (row) => {
+    const { body } = DRAWN_BODIES[row.body as DrawnBody];
+    const { observation, left } = await observe({ body, draw: DRAW[row.drawing as Drawing] });
+    return { ...observation, left };
+  },
 });
 
 // Before the change: the `short` rows fail, and the `513 B` rows are controls.
@@ -289,8 +312,8 @@ defineTableTest<Observation>({
     ).observation,
 });
 
-/** Past the 5 s of the check. */
-const LATE_MS = 8_000;
+/** Not drawn yet at the 100th read of the check (5.00 s), and drawn at a 101st, if there were one. */
+const LATE_MS = 5_050;
 
 defineTableTest<Observation & { left: string | null }>({
   name: 'Issue #4759: known limit — a message drawn after the send gave up stays in the composer',
@@ -322,6 +345,23 @@ describe('Issue #4759: single rows', () => {
       state: 'sent',
       reason: null,
       mark: false,
+    });
+  });
+
+  // The next read works, so the message is taken out; the mark stays, because the check saw nothing.
+  it('[対照] a failed read of the screen is not taken for the message, however it went in', async () => {
+    const body = FAILING_BODIES.short;
+    const { observation, left, failedReads } = await observe({ body, draw: DRAW['at once'], failFirstRead: true });
+    const { delivered, beforeEnter, enters, state, reason, mark } = observation;
+    expect({ failedReads, delivered, beforeEnter, enters, state, reason, mark, left }).toEqual({
+      failedReads: 1,
+      delivered: body,
+      beforeEnter: null,
+      enters: 0,
+      state: 'indeterminate',
+      reason: 'body-not-landed',
+      mark: true,
+      left: null,
     });
   });
 

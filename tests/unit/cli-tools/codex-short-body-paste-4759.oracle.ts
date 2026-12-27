@@ -76,6 +76,7 @@ export const CARRIED: readonly CarriedBody[] = [
   { name: '[対照] `/` first and `;` last', body: '/status;', route: 'keys', chars: 8, bytes: 8 },
   { name: '[先に赤] a blank line between lines', body: 'one\ntwo\n\nthree', route: 'paste', chars: 14, bytes: 14 },
   { name: '[先に赤] `/` first on the second line', body: 'read\n/tmp/a', route: 'paste', chars: 11, bytes: 11 },
+  { name: '[対照] `/` after a line break', body: '\n/status', route: 'keys', chars: 8, bytes: 8 },
   { name: '[対照] an empty message', body: '', route: 'keys', chars: 0, bytes: 0 },
   { name: '[対照] only blanks', body: '   ', route: 'keys', chars: 3, bytes: 3 },
 ];
@@ -102,6 +103,8 @@ export const DRAWINGS = [
   'at once',
   'after 3 s',
   'after 4.9 s',
+  'its beginning, then the whole after 1 s',
+  'the message before it, then the whole after 1 s',
   'only its beginning',
   'a placeholder that counts as many characters',
   'the message before it',
@@ -114,12 +117,22 @@ export type Drawing = (typeof DRAWINGS)[number];
 /** The two drawings of a longer body kept here: its own check takes a placeholder for the body. */
 export const LONG_BODY_DRAWINGS: readonly Drawing[] = ['at once', 'a placeholder that counts as many characters'];
 
-export function drawnOracle(row: Record<string, unknown>): Observation {
+/** `left` is what the composer holds when the send ends. */
+export type DrawnObservation = Observation & { left: string | null };
+
+/** Enter empties the composer, and a send that gives up takes out what is there: nothing is left. */
+export function drawnOracle(row: Record<string, unknown>): DrawnObservation {
+  return { ...drawnSend(row), left: null };
+}
+
+function drawnSend(row: Record<string, unknown>): Observation {
   const { body, route } = DRAWN_BODIES[row.body as DrawnBody];
   switch (row.drawing as Drawing) {
     case 'at once':
     case 'after 3 s':
     case 'after 4.9 s':
+    case 'its beginning, then the whole after 1 s':
+    case 'the message before it, then the whole after 1 s':
       return sent(route, body, body);
     case 'a placeholder that counts as many characters':
       return row.body === '513 B' ? sent(route, body, '[Pasted Content 513 chars]') : notLanded(route, body, false);
