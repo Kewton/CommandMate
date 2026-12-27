@@ -64,13 +64,13 @@ import {
   describeTurnClose,
   outstandingPrompt,
   PENDING_PROMPT_HOLD_MS,
-  pendingSelfResumeStop,
   publishesTurnRecord,
   type PromptLedgerRead,
   readNewestPromptAt,
   reportsTurnBoundaries,
   SELF_RESUME_HOLD_MS,
   SELF_RESUME_PENDING_DETAIL,
+  type SelfResumePromise,
   turnSettled,
 } from './wait-turn-boundary';
 import type { PollContext, PollState, PollWorktreeOptions } from './wait-poll-state';
@@ -85,8 +85,9 @@ import { dialogCaptureCommand, followUpCommand } from '../utils/follow-up-comman
 import {
   adoptAndPublishTurn,
   noteAutoYesPromptCleared,
-  releaseMovedSelfResumeHold,
+  noteUnseenBackgroundWork,
   trackPollActivity,
+  trackSelfResumePromise,
 } from './wait-poll-bookkeeping';
 
 // Issue #3964: the split-out modules' exports, re-exported so every import of
@@ -394,6 +395,7 @@ function deadlineStage(poll: PollContext, state: PollState): ExitOrNextOutcome {
     const elapsed = (Date.now() - startTime) / 1000;
     if (elapsed >= options.timeout) {
       console.error(`Timeout: ${worktreeId} exceeded ${options.timeout}s`);
+      noteUnseenBackgroundWork(worktreeId, state.selfResumePromise, 'deadline');
       return exitWith({ exitCode: WaitExitCode.TIMEOUT });
     }
   }
@@ -403,6 +405,7 @@ function deadlineStage(poll: PollContext, state: PollState): ExitOrNextOutcome {
     const stallElapsed = (Date.now() - state.lastActivityTime) / 1000;
     if (stallElapsed >= options.stallTimeout) {
       console.error(`Stall timeout: ${worktreeId} no output for ${options.stallTimeout}s`);
+      noteUnseenBackgroundWork(worktreeId, state.selfResumePromise, 'deadline');
       return exitWith({ exitCode: WaitExitCode.TIMEOUT });
     }
   }
@@ -846,16 +849,6 @@ async function unsettledTurnStage(
 }
 
 /**
- * The payload field the self-resume word was read from (Issue #4613): the turn
- * record's `closedDetail` on a server that publishes it — by then
- * `lastEventDetail` may already be Claude's `idle_prompt` — else
- * `lastEventDetail`, as before.
- */
-function selfResumeDetailField(data: CurrentOutputResponse): string {
-  return data.structuredEvents?.closedDetail !== undefined ? 'closedDetail' : 'lastEventDetail';
-}
-
-/**
  * Stage of a `ready` frame: the turn ended on a `stop` that said the agent will
  * resume by itself (Issue #2614). Held, up to {@link SELF_RESUME_HOLD_MS}.
  */
@@ -863,7 +856,7 @@ function selfResumeHoldStage(
   poll: PollContext,
   state: PollState,
   data: CurrentOutputResponse,
-  selfResumeStopAt: number | null,
+  promise: SelfResumePromise | null,
 ): StageOutcome {
   const { worktreeId } = poll;
 
@@ -873,24 +866,29 @@ function selfResumeHoldStage(
   // typing anything. Measured 2026-09-17 on antigravity 1.2.4: four such
   // stops ~58 s before each self-wake, and the first one was reported as
   // `Completed (basis=hook_stop)` and verified five minutes before the
-  // work was done. So this `stop` is held until it is no longer the newest
-  // word (see `selfResumeStopAt` above), or until the bound.
+  // work was done. So this `stop` is held until a turn opens, the agent stops
+  // again or its session or process ends (see `standingSelfResumePromise`), or
+  // until the bound. A dialog in between does not end it (Issue #4879).
   //
   // The bound is measured from whichever is further along: the `stop`
   // itself (server clock — a negative age is skew, and the max discards
   // it) or this wait's first sight of it. A session that said so hours ago
   // and never woke is not held again.
-  if (selfResumeStopAt !== null) {
+  if (promise !== null) {
+    const { stopAt, detailField, published } = promise;
     const now = Date.now();
-    if (state.selfResumeHold === null) state.selfResumeHold = { stopAt: selfResumeStopAt, since: now };
+    if (state.selfResumeHold === null) state.selfResumeHold = { stopAt, since: now };
     const heldMs = now - state.selfResumeHold.since;
-    const elapsedMs = Math.max(heldMs, now - selfResumeStopAt);
+    const elapsedMs = Math.max(heldMs, now - stopAt);
     if (elapsedMs < SELF_RESUME_HOLD_MS) {
       state.selfResumeHeld = true;
+      // Issue #4879: a remembered promise is not on the record this payload
+      // shows, so that record's close is not printed as if it were this stop's.
+      const close = published ? `, ${describeTurnClose(data)}` : '';
       console.error(
         `Waiting: ${worktreeId} ended its turn with background work still running ` +
-          `(stoppedAt=${new Date(selfResumeStopAt).toISOString()}, ` +
-          `${selfResumeDetailField(data)}=${SELF_RESUME_PENDING_DETAIL}, ${describeTurnClose(data)}); ` +
+          `(stoppedAt=${new Date(stopAt).toISOString()}, ` +
+          `${detailField}=${SELF_RESUME_PENDING_DETAIL}${close}); ` +
           'it resumes by itself when that work finishes. Not reporting completion ' +
           `(held ${Math.round(heldMs / 1000)}s, at most ${SELF_RESUME_HOLD_MS / 1000}s ` +
           'after the stop).',
@@ -1021,7 +1019,7 @@ async function readyStage(
   poll: PollContext,
   state: PollState,
   data: CurrentOutputObservedResponse,
-  selfResumeStopAt: number | null,
+  selfResumePromise: SelfResumePromise | null,
   selfResumeSuffix: () => string,
   judgingSettledFrame: boolean,
 ): Promise<StageOutcome | SettledFrameOutcome> {
@@ -1052,7 +1050,7 @@ async function readyStage(
     const turnOutcome = await unsettledTurnStage(poll, state, data, judgingSettledFrame);
     if (turnOutcome.kind !== 'next') return turnOutcome;
 
-    const holdOutcome = selfResumeHoldStage(poll, state, data, selfResumeStopAt);
+    const holdOutcome = selfResumeHoldStage(poll, state, data, selfResumePromise);
     if (holdOutcome.kind !== 'next') return holdOutcome;
 
     const ledgerOutcome = await promptLedgerStage(poll, state, data, judgingSettledFrame);
@@ -1113,6 +1111,7 @@ export async function pollWorktree(
     turnStartedAt: null,
     promptLedgerReadable: true,
     autoYesAnsweringSince: null,
+    selfResumePromise: null,
     selfResumeHold: null,
     selfResumeHeldMs: 0,
     selfResumeHeld: false,
@@ -1180,6 +1179,10 @@ export async function pollWorktree(
       // completion. The server bounds the launch, so this cannot hold forever.
       if (typeof data.startingSince === 'number') {
         state.unclassifiedSince = null;
+        // Issue #4879: a launch means the process that made the promise is gone.
+        // These polls read no record, so its end would go unseen, and a dialog of
+        // the new process would then look like one the promise outlives.
+        state.selfResumePromise = null;
         await sleep(POLL_INTERVAL_MS);
         continue;
       }
@@ -1187,15 +1190,18 @@ export async function pollWorktree(
       adoptAndPublishTurn(state, data, pollStartedAt, options);
 
       // Issue #2614: a self-resume hold is about one `stop`, and ends the first
-      // time that `stop` is no longer the newest word — the agent woke (a
-      // turn-opening event) or stopped again. Checked on every poll, ahead of
-      // every exit, because the wake usually lands on a `running` frame that
-      // never reaches the hold itself.
-      const selfResumeStopAt = pendingSelfResumeStop(data);
-      releaseMovedSelfResumeHold(worktreeId, state, selfResumeStopAt);
+      // time that `stop` no longer stands — the agent woke (a turn-opening
+      // event), stopped again, or its session or process ended; a dialog alone
+      // does not end it (Issue #4879). Checked on every poll, ahead of every
+      // exit, because the wake usually lands on a `running` frame that never
+      // reaches the hold itself.
+      const selfResumePromise = trackSelfResumePromise(worktreeId, state, data);
 
       const promptOutcome = promptStage(poll, state, data);
-      if (promptOutcome.kind === 'exit') return withObservation(promptOutcome.result, data);
+      if (promptOutcome.kind === 'exit') {
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
+        return withObservation(promptOutcome.result, data);
+      }
       if (promptOutcome.kind === 'wait') {
         await sleep(POLL_INTERVAL_MS);
         continue;
@@ -1207,14 +1213,20 @@ export async function pollWorktree(
       noteAutoYesPromptCleared(worktreeId, state);
 
       const selectionListOutcome = selectionListStage(poll, data);
-      if (selectionListOutcome.kind === 'exit') return withObservation(selectionListOutcome.result, data);
+      if (selectionListOutcome.kind === 'exit') {
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
+        return withObservation(selectionListOutcome.result, data);
+      }
       if (selectionListOutcome.kind === 'wait') {
         await sleep(POLL_INTERVAL_MS);
         continue;
       }
 
       const unclassifiedOutcome = unclassifiedStage(poll, state, data);
-      if (unclassifiedOutcome.kind === 'exit') return withObservation(unclassifiedOutcome.result, data);
+      if (unclassifiedOutcome.kind === 'exit') {
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
+        return withObservation(unclassifiedOutcome.result, data);
+      }
       if (unclassifiedOutcome.kind === 'wait') {
         await sleep(POLL_INTERVAL_MS);
         continue;
@@ -1227,7 +1239,7 @@ export async function pollWorktree(
         poll,
         state,
         data,
-        selfResumeStopAt,
+        selfResumePromise,
         selfResumeSuffix,
         judgingSettledFrame,
       );
@@ -1331,6 +1343,14 @@ A turn the agent will resume by itself (Issue #2614):
   instead; the completion line then adds heldForSelfResume=<seconds>.
   closedDetail is read off the turn the stop closed (Issue #4613), so Claude's
   idle_prompt 60 s after the stop does not end the hold.
+
+  A permission prompt in between does not end the hold either (Issue #4879).
+  But a wait started after that prompt came up, one started again after an
+  exit 10 or 124 included, may not know of the background work and can report
+  completion too early. A Note: line on stderr says so with an exit 10 or 124
+  when a wait started again could not know (not past the 1800 s below).
+  Answering the agent's question (AskUserQuestion) opens a new turn and so ends
+  the hold: wait can then report completion with the background work running.
 
   The hold is a constant 1800 s after the stop, not a flag: an agent that never
   wakes is completed on its stop with a note, and --timeout / --stall-timeout

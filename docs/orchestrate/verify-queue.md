@@ -28,6 +28,7 @@ S12 の手当て 4（人の承認 2026-11-27）。ゲートの中身・合格の
 - 重い走りを内側で始める道具（`wait-verify.mjs`・`precheck.mjs`・`merge-pr.mjs`・`merge-train.mjs`）は、始める前に `scripts/orchestrate/heavy-runs.mjs` で自分で待つ（#4631）
 - 手で重い走り（直の vitest・build）を始めるときは、頭に `node scripts/orchestrate/heavy-runs.mjs wait &&` を付け、順番表に始めた時刻で 1 行書く
 - #4631 より前の HEAD の作業木（レビュー・赤の確かめの detach 作業木）では、`heavy-runs.mjs` を develop の checkout のパスから呼ぶ（`node <develop の checkout>/scripts/orchestrate/heavy-runs.mjs wait &&`）
+- 自己確認・正式な検証・precheck の直前（番を取った後）に、枝の古さと渡す名前・道を `node <develop の checkout>/scripts/orchestrate/run-preflight.mjs … && { <走り>; }` の形で照らす。中で番を待つ道具（`wait-verify.mjs`・`precheck.mjs`）では、待ちの**前**の照らしになる（待つ間に develop が進んでも見えない）。間にパイプ（`| tee` など）を置かない（番号が消えて走りが始まる）。0 以外なら始めない。正式な検証での `--override` は PM の可の後だけ: [exit-codes.md](exit-codes.md#1-5-run-preflight-の-exit-code)
 
 ## PM の保留の指示
 

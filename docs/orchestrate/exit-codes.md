@@ -281,6 +281,81 @@ node scripts/orchestrate/flow-preflight.mjs \
 - `tmux` が 0 で空を返し、`ls` も起きている席を 1 つも言わない時は、0 席と読む
 - 流さなければ止まらない
 
+## 1-5 run-preflight の exit code
+
+`node scripts/orchestrate/run-preflight.mjs`（#5001）の exit code。自己確認・正式な検証・precheck の直前に、枝が今の develop を含むかと、渡した名前・道が在る物と合うかを照らす。読むだけの照らしで、許可・予約ではない（`fetch` もしない）。ほかの道具からは呼ばない。いつ流すかは [verify-queue.md](verify-queue.md#正式な検証は最後に-1-回)。
+
+| 行 | 見る物 |
+|---|---|
+| `base` | 作業木の HEAD が、リモートの今の develop を含むか（`git ls-remote` に聞く。手元の `origin/develop` では決めない） |
+| `path` | `commandmate ls` の `--wt` の道と `--worktree` が同じ場所で、そこが git の作業木の一番上か |
+| `head` | `--head` が作業木の HEAD と同じか |
+| `run-dir` | `--run-dir` のフォルダーが在るか |
+| `record` | `--issue` が `--issues` の範囲に在るか。`--log` のファイルがまだ無く、置くフォルダーが在るか。記録のファイル（`run-<範囲>.jsonl`）を調べられるか（まだ無いのは普通）。`--log none` でも、範囲と記録のファイルは見る |
+| `contract` | `--contract` が作業木の中のファイルか。`--task` も渡した時は、その task の契約と同じファイルか |
+| `task` | `--task` が `--wt` の作業木の物か |
+
+打ち方の見本。旗は `--override` と `--json` のほかは省けない。無い物・照らさない物は `none` と書く（`none` にできるのは `--head`・`--log`・`--contract`・`--task`）:
+
+```bash
+# 自己確認: ログは走りの出力の先。HEAD を決めて渡されていないので --head は none
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head none --log <自己確認のログ> --contract .commandmate/tasks/issue-<N>.yaml --task <task id> \
+  && { <自己確認の走り>; } > <自己確認のログ> 2>&1
+
+# 正式な検証: 全部を渡す。ログは wait-verify.mjs の --log と同じ物
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head <検証する HEAD の 40 桁> --log <検証のログ> --contract .commandmate/tasks/issue-<N>.yaml --task <task id> \
+  && node scripts/orchestrate/wait-verify.mjs … --log <検証のログ>
+
+# precheck: ログの名は precheck.mjs が決め、契約と task は渡さないので、3 つとも none
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head <検証した HEAD の 40 桁> --log none --contract none --task none \
+  && node scripts/orchestrate/precheck.mjs …
+```
+
+- `&&` でつなぎ、間にパイプ（`| tee` など）を置かない。パイプの番号は最後の命令の物なので、0 以外が消えて走りが始まる
+- 走りが 2 つ以上の命令なら、`{ …; }` で囲むか 1 本の台本にする。囲まないと、`;` や改行の後の命令は 0 以外でも始まり、`> <ログ>` にも残らない。`{ …; }` の番号は最後の命令の物なので、中は `&&` でつなぐ。台本の中で呼ぶ時は `run-preflight.mjs … || exit $?`
+- `--log` のファイルを先に作らない（全体を `( … ) > <ログ>` で囲む形も、先に作る）。在れば 63
+- 古い枝の作業木にはこの台本が無いので、develop の checkout の道から呼ぶ
+- 相対の道は、`--contract` だけ作業木から、ほか（`--worktree`・`--run-dir`・`--log`）は流した場所から解く。解いた絶対の道が出る
+- `--issues` は、`a-b`（a ≦ b）は範囲、`a-b-c` のような 3 つ以上と a > b は並べた番号と読む。`,` で並べられる
+- 人の読む行は stderr に、7 つの行の全部が出る（1 つが違っても残りを読む）。`--json` を付けると、同じ答えの JSON も stdout に出る
+- 答えは `ok`・`mismatch`（食い違い）・`unreadable`（読めない）・`not-checked`（`none` を渡した。または `path` が決まらず、作業木の中を見ていない）
+
+強い順は **2 > 61 > 63 > 0**（読めない物が 1 つでもあれば、食い違いがあっても 61）。
+
+| exit | 意味 | 対応 |
+|---|---|---|
+| 0 | 食い違いも読めない物も無い。または、残るのが `base` だけで、効く上書きが在る | 走りを始める。`not-checked` の行は照らしていない |
+| 63 | 食い違いが在る | 始めない。`mismatch` の行の「渡した値」と「在る値」（`base` の行は「枝の HEAD」と「リモートの develop」）を見る。`base` の `behind`（枝に自分のコミットが無い）・`diverged`（在る）・`not-contained`（今の develop が手元に無い。分かれているかは、まだ言えない）は、どれも作業木で `git fetch origin develop` をして取り込んでから流し直す。取り込むと HEAD が変わるので、`--head` も新しくする。ほかの行は、渡した名前・道を直す。記録のファイルの名の所にフォルダーが在る時も 63。`path` で一覧に id が無い時は、一覧の遅れ（`commandmate sync`）か、別のサーバーを読んでいる（`CM_PORT`） |
+| 61 | 読めない物が在る | 始めない。**「合っている」と読まない**。`unreadable` の行の理由を直して流し直す。例: `git ls-remote` の失敗・時間切れ、浅い clone で develop を含むと言えない（`git fetch --unshallow`）、`--worktree` が git のリポジトリでないフォルダー、`commandmate` が答えない、`--task` の id が違う・その task が無い、記録のファイルを調べられない、task に契約の道が無いのに `--contract` を渡した |
+| 2 | 使い方の誤り（旗の欠け・`--issues` の形・40 桁でない `--head`・理由の無い上書きなど）。何も読んでいない。上書きできない | stderr の 1 行目を読み、引数を直す |
+| 1 | 想定外 | stderr の最後の行 |
+
+上書きは `--override base=<理由>` だけ:
+
+- 効くのは 2 つ: 枝が develop を含まない時（`behind`・`diverged`・`not-contained`）と、`git ls-remote` を読めない時
+- 効かない物: 浅い clone・壊れた履歴・知らない git の答え・HEAD を読めない時（61 のまま。「効かない」と出る）と、`base` のほかの行の全部
+- 理由は 1 行で、見える字が要る（制御の字・見えない字が在れば exit 2）。許しの出どころ（誰が・いつ）を書く。道具は中身を判定しない
+- 前の命令から写さない。付けずに流し、出た答えを見てから足す
+- 正式な検証では、PM の可の後だけ
+- 答えは `mismatch`・`unreadable` のまま残り、`overridden: <理由>` が付く。合っている時は「使われなかった」と出る
+
+限界:
+
+- 流さなければ止まらない
+- 照らした後に develop が進んでも分からない
+- 在るが別の物を渡した誤りのうち、互いに照らせない物（形の正しい、別の run のフォルダーなど）は、解いた道を人が読む
+- run のフォルダーに置いた契約の写しは照らさない（作業木の外なので 63 になる）。`--contract` には、送った契約の道か `none` を渡す
+- 範囲の外の Issue を途中で同じ記録に足す使い方は、63 になる
+- item の違いは見ない（precheck が先に止める。#4974）
+- 未コミットの変更は見ない（自己確認の一覧・precheck・`record-verify` が見る）
+- git の設定を環境の変数（`GIT_CONFIG_COUNT`・`GIT_CONFIG_PARAMETERS`）で渡している使い方（認証・`insteadOf`）では、それを git に渡さないので、`git ls-remote` が読めず 61 になる事がある。設定のファイルに書いた物は効く
+
 ## 1-5 record-verify の exit code
 
 `run-log.mjs record-verify`（#4482。リーダーが直接流した verify を run 番号から記録する。docs/orchestrate/run-log.md）の exit code。0 以外は何も書かない。
