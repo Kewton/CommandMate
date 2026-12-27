@@ -16,7 +16,7 @@
 # `commandmate wait`, a hook relay's curl. stop.sh sent all of them SIGTERM
 # and, two seconds later, SIGKILL, and logged nothing but their PIDs.
 #
-# .claude/lib/process-utils.sh get_pid_by_port() was already LISTEN-only.
+# .claude/lib/process-utils.sh (/worktree-cleanup) sources this file too.
 # This file does not depend on it: scripts/ must work without .claude/.
 #
 # bash 3.2 compatible (macOS /bin/bash).
