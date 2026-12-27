@@ -75,10 +75,11 @@ else
 fi
 ```
 
-**「消してよい」が出なかった Issue は、Phase 3〜6 をしない。Phase 4 の入口も呼ばず、画面の理由・相手のPID・場所を報告する。**
-呼び直すと、PIDファイルの記録が消えた後なので「消してよい」と出る事がある（サーバーはまだ動いているかもしれない）。
+**「消してよい」が出なかった Issue は、Phase 3〜6 をしない。Phase 4 の入口も呼ばず、画面の理由・相手のPID・場所を報告する。囲みをつないで 1 度に流さない。Phase 2 の答えを読んでから次を打つ。**
+呼び直すと、サーバーがまだ動いていても「消してよい」と出る事がある。PIDファイルの記録が消えた後の時と、サーバーが待ち受けだけを閉じて、まだ終わっていない時。
 複数の Issue を指定された時は、ほかの Issue は続ける。
 
+- **見つからないサーバー**: 見るポートは 3000 と `3{issueNo}` だけ。`/worktree-setup` のポート（3000 + 番号の下 2 桁 + 1）や `.env` のポートで起こしたサーバーは見つからない。起こしていないと言い切れない時は、「消してよい」が出ても、Phase 4 の前に人へ聞く
 - **PIDファイルの記録が理由の時**: 画面に出た番号がこの Issue のサーバーでない（か、もう居ない）事を人が確かめてから、記録を消して流し直す。自分の判断で消さない
 - **並行する検証への影響**: サーバーを止めると待ち受けが 1 つ消えるので、並行する Issue の検証（env-clean）が不合格になる事がある。並行の検証が無い時に片付け、止めたポートを報告する
 - **一緒に止まる物**: 作業木のサーバーが持つ Auto-Yes・定時の実行・timer も止まる
@@ -236,19 +237,19 @@ curl -s -X POST http://localhost:${CM_PORT:-3000}/api/repositories/sync
 📋 Cleanup Summary:
 
   Issue #187:
-    Server:    Not running
+    Server:    Not found on 3000 / 3187 (other ports not checked)
     tmux:      Killed (mcbd-claude-commandmate-issue-187)
     Worktree:  Removed (../commandmate-issue-187)
     Branch:    Deleted (feature/187-worktree) [merged]
 
   Issue #188:
-    Server:    Not running
+    Server:    Not found on 3000 / 3188 (other ports not checked)
     tmux:      No session found
     Worktree:  Removed (../commandmate-issue-188)
     Branch:    Deleted (feature/188-worktree) [merged]
 
   Issue #191:
-    Server:    Not running
+    Server:    Not found on 3000 / 3191 (other ports not checked)
     tmux:      Killed (mcbd-claude-commandmate-issue-191)
     Worktree:  Removed (../commandmate-issue-191)
     Branch:    Deleted (feature/191-worktree) [merged]

@@ -281,19 +281,26 @@ export function pidAlive(pid: number): boolean {
 }
 
 afterEach(async () => {
-  for (const child of children.splice(0)) {
-    // Once it was collected, its number is anybody's.
-    if (child.exitCode !== null || child.signalCode !== null) continue;
-    try {
-      // Its own group: detached, so what it started goes with it and nothing else does.
-      process.kill(-child.pid!, 'SIGKILL');
-    } catch {
-      // It ended.
+  try {
+    for (const child of children.splice(0)) {
+      // Once it was collected, its number is anybody's.
+      if (child.exitCode !== null || child.signalCode !== null) continue;
+      try {
+        // Its own group: detached, so what it started goes with it and nothing else does.
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        // It ended.
+      }
+      if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
     }
-    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
+    const ended = fixtures.splice(0);
+    endFixtures(ended);
+    if (claims.size > 0) await untilEnded(ended);
+    for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  } finally {
+    // Last: until its processes are gone, the port of the Issue may still be in use.
+    await Promise.all([...claims.keys()].map(releaseIssue));
   }
-  endFixtures(fixtures.splice(0));
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
 const executable = (file: string, text: string): void => fs.writeFileSync(file, text, { mode: 0o755 });
@@ -926,19 +933,126 @@ async function canListen(port: number, host: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * The Issues this process holds. Test files run at the same time, and a number that one of them chose has no
+ * listener yet, so "nobody listens on its port" does not keep another one from it. Its mark does: a second port,
+ * 21000-22767, listened on for as long as the box is there. No mark can be left behind by a run that was cut
+ * off, because the system closes it with the process; so nothing has to tell an old mark from a new one.
+ */
+const claims = new Map<number, net.Server>();
+
+const markPortOf = (issue: number): number => {
+  const port = portOfIssue(issue);
+  if (port === null) throw new Error(`Issue ${issue} has no port, so there is nothing to hold`);
+  return port - 10_000;
+};
+
+/**
+ * Takes the Issue for this process; null when its mark is in use. Whoever has it is neither asked nor stopped,
+ * be it a test or a stranger: the caller takes another number. Any other failure is not an answer, and throws.
+ */
+export async function claimIssue(issue: number): Promise<number | null> {
+  const server = net.createServer((socket) => socket.destroy());
+  const port = markPortOf(issue);
+  try {
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') return null;
+    throw error;
+  }
+  claims.set(issue, server);
+  return issue;
+}
+
+export async function releaseIssue(issue: number): Promise<void> {
+  const server = claims.get(issue);
+  if (!server) return;
+  claims.delete(issue);
+  server.close();
+  await once(server, 'close');
+}
+
+/** SIGKILL was sent; this waits for what it does. Bounded, as a process that stays is seen by the next look at its port. */
+async function untilEnded(ended: readonly Fixture[]): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (ended.some((one) => isRunning(one.pid) && stillThere(one)) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 const usedIssues = new Set<number>();
 
-/** An Issue number whose port nobody listens on, tried by listening there. */
+/** Never given out by `freeIssue`: for the one test that lets go of its marks, where another file could take them. */
+export const ISSUES_OF_THE_RACE: readonly number[] = Array.from({ length: 21 }, (_, i) => 2747 + i);
+
+/** An Issue number that no other test holds and whose port nobody listens on, tried by listening there. */
 export async function freeIssue(): Promise<number> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const issue = 1000 + Math.floor(Math.random() * 1768);
+    const issue = 1000 + Math.floor(Math.random() * (ISSUES_OF_THE_RACE[0] - 1000));
     if (usedIssues.has(issue)) continue;
     usedIssues.add(issue);
+    if ((await claimIssue(issue)) === null) continue;
     let free = true;
     for (const host of ['127.0.0.1', '0.0.0.0', '::1', '::']) free = free && (await canListen(portOfIssue(issue)!, host));
     if (free) return issue;
+    await releaseIssue(issue);
   }
-  throw new Error('no free port between 31000 and 32767');
+  throw new Error('no free port between 31000 and 32746: 別の試験が持っているか、待ち受けが在る');
+}
+
+/** Another process that takes marks by itself: `first` at once, the others when it is told to. */
+const RIVAL_JS = `
+const net = require('node:net');
+const { once } = require('node:events');
+const { first, others } = JSON.parse(process.env.RIVAL_SPEC);
+setTimeout(() => process.exit(0), ${LIFE_MS});
+const take = (port) => new Promise((resolve, reject) => {
+  const server = net.createServer((socket) => socket.destroy());
+  server.once('error', (error) => (error.code === 'EADDRINUSE' ? resolve(false) : reject(error)));
+  server.listen(port, '127.0.0.1', () => resolve(true));
+});
+const tell = (answer) => process.stdout.write(JSON.stringify(answer) + '\\n');
+(async () => {
+  tell(await take(first));
+  await once(process.stdin, 'data');
+  const taken = [];
+  for (const port of others) if (await take(port)) taken.push(port);
+  tell(taken);
+})();
+`;
+
+export interface Rival {
+  /** Whether it got the one it was to take at once. */
+  hasFirst: boolean;
+  /** Lets it begin with the others; the Issues it got. */
+  race: () => Promise<number[]>;
+  end: () => Promise<void>;
+}
+
+export async function startRival(first: number, others: readonly number[]): Promise<Rival> {
+  const child = spawn(process.execPath, ['-e', RIVAL_JS], {
+    env: { NODE_ENV: 'test', PATH: SYSTEM_PATH, RIVAL_SPEC: JSON.stringify({ first: markPortOf(first), others: others.map(markPortOf) }) },
+    stdio: ['pipe', 'pipe', 'inherit'],
+    detached: true,
+  });
+  children.push(child);
+  const answer = async (): Promise<unknown> => JSON.parse(String(((await once(child.stdout, 'data')) as [Buffer])[0]));
+  const hasFirst = (await answer()) as boolean;
+  return {
+    hasFirst,
+    async race() {
+      const taken = answer();
+      child.stdin.write('go\n');
+      const ports = (await taken) as number[];
+      return others.filter((issue) => ports.includes(markPortOf(issue)));
+    },
+    async end() {
+      const exit = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exit;
+    },
+  };
 }
 
 function cleanupEnv(box: Box): Record<string, string> & { NODE_ENV: 'test' } {
@@ -953,6 +1067,24 @@ function cleanupEnv(box: Box): Record<string, string> & { NODE_ENV: 'test' } {
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
   };
+}
+
+/**
+ * Calls something of the product in the environment a run gets, PATH, language and time zone included, and puts
+ * the environment of the tests back. Not for anything that waits: nobody else may run in between.
+ */
+export function inBoxEnv<T>(box: Box, call: () => T): T {
+  const replace = (next: Record<string, string | undefined>): void => {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, next);
+  };
+  const before = { ...process.env };
+  try {
+    replace(cleanupEnv(box));
+    return call();
+  } finally {
+    replace(before);
+  }
 }
 
 /** Real git, for the test itself to lay out the box; nothing of the user's configuration is read. */

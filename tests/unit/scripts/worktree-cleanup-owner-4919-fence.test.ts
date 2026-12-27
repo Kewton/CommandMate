@@ -12,12 +12,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  ISSUES_OF_THE_RACE,
   REPO_ROOT,
   SKIP_CLEANUP,
   TIMEOUT,
   ZSH,
   askedPorts,
   callsOf,
+  claimIssue,
   endCueOf,
   entryOf,
   isRunning,
@@ -28,6 +30,7 @@ import {
   runCleanup,
   sentTo,
   start,
+  startRival,
   wayOut,
   writeRecord,
   type CleanupBox,
@@ -247,6 +250,30 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the fake lsof', () => {
     const box = await makeCleanupBox();
     const { pid } = await start(box, 'ours', { cwd: box.work, listen: box.port! });
     expect((await block(box, `lsof -nP -iTCP:${box.port} -sTCP:LISTEN -t +w\n`)).stdout).toBe(`${pid}\n`);
+  });
+});
+
+describe('Issue #4919: the number of an Issue', () => {
+  it('is held by one process at a time, and is free again when that one ended', async () => {
+    const [first, ...issues] = ISSUES_OF_THE_RACE;
+    const rival = await startRival(first, [...issues].reverse());
+    expect(rival.hasFirst, `a process outside this test has the mark of Issue ${first}`).toBe(true);
+    expect(await claimIssue(first)).toBeNull();
+
+    const race = rival.race();
+    const mine: number[] = [];
+    for (const issue of issues) if ((await claimIssue(issue)) !== null) mine.push(issue);
+    const theirs = await race;
+    expect(issues.filter((issue) => mine.includes(issue) && theirs.includes(issue)), 'held by both').toEqual([]);
+    expect(
+      issues.filter((issue) => !mine.includes(issue) && !theirs.includes(issue)),
+      'held by neither: a process outside this test has the marks of these Issues',
+    ).toEqual([]);
+
+    await rival.end();
+    const again: number[] = [];
+    for (const issue of [first, ...theirs]) if ((await claimIssue(issue)) !== null) again.push(issue);
+    expect(again, 'not free after the process that held them ended, or taken by one outside this test').toEqual([first, ...theirs]);
   });
 });
 

@@ -16,6 +16,7 @@ import { VITEST_REGISTER, defineTableTest } from '@tests/helpers/table-test';
 import {
   SKIP_CLEANUP,
   TIMEOUT,
+  askedPorts,
   happensAfter,
   makeCleanupBox,
   mutate,
@@ -27,7 +28,7 @@ import {
   type CleanupScene,
   type ProcSpec,
 } from './stop-owner-4919-helpers';
-import { ANSWERS, IN_TWO_ORDERS, SAYS, answerFor, type Situation } from './worktree-cleanup-owner-4919.oracle';
+import { ANSWERS, IN_TWO_ORDERS, NOT_SAFE, SAYS, answerFor, type Situation } from './worktree-cleanup-owner-4919.oracle';
 
 vi.setConfig({ testTimeout: TIMEOUT });
 
@@ -279,5 +280,71 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: a cleanup that found nobody', () => 
       portOfTheIssue: new RegExp(`\\b${box.port}\\b`).test(screen),
       noOther: SAYS.otherPortsNotSeen.test(screen),
     }).toEqual({ port3000: true, portOfTheIssue: true, noOther: true });
+  });
+});
+
+/** Runs one situation of the table once more, for what its screen says. */
+async function screenOf(box: CleanupBox, situation: Situation): Promise<string[]> {
+  return (await observeCleanup(box, await SCENES[situation](box, 'first to last'))).screen.split('\n');
+}
+
+describe.skipIf(SKIP_CLEANUP)('Issue #4919: a cleanup that failed says why', () => {
+  // The port may be free by then, and the next run would call the worktree safe.
+  it.each<Situation>(['ours, which closes the port and stays, and SIGKILL fails', 'ours, which no signal reaches'])(
+    'it warns of a second run, and has a person look for the process first: %s',
+    async (situation) => {
+      const box = await makeCleanupBox();
+      const lines = await screenOf(box, situation);
+      const pid = new RegExp(`\\b${box.procs.get('ours')}\\b`);
+      expect({
+        safeNextTime: lines.some((line) => SAYS.safeNextTime.test(line)),
+        aPersonLooksForIt: lines.some((line) => SAYS.runAgain.test(line) && SAYS.aPersonChecks.test(line) && pid.test(line)),
+      }).toEqual({ safeNextTime: true, aPersonLooksForIt: true });
+    },
+  );
+
+  it.each<Situation>(['ours, without lsof', 'ours, and lsof fails without a word', 'ours, and lsof answers with a warning'])(
+    'it names the port it could not look at: %s',
+    async (situation) => {
+      const box = await makeCleanupBox();
+      const errors = (await screenOf(box, situation)).filter((line) => line.startsWith('ERROR'));
+      expect(errors.filter((line) => new RegExp(`\\b${box.port}\\b`).test(line))).not.toEqual([]);
+    },
+  );
+});
+
+describe.skipIf(SKIP_CLEANUP)('Issue #4919: the time a server gets to end', () => {
+  it.each(['0', '08', '601', '99999999999999999999'])('CM_STOP_GRACE_SECONDS=%s is refused before anything is looked at', async (seconds) => {
+    const box = await makeCleanupBox();
+    await ours(box);
+    const { answer } = await observeCleanup(box, { ...nobody3000, env: { CM_STOP_GRACE_SECONDS: seconds } });
+    expect({ ...answer, asked: askedPorts(box) }).toEqual({ ...NOT_SAFE, alive: ['ours'], asked: [] });
+  });
+});
+
+describe.skipIf(SKIP_CLEANUP)('Issue #4919: the security log', () => {
+  it('has who is to be stopped before the signal, and after it what came of it', async () => {
+    const box = await makeCleanupBox();
+    const { pid } = await ours(box);
+    // The log as it is when the signal is about to be sent is kept aside.
+    fs.appendFileSync(
+      path.join(box.here, 'scripts/lib/port-pids.sh'),
+      `
+eval "$(declare -f signal_targets | sed '1s/^signal_targets/signal_targets_as_it_is/')"
+signal_targets() {
+  cp "$SECURITY_LOG_FILE" "$FENCE_DIR/log-before"
+  signal_targets_as_it_is "$@"
+}
+`,
+    );
+    const { answer } = await observeCleanup(box, nobody3000);
+    expect(answer.signals).toEqual(['TERM ours']);
+    const eventsIn = (file: string): string[] =>
+      fs.readFileSync(file, 'utf8').trimEnd().split('\n').map((line) => line.replace(/^\[[^\]]*\] /, ''));
+    const who = `issue=${box.issue} port=${box.port} pids=${pid} cwd=${box.work}`;
+    expect({
+      before: eventsIn(path.join(box.fence, 'log-before')),
+      after: eventsIn(path.join(box.root, 'home/.commandmate/logs/security.log')),
+    }).toEqual({ before: [`CLEANUP_STOP_START ${who}`], after: [`CLEANUP_STOP_START ${who}`, `CLEANUP_STOP ${who} result=stopped`] });
   });
 });

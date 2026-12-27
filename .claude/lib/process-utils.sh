@@ -160,8 +160,8 @@ who_has_number() {
     }'
 }
 
-# is_port_of_an_issue <port>: the ports `commandmate start --issue` gives by itself. Any other could be the
-# production server's.
+# is_port_of_an_issue <port>: the port of the Issue, and those `commandmate start --issue N --auto-port` gives.
+# Any other could be the production server's: without --auto-port and --port it is CM_PORT or 3000.
 is_port_of_an_issue() {
   case "$1" in
     ''|*[!0-9]*) return 1 ;;
@@ -192,8 +192,8 @@ check_record() {
       return 1
     fi
   done
-  # The CLI of a checkout reads the record in the directory it is run from.
-  for other in "$PWD/pids/$ISSUE.pid" "$WORKTREE/pids/$ISSUE.pid"; do
+  # The CLI of a checkout keeps the record in the directory it is run from, and this may be run from below that.
+  for other in "$PWD/pids/$ISSUE.pid" "$CHECKOUT/pids/$ISSUE.pid" "$WORKTREE/pids/$ISSUE.pid"; do
     if is_there "$other" && ! [ "$other" -ef "$file" ]; then
       say_error "この Issue の記録が、ふつうと違う場所に在る。どちらのサーバーか決められないので、記録からは何も止めていない。"
       record_stays "$other" "未読" "未読"
@@ -230,6 +230,8 @@ check_record() {
       trouble="今の PID ${pid} の起動時刻を読めない"
     elif [ "$now" != "$recorded" ]; then
       trouble="PID ${pid} は別の process が使っている（起動 ${now}、記録は ${recorded}）"
+    elif [ "$port" = "-" ]; then
+      trouble="記録に port の欄が無いので、自動では止めない"
     elif ! is_port_of_an_issue "$port"; then
       trouble="記録の port ${port} は、この Issue の port でも 3001-3100 でもないので、自動では止めない"
     elif ! command -v commandmate >/dev/null 2>&1; then
@@ -450,7 +452,11 @@ stop_on_port() {
   _log_security_event "CLEANUP_STOP_START issue=$ISSUE port=$port pids=$ours cwd=$WORKTREE"
   if ! end_ours "$port" $ours; then
     _log_security_event "CLEANUP_STOP issue=$ISSUE port=$port pids=$ours cwd=$WORKTREE result=failed"
-    say_error "port ${port} のサーバーを止めきれない: PID ${ours}"
+    {
+      say_error "port ${port} のサーバーを止めきれない: PID ${ours}"
+      echo "  待ち受けはもう無い事が在り、その時は、流し直すと「消してよい」と出る。"
+      echo "  流し直す前に、PID ${ours} が居ない事を人が確かめる。"
+    } >&2
     return 1
   fi
   _log_security_event "CLEANUP_STOP issue=$ISSUE port=$port pids=$ours cwd=$WORKTREE result=stopped"
@@ -484,8 +490,9 @@ stop_issue_servers() {
   if [ "$ISSUE" -le 9999 ]; then OWN_PORT="3$ISSUE"; fi
 
   STOP_GRACE_SECONDS=${CM_STOP_GRACE_SECONDS:-10}
-  if ! [[ "$STOP_GRACE_SECONDS" =~ ^[0-9]+$ ]] || [ "$STOP_GRACE_SECONDS" -lt 1 ] || [ "$STOP_GRACE_SECONDS" -gt 600 ]; then
-    say_error "CM_STOP_GRACE_SECONDS は 1-600 の数字。何も止めていない。"
+  # No zero in front, which would make it octal in $(( )), and no more digits than can be compared.
+  if ! [[ "$STOP_GRACE_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$STOP_GRACE_SECONDS" -gt 600 ]; then
+    say_error "CM_STOP_GRACE_SECONDS は 1-600 の数字（頭に 0 を付けない）。何も止めていない。"
     return 1
   fi
 

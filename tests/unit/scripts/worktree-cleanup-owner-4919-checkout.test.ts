@@ -37,17 +37,25 @@ interface Expected extends Answer {
   asked: string[];
 }
 
+type RowOptions = { step?: Partial<{ entry: readonly string[]; from: string }> } & Omit<CleanupOptions, 'on3000'>;
+
 const listener = (box: CleanupBox, cwd = box.work) => start(box, 'ours', { cwd, listen: box.port! });
 
 async function expectRow(
   box: CleanupBox,
   expected: Expected,
-  options: { step?: Partial<{ entry: readonly string[]; from: string }> } & Omit<CleanupOptions, 'on3000'> = {},
-): Promise<void> {
+  options: RowOptions = {},
+): Promise<string> {
   const { step, ...rest } = options;
   const whole: CleanupStep = { entry: [String(box.issue)], ...step };
-  const { answer } = await observeCleanup(box, { on3000: 'nobody', ...rest }, whole);
+  const { answer, screen } = await observeCleanup(box, { on3000: 'nobody', ...rest }, whole);
   expect({ ...answer, asked: askedPorts(box) }).toEqual(expected);
+  return screen;
+}
+
+/** The directory is refused, and the screen says which one that is. */
+async function expectRefusedDirectory(box: CleanupBox, expected: Expected, options?: RowOptions): Promise<void> {
+  expect(await expectRow(box, expected, options)).toContain(box.work);
 }
 
 const stopped = (box: CleanupBox): Expected => ({ ...SAFE, signals: ['TERM ours'], asked: ['3000', String(box.port)] });
@@ -120,60 +128,60 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the directory is not a worktree of t
     gitLink(box, box.work, side);
     installCleanup(box, side);
     await listener(box);
-    await expectRow(box, REFUSED, { step: { from: side }, cwd: side });
+    await expectRefusedDirectory(box, REFUSED, { step: { from: side }, cwd: side });
   });
 
   it('it is a worktree of another clone', async () => {
     const box = await ofAnotherClone();
     await listener(box);
-    await expectRow(box, REFUSED);
+    await expectRefusedDirectory(box, REFUSED);
   });
 
   it('the same, with a record: the CLI is not called either', async () => {
     const box = await ofAnotherClone();
     const cli = await goodRecord(box);
     await listener(box);
-    await expectRow(box, { ...REFUSED, alive: ['ours', 'server'], record: 'kept' }, { cli });
+    await expectRefusedDirectory(box, { ...REFUSED, alive: ['ours', 'server'], record: 'kept' }, { cli });
   });
 
   it('it is another clone itself', async () => {
     const box = await makeCleanupBox({ work: 'none' });
     gitInit(box, box.work);
     await listener(box);
-    await expectRow(box, REFUSED);
+    await expectRefusedDirectory(box, REFUSED);
   });
 
   it('git does not say to which repository it belongs', async () => {
     const box = await makeCleanupBox();
     await listener(box);
-    await expectRow(box, REFUSED, { env: { NO_COMMON_DIR: '1' } });
+    await expectRefusedDirectory(box, REFUSED, { env: { NO_COMMON_DIR: '1' } });
   });
 
   it('it is a symlink to the checkout', async () => {
     const box = await makeCleanupBox({ work: 'none' });
     fs.symlinkSync(box.here, box.work, 'dir');
     await listener(box);
-    await expectRow(box, REFUSED);
+    await expectRefusedDirectory(box, REFUSED);
   });
 
   it('it is a symlink to another worktree', async () => {
     const box = await linkToAnotherWorktree();
     await listener(box);
-    await expectRow(box, REFUSED);
+    await expectRefusedDirectory(box, REFUSED);
   });
 
   it('the same, with a record: the CLI is not called either', async () => {
     const box = await linkToAnotherWorktree();
     const cli = await goodRecord(box);
     await listener(box);
-    await expectRow(box, { ...REFUSED, alive: ['ours', 'server'], record: 'kept' }, { cli });
+    await expectRefusedDirectory(box, { ...REFUSED, alive: ['ours', 'server'], record: 'kept' }, { cli });
   });
 
   it('it is where the cleanup itself is run from', async () => {
     const box = await makeCleanupBox();
     installCleanup(box, box.work);
     await listener(box);
-    await expectRow(box, REFUSED, { step: { from: box.work }, cwd: box.work });
+    await expectRefusedDirectory(box, REFUSED, { step: { from: box.work }, cwd: box.work });
   });
 });
 

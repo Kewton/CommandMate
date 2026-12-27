@@ -169,14 +169,20 @@ describe('Issue #4919: the text of the procedure', () => {
   });
 
   it('says what follows when the worktree is not called safe', () => {
-    const stop = phase(2);
+    // Without the block: what it prints is not what the procedure says.
+    const stop = phase(2).replace(/^```bash\n[\s\S]*?^```/gm, '');
     const failed = DOCUMENT.split('\n').filter((line) => line.startsWith('| Server stop failed')).join('\n');
+    const NOT_DONE = /(?:Phase|手順)\s*3\s*[〜～~–-]\s*6\s*(?:を|は)(?:しない|せず)/;
+    const NOT_CALLED = /(?:Phase|手順)\s*4\s*の入口(?:も|は|を)呼ば(?:ず|ない)/;
     expect({
-      laterPhasesAreNotDone: /(?:Phase|手順)\s*3\s*[〜～~–-]\s*6/.test(stop),
-      phase4IsNotCalled: /(?:Phase|手順)\s*4[^\n]*呼(?:ば|んで)/.test(stop),
+      laterPhasesAreNotDone: NOT_DONE.test(stop),
+      phase4IsNotCalled: NOT_CALLED.test(stop),
       otherVerifications: stop.includes('env-clean'),
       aPersonChecksBeforeTheRecordGoes: /人が[^\n]*確かめ/.test(failed) || /人が[^\n]*確かめ[^\n]*記録[^\n]*消/.test(DOCUMENT),
     }).toEqual({ laterPhasesAreNotDone: true, phase4IsNotCalled: true, otherVerifications: true, aPersonChecksBeforeTheRecordGoes: true });
+    // The same words with the opposite meaning are not taken for it.
+    expect(['Phase 3〜6 へ進む', 'Phase 3〜6 をする'].filter((text) => NOT_DONE.test(text))).toEqual([]);
+    expect(['Phase 4 の入口をもう 1 度呼んでよい', 'Phase 4 の入口も呼ぶ'].filter((text) => NOT_CALLED.test(text))).toEqual([]);
   });
 
   it('process-utils.sh sends no signal of its own, asks lsof nothing, and names no stop script', () => {

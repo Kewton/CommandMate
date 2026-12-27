@@ -13,11 +13,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
+import { PidManager } from '@/cli/utils/pid-manager';
+import { getProcessStartTime } from '@/cli/utils/process-inspector';
 import {
   CANNOT_HIDE_COMMANDMATE,
   SKIP_CLEANUP,
   TIMEOUT,
   endCueOf,
+  inBoxEnv,
   isRunning,
   makeCleanupBox,
   observeCleanup,
@@ -56,7 +59,7 @@ interface Told {
 }
 
 /** One row. `wayOut` is compared together with the answer, so that a red row shows both. */
-async function expectRow(box: CleanupBox, options: Omit<CleanupOptions, 'on3000'>, expected: Answer & Told, pid?: number): Promise<void> {
+async function expectRow(box: CleanupBox, options: Omit<CleanupOptions, 'on3000'>, expected: Answer & Told, pid?: number): Promise<string> {
   const { answer, screen } = await observeCleanup(box, { on3000: 'nobody', ...options });
   const told: Told = {};
   const has = (value: number | null): boolean => new RegExp(`\\b${value}\\b`).test(screen);
@@ -68,6 +71,7 @@ async function expectRow(box: CleanupBox, options: Omit<CleanupOptions, 'on3000'
     if (words && SAYS.recordIsGone.test(screen) && has(pid!) && has(box.port)) told.wayOut = expected.wayOut;
   }
   expect({ ...answer, ...told }).toEqual(expected);
+  return screen;
 }
 
 const REFUSED: Answer & Told = { ...NOT_SAFE, alive: ['server'], record: 'kept' };
@@ -89,6 +93,19 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the record is of the process that ru
     const box = await makeCleanupBox();
     const pid = await server(box);
     writeRecord(box, JSON.stringify(fieldsOf(box, pid)));
+    await expectRow(box, { cli: stops(pid) }, { ...SAFE, called: [CALL], record: 'removed' });
+  });
+
+  it('the same for a record that the code of the CLI wrote, with the start it read', async () => {
+    const box = await makeCleanupBox();
+    const pid = await server(box);
+    fs.mkdirSync(path.dirname(recordOf(box)), { recursive: true });
+    const written = inBoxEnv(box, () => {
+      const startTime = getProcessStartTime(pid);
+      if (startTime === null) throw new Error(`the start of ${pid} could not be read`);
+      return new PidManager(recordOf(box)).writeState({ pid, version: '0.0.0', port: box.port!, bind: '127.0.0.1', protocol: 'http', auth: false, startTime });
+    });
+    expect(written).toBe(true);
     await expectRow(box, { cli: stops(pid) }, { ...SAFE, called: [CALL], record: 'removed' });
   });
 
@@ -251,6 +268,28 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: a record that names nobody for sure'
     fs.chmodSync(recordOf(box), 0o000);
     await expectRow(box, { cli: stops(pid) }, STAYS);
   });
+
+  it.skipIf(process.getuid?.() === 0)('its directory may not be opened, so whether there is one is not known (root may open everything)', async () => {
+    const box = await makeCleanupBox();
+    const pid = await server(box);
+    writeRecord(box, twoLines(box, pid));
+    const dir = path.dirname(recordOf(box));
+    fs.chmodSync(dir, 0o000);
+    try {
+      // `none`: the test cannot see it either.
+      const screen = await expectRow(box, { cli: stops(pid) }, { ...NOT_SAFE, alive: ['server'], record: 'none' });
+      expect(screen).toContain(dir);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    expect(fs.existsSync(recordOf(box))).toBe(true);
+  });
+
+  it('control: that the worktree must not be removed is not taken for the advice to remove the record', async () => {
+    const { screen } = await observeCleanup(await makeCleanupBox(), { on3000: 'fails' });
+    expect(screen).toMatch(SAYS.worktreeStays);
+    expect(screen).not.toMatch(SAYS.removeTheRecord);
+  });
 });
 
 describe.skipIf(SKIP_CLEANUP)('Issue #4919: the port in the record', () => {
@@ -265,7 +304,9 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: the port in the record', () => {
     const box = await makeCleanupBox();
     const pid = await server(box);
     writeRecord(box, twoLines(box, pid, { port: port(box) }));
-    await expectRow(box, { cli: stops(pid) }, REFUSED);
+    const screen = await expectRow(box, { cli: stops(pid) }, REFUSED);
+    const why = port(box) === undefined ? SAYS.noPortInTheRecord : new RegExp(`\\b${port(box)}\\b`);
+    expect(screen.split('\n').filter((line) => line.startsWith('ERROR') && why.test(line))).not.toEqual([]);
   });
 
   it.each<[string, (box: CleanupBox) => number]>([
@@ -292,5 +333,20 @@ describe.skipIf(SKIP_CLEANUP)('Issue #4919: a second record of the Issue', () =>
     writeRecord(box, twoLines(box, pid), second);
     await expectRow(box, { cli: stops(pid) }, REFUSED);
     expect(fs.existsSync(second)).toBe(true);
+  });
+
+  // The only record there is: overlooked, it would read as "no server".
+  it.each<[string, (box: CleanupBox) => { record: string; cwd: string }]>([
+    ['in the checkout, and the cleanup is run from below it', (box) => ({ record: box.here, cwd: path.join(box.here, 'scripts') })],
+    ['in another directory, and the cleanup is run from there', (box) => ({ record: box.there, cwd: box.there })],
+  ])('%s: the CLI is not called, and it stays', async (_label, places) => {
+    const box = await makeCleanupBox();
+    const pid = await server(box);
+    const { record, cwd } = places(box);
+    const file = path.join(record, 'pids', `${box.issue}.pid`);
+    writeRecord(box, twoLines(box, pid), file);
+    const screen = await expectRow(box, { cli: stops(pid), cwd }, { ...NOT_SAFE, alive: ['server'], record: 'none' });
+    expect(screen).toContain(file);
+    expect(fs.existsSync(file)).toBe(true);
   });
 });

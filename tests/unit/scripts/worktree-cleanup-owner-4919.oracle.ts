@@ -147,7 +147,12 @@ export const SAYS = {
   /** No port but these was looked at. */
   otherPortsNotSeen: /ほかの\s*(?:port|ポート)|\bother ports?\b/i,
   aPersonChecks: /人が[^\n]*確かめ|\b(?:a person|someone|by hand|yourself)\b/i,
-  removeTheRecord: /消し|\b(?:remove|delete)\b/i,
+  /** The record, or its file: every refusal ends with the word that the worktree must not be removed. */
+  removeTheRecord: /(?:ファイル|記録)を消し|\b(?:remove|delete)\b[^\n]*\b(?:file|record)\b/i,
+  worktreeStays: /作業木を消してはいけない|\bworktree\b[^\n]*\bmust not be removed\b/i,
+  /** The next run may find nobody, although the process has not ended. */
+  safeNextTime: /流し直すと「消してよい」と出|\bagain\b[^\n]*\bsafe\b/i,
+  noPortInTheRecord: /port の欄が無い|\bno port\b/i,
   runAgain: /流し直|\bagain\b/i,
   recordIsGone: /記録はもう\s*(?:無|な)い|\brecord\b[^\n]*\b(?:gone|no longer)\b/i,
   oldRecord: /古い記録|\b(?:old|stale)\b[^\n]*\brecord\b/i,
