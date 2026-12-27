@@ -619,9 +619,11 @@ finished, `wait` does not report completion then: it **holds that `stop` for up 
   opens a new turn (the `stop` of that turn completes the wait), when the next `stop` arrives, when the session or
   the agent's process ends, or at the 30-minute limit below
 - In these two cases `wait` can still report completion while the background work is running:
-  - A `wait` started again after an earlier one returned exit 10, on a permission prompt for example. It does not know of
-    the `stop` the earlier one saw. The one line `Note: ... background work was still running ...`, printed on stderr
-    with that exit 10, says so (the JSON on stdout does not change)
+  - A `wait` started after the permission prompt came up, one started again after an exit 10 or 124 included. It does not
+    know of the background work. When a `wait` started again could not know, both exit 10 and exit 124 print one line on
+    stderr, `Note: ... background work was still running ...` (not once 30 minutes have passed since the `stop`; the JSON
+    on stdout does not change). To avoid this, wait with `--on-prompt human` from the start and answer the prompt from
+    another terminal or screen. A `--timeout` that is too short still leads to the same thing
   - After you answer a question from the agent (`AskUserQuestion`). The answer opens a new turn, which ends the hold
 - The 30 minutes are counted from the `stop` (from this `wait`'s first sight of it only when clock skew makes the `stop` look like it is in the future).
   If the agent has not resumed by then, `wait` prints `Note: ... completing on that stop` and completes on that `stop`

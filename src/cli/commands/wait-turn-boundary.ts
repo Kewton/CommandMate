@@ -381,6 +381,11 @@ export interface SelfResumePromise {
    * already be Claude's `idle_prompt` — else `lastEventDetail`.
    */
   detailField: 'closedDetail' | 'lastEventDetail';
+  /**
+   * Whether the last payload read still shows it. False once it is only in this
+   * wait's memory, where a `wait` started now would not find it.
+   */
+  published: boolean;
 }
 
 /**
@@ -400,9 +405,10 @@ export function standingSelfResumePromise(
   const stopAt = pendingSelfResumeStop(data);
   if (stopAt !== null) {
     const publishesDetail = data.structuredEvents?.closedDetail !== undefined;
-    return { stopAt, detailField: publishesDetail ? 'closedDetail' : 'lastEventDetail' };
+    return { stopAt, detailField: publishesDetail ? 'closedDetail' : 'lastEventDetail', published: true };
   }
-  return isTurnNeverOpened(data) ? remembered : null;
+  if (remembered === null || !isTurnNeverOpened(data)) return null;
+  return { ...remembered, published: false };
 }
 
 /**

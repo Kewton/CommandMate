@@ -5,7 +5,12 @@
 
 import type { CurrentOutputResponse } from '../types/api-responses';
 import type { PollState, PollWorktreeOptions } from './wait-poll-state';
-import { adoptTurnStart, standingSelfResumePromise, type SelfResumePromise } from './wait-turn-boundary';
+import {
+  adoptTurnStart,
+  SELF_RESUME_HOLD_MS,
+  standingSelfResumePromise,
+  type SelfResumePromise,
+} from './wait-turn-boundary';
 
 /** Stall detection and `everRunning` off one frame. */
 export function trackPollActivity(state: PollState, data: CurrentOutputResponse): void {
@@ -75,16 +80,23 @@ export function releaseMovedSelfResumeHold(
 }
 
 /**
- * Say, beside an exit 10, that background work was still running (Issue #4879).
- * The promise is only in this wait's memory once a dialog has replaced its
- * record, so the `wait` a caller starts after answering cannot know of it.
+ * Say, beside an exit 10 or 124, that background work was still running
+ * (Issue #4879). Only when a `wait` started again cannot find that out: while
+ * the payload still shows the promise it would read it there, and past the bound
+ * of the hold it would not wait for it anyway.
  */
-export function noteBackgroundWorkOnPrompt(worktreeId: string, promise: SelfResumePromise | null): void {
-  if (promise === null) return;
+export function noteUnseenBackgroundWork(
+  worktreeId: string,
+  promise: SelfResumePromise | null,
+  exit: 'prompt' | 'deadline',
+): void {
+  if (promise === null || promise.published) return;
+  if (Date.now() - promise.stopAt >= SELF_RESUME_HOLD_MS) return;
+  const startedAgain = exit === 'prompt' ? 'started again after this prompt is answered' : 'started again';
   console.error(
     `Note: ${worktreeId} said at its stop (stoppedAt=${new Date(promise.stopAt).toISOString()}) ` +
-      'that background work was still running. A wait started again after this prompt is answered ' +
-      'does not know that, and can report completion before that work is done.',
+      `that background work was still running. A wait ${startedAgain} does not know that, ` +
+      'and can report completion before that work is done.',
   );
 }
 

@@ -85,6 +85,7 @@ import {
   DIALOGS,
   ENDINGS,
   heldToBound,
+  heldToSecondBound,
   heldUntilWake,
   IDLE_AT,
   INTERPOSED,
@@ -102,13 +103,15 @@ import {
   STARTS,
   STARTS_BEFORE_DIALOG,
   timedOut,
+  timeoutExit,
   unheldAfterDialog,
   unreadableHandover,
   upstreamFault,
+  wokenTurnHandover,
   type DialogRow,
   type Ended,
   type HoldLineFacts,
-  type NotedHandover,
+  type NotedExit,
   type Outcome,
   type ReportedPrompt,
 } from './wait-self-resume-dialog-4879.oracle';
@@ -218,6 +221,13 @@ function dialogSteps(row: DialogRow): Step[] {
       return [...DIALOG, notice(AT.dialogAgain), DIALOG_GONE];
     case 'forecast':
       return [forecast(AT.dialog, 'Edit'), show(AT.dialog, SCREEN.dialog), DIALOG_GONE];
+    case 'forecast-then-notification':
+      return [
+        forecast(AT.dialog, 'Edit'),
+        show(AT.dialog, SCREEN.dialog),
+        notice(AT.dialogAgain),
+        DIALOG_GONE,
+      ];
   }
 }
 
@@ -278,7 +288,7 @@ interface Run {
 /** Past the 30-minute bound with room to spare; a run that is still going then has no outcome. */
 const GIVE_UP_SEC = 2_000;
 
-/** What only the exit-10 line about background work says. */
+/** What only the exit-10 and exit-124 line about background work says. */
 const BACKGROUND_NOTE = 'can report completion before that work is done';
 
 const db = {} as Database.Database;
@@ -482,7 +492,7 @@ const endedOf = async (scenario: Scenario): Promise<Ended> => {
   return { exit, at, basis };
 };
 
-const notedHandoverOf = async (scenario: Scenario): Promise<NotedHandover> => {
+const notedExitOf = async (scenario: Scenario): Promise<NotedExit> => {
   const { exit, at, backgroundNote } = await outcomeOf(scenario);
   return { exit, at, backgroundNote };
 };
@@ -527,6 +537,7 @@ defineTableTest<Outcome>({
       alike: [
         { value: 'forecast', reason: 'a forecast dialog starts the same kind of record as a notified one' },
         { value: 'notification-twice', reason: 'a repeated notice is added to the record the first one started' },
+        { value: 'forecast-then-notification', reason: 'the notice is added to the record its forecast started' },
       ],
     },
     idleAt: {
@@ -587,6 +598,13 @@ describe('the hold survives a dialog (Issue #4879)', () => {
   it('[先に赤] no wake comes: reported 30 minutes after the stop, not after the dialog', async () => {
     const script = [...THROUGH_DIALOG, hook(60, 'notification', 'idle_prompt')];
     expect(await outcomeOf({ script, startAt: 1, options: human })).toStrictEqual(heldToBound(1));
+  }, 60_000);
+
+  it('[先に赤] a second stop that promises again is held to its own 30 minutes', async () => {
+    const script = [...THROUGH_DIALOG, hook(AT.ending, 'stop', SELF_RESUME_PENDING_DETAIL)];
+    expect(await outcomeOf({ script, startAt: 1, options: human })).toStrictEqual(
+      heldToSecondBound(1, AT.ending),
+    );
   }, 60_000);
 
   it('[先に赤] the first poll that reads the promise still shows a working screen', async () => {
@@ -705,26 +723,36 @@ describe('what still ends a held wait after a dialog (Issue #4879)', () => {
   });
 });
 
-describe('what an exit 10 says about the background work (Issue #4879)', () => {
+describe('what an exit 10 or 124 says about the background work (Issue #4879)', () => {
   const agent: Scenario['options'] = { onPrompt: 'agent' };
+  const humanFor = (timeout: number): Scenario['options'] => ({ onPrompt: 'human', timeout });
+  /** The dialog comes up after the promise and nobody answers it. */
+  const DIALOG_STAYS: Step[] = [...PROMPT, ...PROMISING_STOP, ...DIALOG];
+
+  const notesOf = (run: Run): string[] =>
+    run.stderr.map((line) => line.text).filter((text) => text.includes(BACKGROUND_NOTE));
 
   it('[先に赤] the whole line, once, when a dialog is handed over', async () => {
     const run = await play({ script: [...THROUGH_DIALOG, ...WAKE], startAt: 1, options: agent });
-    const notes = run.stderr.map((line) => line.text).filter((text) => text.includes(BACKGROUND_NOTE));
-    expect(notes).toStrictEqual([backgroundNoteLine(run.worktreeId, STOP_ISO)]);
+    expect(notesOf(run)).toStrictEqual([backgroundNoteLine(10, run.worktreeId, STOP_ISO)]);
   });
 
-  it('[先に赤] a screen nothing can read, handed over after its 60 seconds', async () => {
+  it('[先に赤] the whole line, once, when --timeout ends the wait', async () => {
+    const run = await play({ script: DIALOG_STAYS, startAt: 1, options: humanFor(40) });
+    expect(notesOf(run)).toStrictEqual([backgroundNoteLine(124, run.worktreeId, STOP_ISO)]);
+  });
+
+  it('[対照] a screen nothing can read, with the promise still on the payload', async () => {
     const script = [...PROMPT, ...PROMISING_STOP, show(AT.dialog, SCREEN.unreadable)];
-    expect(await notedHandoverOf({ script, startAt: 1, options: agent })).toStrictEqual(
-      unreadableHandover(1, AT.dialog),
+    expect(await notedExitOf({ script, startAt: 1, options: agent })).toStrictEqual(
+      unreadableHandover(1, AT.dialog, 'published'),
     );
   });
 
-  it('[先に赤] a selection list, handed over on the first poll that reads it', async () => {
+  it('[対照] a selection list, with the promise still on the payload', async () => {
     const script = [...PROMPT, ...PROMISING_STOP, show(AT.dialog, SCREEN.selectionList)];
-    expect(await notedHandoverOf({ script, startAt: 1, options: agent })).toStrictEqual(
-      selectionListHandover(1, AT.dialog),
+    expect(await notedExitOf({ script, startAt: 1, options: agent })).toStrictEqual(
+      selectionListHandover(1, AT.dialog, 'published'),
     );
   });
 
@@ -733,17 +761,60 @@ describe('what an exit 10 says about the background work (Issue #4879)', () => {
 
   it('[先に赤] a screen nothing can read, after a dialog that Auto-Yes answered', async () => {
     const script = [...THROUGH_DIALOG, show(SECOND_SCREEN_AT, SCREEN.unreadable)];
-    expect(await notedHandoverOf({ script, startAt: 1, options: agent, autoYes: true })).toStrictEqual(
-      unreadableHandover(1, SECOND_SCREEN_AT),
+    expect(await notedExitOf({ script, startAt: 1, options: agent, autoYes: true })).toStrictEqual(
+      unreadableHandover(1, SECOND_SCREEN_AT, 'remembered'),
     );
   });
 
   it('[先に赤] a selection list, after a dialog that Auto-Yes answered', async () => {
     const script = [...THROUGH_DIALOG, show(SECOND_SCREEN_AT, SCREEN.selectionList)];
-    expect(await notedHandoverOf({ script, startAt: 1, options: agent, autoYes: true })).toStrictEqual(
-      selectionListHandover(1, SECOND_SCREEN_AT),
+    expect(await notedExitOf({ script, startAt: 1, options: agent, autoYes: true })).toStrictEqual(
+      selectionListHandover(1, SECOND_SCREEN_AT, 'remembered'),
     );
   });
+
+  it('[対照] a dialog inside the woken turn', async () => {
+    const shownAt = 102;
+    const script = [
+      ...PROMPT,
+      ...PROMISING_STOP,
+      hook(AT.ending, 'user_prompt_submit'),
+      show(AT.ending, SCREEN.working),
+      notice(shownAt),
+      show(shownAt, SCREEN.dialog),
+    ];
+    expect(await notedExitOf({ script, startAt: 1, options: agent })).toStrictEqual(
+      wokenTurnHandover(1, shownAt),
+    );
+  });
+
+  it('[先に赤] --timeout while the dialog is still up', async () => {
+    expect(await notedExitOf({ script: DIALOG_STAYS, startAt: 1, options: humanFor(40) })).toStrictEqual(
+      timeoutExit(1, 40, 'remembered'),
+    );
+  });
+
+  it('[対照] --timeout with no dialog, the promise still on the payload', async () => {
+    const script = [...PROMPT, ...PROMISING_STOP];
+    expect(await notedExitOf({ script, startAt: 1, options: humanFor(40) })).toStrictEqual(
+      timeoutExit(1, 40, 'published'),
+    );
+  });
+
+  it('[対照] --timeout while a dialog is up after a stop that promised nothing', async () => {
+    // The unreadable screen keeps that stop from being reported before the dialog comes up.
+    const script = [...PROMPT, ...stop(null), show(1, SCREEN.unreadable), ...DIALOG];
+    expect(await notedExitOf({ script, startAt: 8, options: humanFor(40) })).toStrictEqual(
+      timeoutExit(8, 40, 'none'),
+    );
+  });
+
+  it('[対照] --timeout past the bound of the hold, with the promise still remembered', async () => {
+    // Before the server gives the dialog's record up as stale, 30 minutes after the dialog.
+    expect(await notedExitOf({ script: DIALOG_STAYS, startAt: 1, options: humanFor(1_805) })).toStrictEqual(
+      timeoutExit(1, 1_805, 'remembered'),
+    );
+  }, 60_000);
 });
 
 describe('a stop that promised nothing (Issue #4879)', () => {

@@ -64,7 +64,6 @@ import {
   describeTurnClose,
   outstandingPrompt,
   PENDING_PROMPT_HOLD_MS,
-  pendingSelfResumeStop,
   publishesTurnRecord,
   type PromptLedgerRead,
   readNewestPromptAt,
@@ -86,7 +85,7 @@ import { dialogCaptureCommand, followUpCommand } from '../utils/follow-up-comman
 import {
   adoptAndPublishTurn,
   noteAutoYesPromptCleared,
-  noteBackgroundWorkOnPrompt,
+  noteUnseenBackgroundWork,
   trackPollActivity,
   trackSelfResumePromise,
 } from './wait-poll-bookkeeping';
@@ -396,6 +395,7 @@ function deadlineStage(poll: PollContext, state: PollState): ExitOrNextOutcome {
     const elapsed = (Date.now() - startTime) / 1000;
     if (elapsed >= options.timeout) {
       console.error(`Timeout: ${worktreeId} exceeded ${options.timeout}s`);
+      noteUnseenBackgroundWork(worktreeId, state.selfResumePromise, 'deadline');
       return exitWith({ exitCode: WaitExitCode.TIMEOUT });
     }
   }
@@ -405,6 +405,7 @@ function deadlineStage(poll: PollContext, state: PollState): ExitOrNextOutcome {
     const stallElapsed = (Date.now() - state.lastActivityTime) / 1000;
     if (stallElapsed >= options.stallTimeout) {
       console.error(`Stall timeout: ${worktreeId} no output for ${options.stallTimeout}s`);
+      noteUnseenBackgroundWork(worktreeId, state.selfResumePromise, 'deadline');
       return exitWith({ exitCode: WaitExitCode.TIMEOUT });
     }
   }
@@ -874,7 +875,7 @@ function selfResumeHoldStage(
   // it) or this wait's first sight of it. A session that said so hours ago
   // and never woke is not held again.
   if (promise !== null) {
-    const { stopAt, detailField } = promise;
+    const { stopAt, detailField, published } = promise;
     const now = Date.now();
     if (state.selfResumeHold === null) state.selfResumeHold = { stopAt, since: now };
     const heldMs = now - state.selfResumeHold.since;
@@ -883,7 +884,7 @@ function selfResumeHoldStage(
       state.selfResumeHeld = true;
       // Issue #4879: a remembered promise is not on the record this payload
       // shows, so that record's close is not printed as if it were this stop's.
-      const close = pendingSelfResumeStop(data) === null ? '' : `, ${describeTurnClose(data)}`;
+      const close = published ? `, ${describeTurnClose(data)}` : '';
       console.error(
         `Waiting: ${worktreeId} ended its turn with background work still running ` +
           `(stoppedAt=${new Date(stopAt).toISOString()}, ` +
@@ -1198,7 +1199,7 @@ export async function pollWorktree(
 
       const promptOutcome = promptStage(poll, state, data);
       if (promptOutcome.kind === 'exit') {
-        noteBackgroundWorkOnPrompt(worktreeId, selfResumePromise);
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
         return withObservation(promptOutcome.result, data);
       }
       if (promptOutcome.kind === 'wait') {
@@ -1213,7 +1214,7 @@ export async function pollWorktree(
 
       const selectionListOutcome = selectionListStage(poll, data);
       if (selectionListOutcome.kind === 'exit') {
-        noteBackgroundWorkOnPrompt(worktreeId, selfResumePromise);
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
         return withObservation(selectionListOutcome.result, data);
       }
       if (selectionListOutcome.kind === 'wait') {
@@ -1223,7 +1224,7 @@ export async function pollWorktree(
 
       const unclassifiedOutcome = unclassifiedStage(poll, state, data);
       if (unclassifiedOutcome.kind === 'exit') {
-        noteBackgroundWorkOnPrompt(worktreeId, selfResumePromise);
+        noteUnseenBackgroundWork(worktreeId, selfResumePromise, 'prompt');
         return withObservation(unclassifiedOutcome.result, data);
       }
       if (unclassifiedOutcome.kind === 'wait') {
@@ -1344,8 +1345,12 @@ A turn the agent will resume by itself (Issue #2614):
   idle_prompt 60 s after the stop does not end the hold.
 
   A permission prompt in between does not end the hold either (Issue #4879).
-  But a wait started again after an exit 10 does not know of the background
-  work and can report completion too early; a Note: line on stderr says so.
+  But a wait started after that prompt came up, one started again after an
+  exit 10 or 124 included, does not know of the background work and can report
+  completion too early. A Note: line on stderr says so with an exit 10 or 124
+  when a wait started again could not know (not past the 1800 s below).
+  Answering the agent's question (AskUserQuestion) opens a new turn and so ends
+  the hold: wait can then report completion with the background work running.
 
   The hold is a constant 1800 s after the stop, not a flag: an agent that never
   wakes is completed on its stop with a note, and --timeout / --stall-timeout

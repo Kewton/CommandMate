@@ -11,7 +11,8 @@
  *   -300  the prompt (also the chat ledger's newest one); the agent works until the stop
  *      0  the stop. It either says background work will wake the agent, or says nothing
  *    +12  a dialog comes up on the screen (when the row has one)
- *    +17  the same dialog is notified a second time (when the row says so)
+ *    +17  the same dialog is notified a second time, or for the first time after a forecast (when
+ *         the row says so)
  *    +22  the dialog is answered; the composer is back
  *    +24 or +60  Claude's `idle_prompt`
  *    +90  the ending: the agent wakes, or stops again, or the session or its process ends
@@ -27,9 +28,9 @@
  *     or of the process does. After a wake, the woken turn's own stop is what is reported.
  *   - The hold is bounded at 30 min from the stop. A dialog neither restarts nor extends it.
  *   - `--on-prompt agent` still leaves with exit 10 on the first poll that reads the dialog.
- *   - When it leaves with exit 10 having read the promise, it says so in one line on stderr: a `wait`
- *     started again after the prompt is answered will not know of the background work. Nothing is
- *     said when no promise was read, when the stop promised nothing, or under `--on-prompt human`.
+ *   - When it leaves with exit 10 or 124, one line on stderr warns that a `wait` started again will
+ *     not know of the background work. It is there only if that is so and still matters: the promise
+ *     was read, the last payload read no longer shows it, and the bound of the hold has not passed.
  *   - A server without `closedDetail` shows the promise only while the stop is the newest event. With
  *     no dialog in between, its `idle_prompt` ends the hold (as before this Issue).
  *   - known limit: a `wait` that starts after the dialog came up has never read the promise, so it
@@ -54,7 +55,7 @@ export const HOLD_BOUND_SEC = 30 * 60;
 /** Consecutive reads of a finished composer after which the server closes the record itself. */
 const READS_TO_CLOSE = 3;
 
-export type Interposed = 'none' | 'notification' | 'forecast' | 'notification-twice';
+export type Interposed = 'none' | 'notification' | 'forecast' | 'notification-twice' | 'forecast-then-notification';
 export type IdleAt = 60 | 24;
 export type Ending = 'wake' | 'next-stop' | 'session-end' | 'generation';
 export type StopPromise = 'pending' | 'none';
@@ -63,8 +64,13 @@ export type StartAt = -9 | 1 | 13;
 export type ServerShape = 'now' | 'no-closedDetail';
 export type OnPrompt = 'human' | 'agent';
 
-export const INTERPOSED: readonly Interposed[] = ['none', 'notification', 'forecast', 'notification-twice'];
-export const DIALOGS: readonly Interposed[] = ['notification', 'forecast', 'notification-twice'];
+export const DIALOGS: readonly Interposed[] = [
+  'notification',
+  'forecast',
+  'notification-twice',
+  'forecast-then-notification',
+];
+export const INTERPOSED: readonly Interposed[] = ['none', ...DIALOGS];
 export const IDLE_AT: readonly IdleAt[] = [60, 24];
 export const ENDINGS: readonly Ending[] = ['wake', 'next-stop', 'session-end', 'generation'];
 export const PROMISES: readonly StopPromise[] = ['pending', 'none'];
@@ -150,6 +156,17 @@ function handedOver(at: number): Outcome {
   return reported(at, { exit: 10, basis: null, prompt: DIALOG_PROMPT });
 }
 
+/**
+ * Where the promise is when `wait` leaves: on the last payload it read, only in its memory (a dialog
+ * has replaced the record), or nowhere (never made, or overtaken by a turn).
+ */
+export type PromiseAtExit = 'published' | 'remembered' | 'none';
+
+/** How many warnings an exit 10 or 124 at `at` prints. */
+function backgroundNotes(at: number, promise: PromiseAtExit): number {
+  return promise === 'remembered' && at < HOLD_BOUND_SEC ? 1 : 0;
+}
+
 /** How `--on-prompt agent` leaves on the dialog, without the count of released holds. */
 export function agentHandover(start: number): Pick<Outcome, 'exit' | 'at' | 'prompt'> {
   const { exit, at, prompt } = handedOver(pollAt(start, AT.dialog));
@@ -171,7 +188,8 @@ export function dialogOracle(cells: Record<string, unknown>): Outcome {
   }
 
   if (hasDialog && row.onPrompt === 'agent') {
-    return { ...handedOver(pollAt(start, AT.dialog)), backgroundNote: 1 };
+    const at = pollAt(start, AT.dialog);
+    return { ...handedOver(at), backgroundNote: backgroundNotes(at, 'remembered') };
   }
 
   // Without a dialog, a server that has no `closedDetail` loses the promise to the `idle_prompt`.
@@ -206,13 +224,24 @@ export function askHeldUntilWake(start: number): Outcome {
   return { ...wait, at: (wait.at as number) + SETTLE_SEC };
 }
 
+/**
+ * A second stop that promises again, after the dialog, and no wake: the hold on the first ends there,
+ * and the second is held to its own bound.
+ */
+export function heldToSecondBound(start: number, secondStopAt: number): Outcome {
+  const secondHoldFrom = pollAt(start, secondStopAt);
+  const at = pollAt(start, secondStopAt + HOLD_BOUND_SEC);
+  const heldOnFirst = secondHoldFrom - pollAt(start, AT.stop);
+  return reported(at, { held: heldOnFirst + (at - secondHoldFrom), movedPast: 1, sawScreenClose: true });
+}
+
 /** No wake ever comes: reported at the bound, counted from the stop and not from the dialog. */
 export function heldToBound(start: number): Outcome {
   const at = pollAt(start, HOLD_BOUND_SEC);
   return reported(at, { held: at - pollAt(start, AT.stop), sawScreenClose: true });
 }
 
-/** `--timeout` ends a held wait. */
+/** `--timeout` ends a held wait, after the dialog has taken the promise off the payload. */
 export function timedOut(start: number, timeoutSec: number): Outcome {
   const at = pollAt(start, start + timeoutSec);
   // The poll at the deadline reads nothing, so the last payload is one poll older.
@@ -220,6 +249,7 @@ export function timedOut(start: number, timeoutSec: number): Outcome {
   return reported(at, {
     exit: 124,
     basis: null,
+    backgroundNote: backgroundNotes(at, 'remembered'),
     sawScreenClose: screenCloseShownAt(start, AT.dialogGone) <= lastRead,
   });
 }
@@ -231,6 +261,7 @@ export function stalled(start: number, stallSec: number): Outcome {
   return reported(at, {
     exit: 124,
     basis: null,
+    backgroundNote: backgroundNotes(at, 'remembered'),
     sawScreenClose: screenCloseShownAt(start, AT.dialogGone) <= at - POLL_SEC,
   });
 }
@@ -270,26 +301,42 @@ export function releasedByRestart(start: number, startingDone: number): Outcome 
   });
 }
 
-/** How a `wait` that read the promise leaves with exit 10 on a screen that is not a parsed dialog. */
-export type NotedHandover = Pick<Outcome, 'exit' | 'at' | 'backgroundNote'>;
+/** What the rows about the warning are compared on. */
+export type NotedExit = Pick<Outcome, 'exit' | 'at' | 'backgroundNote'>;
+
+const notedExit = (exit: number, at: number, promise: PromiseAtExit): NotedExit => ({
+  exit,
+  at,
+  backgroundNote: backgroundNotes(at, promise),
+});
 
 /** A selection list is handed over on the first poll that reads it. */
-export function selectionListHandover(start: number, shownAt: number): NotedHandover {
-  return { exit: 10, at: pollAt(start, shownAt), backgroundNote: 1 };
+export function selectionListHandover(start: number, shownAt: number, promise: PromiseAtExit): NotedExit {
+  return notedExit(10, pollAt(start, shownAt), promise);
 }
 
 /** A screen nothing can read is handed over once it has stayed up for 60 s of polls. */
-export function unreadableHandover(start: number, shownAt: number): NotedHandover {
+export function unreadableHandover(start: number, shownAt: number, promise: PromiseAtExit): NotedExit {
   const DWELL_SEC = 60;
-  return { exit: 10, at: pollAt(start, pollAt(start, shownAt) + DWELL_SEC), backgroundNote: 1 };
+  return notedExit(10, pollAt(start, pollAt(start, shownAt) + DWELL_SEC), promise);
 }
 
-/** The whole line printed with an exit 10 after a promise was read. */
-export function backgroundNoteLine(worktreeId: string, stopIso: string): string {
+/** A dialog inside the woken turn: that turn has overtaken the promise. */
+export function wokenTurnHandover(start: number, shownAt: number): NotedExit {
+  return notedExit(10, pollAt(start, shownAt), 'none');
+}
+
+/** `--timeout` ends the wait, whatever is on the screen. */
+export function timeoutExit(start: number, timeoutSec: number, promise: PromiseAtExit): NotedExit {
+  return notedExit(124, pollAt(start, start + timeoutSec), promise);
+}
+
+/** The whole warning, as each of the two exits words it. */
+export function backgroundNoteLine(exit: 10 | 124, worktreeId: string, stopIso: string): string {
+  const restarted = exit === 10 ? 'started again after this prompt is answered' : 'started again';
   return (
     `Note: ${worktreeId} said at its stop (stoppedAt=${stopIso}) that background work was still running. ` +
-    'A wait started again after this prompt is answered does not know that, ' +
-    'and can report completion before that work is done.'
+    `A wait ${restarted} does not know that, and can report completion before that work is done.`
   );
 }
 
