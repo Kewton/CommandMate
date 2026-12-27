@@ -1105,8 +1105,12 @@ export class CodexTool extends BaseCLITool {
         composer: this.describeComposer(),
         // Issue #3366: codex draws fast keystrokes only when the burst ends and
         // turns an Enter that arrives before that into a newline, so Enter
-        // waits until the composer shows the body.
+        // waits until the composer shows the body. That is for the bodies still
+        // typed: `/…`, `!…` and blank ones.
         awaitTypedBody: true,
+        // Issue #4759: every other short body is pasted, so it does not depend
+        // on that burst. Enter waits for the whole body all the same.
+        pasteShortBody: true,
       });
 
       // Issue #405: Invalidate cache after sending message
