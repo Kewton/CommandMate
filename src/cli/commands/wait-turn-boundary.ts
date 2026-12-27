@@ -371,6 +371,58 @@ function closedSelfResumeStop(events: NonNullable<CurrentOutputResponse['structu
   return closedAt;
 }
 
+/** A `stop` that said the agent will resume by itself, as `wait` read it (Issue #4879). */
+export interface SelfResumePromise {
+  /** Epoch ms of that `stop`. */
+  stopAt: number;
+  /**
+   * The payload field the word was read from (Issue #4613): the turn record's
+   * `closedDetail` on a server that publishes it — by then `lastEventDetail` may
+   * already be Claude's `idle_prompt` — else `lastEventDetail`.
+   */
+  detailField: 'closedDetail' | 'lastEventDetail';
+}
+
+/**
+ * The self-resume promise that stands on this poll: the one the payload shows,
+ * else the remembered one while nothing has overtaken it, else null
+ * (Issue #4879).
+ *
+ * The promise is on the record of the turn its `stop` closed. A dialog that
+ * comes up afterwards starts a record of its own, and the payload then shows
+ * that one; the agent has neither woken nor stopped again, so the promise
+ * stands. See {@link isTurnNeverOpened} for the records that do not overtake it.
+ */
+export function standingSelfResumePromise(
+  data: CurrentOutputResponse,
+  remembered: SelfResumePromise | null,
+): SelfResumePromise | null {
+  const stopAt = pendingSelfResumeStop(data);
+  if (stopAt !== null) {
+    const publishesDetail = data.structuredEvents?.closedDetail !== undefined;
+    return { stopAt, detailField: publishesDetail ? 'closedDetail' : 'lastEventDetail' };
+  }
+  return isTurnNeverOpened(data) ? remembered : null;
+}
+
+/**
+ * Whether the published record is one no turn was ever opened on: what a dialog
+ * outside a turn leaves (Issue #4879).
+ *
+ * `scraper_evidence` counts as well as no close at all: once the dialog is
+ * answered, the server closes its record after a few reads of the composer. That
+ * is the screen's word about the dialog, not the agent's about its background
+ * work. Every other close (`stop`, `session_end`, `generation`, `stale`,
+ * `resync_idle`) ends the promise, and so does a payload with no turn at all,
+ * which is what a new process leaves of the old one's record.
+ */
+function isTurnNeverOpened(data: CurrentOutputResponse): boolean {
+  const events = data.structuredEvents;
+  if (!events || !publishesTurnRecord(data) || !reportsSelfResume(data)) return false;
+  if (events.turnId == null || events.openedAt != null) return false;
+  return events.closedBy == null || events.closedBy === 'scraper_evidence';
+}
+
 /** What the chat ledger could tell us about the newest prompt (Issue #1975). */
 export type PromptLedgerRead =
   /** Epoch ms of the newest prompt sent to this instance, or null if it has had none. */
