@@ -335,13 +335,15 @@ export const codexStatusDetector = createToolStatusDetector({
     return null;
   },
 
-  isStalePrompt(frame) {
+  isStalePrompt(frame, prompt) {
+    const region = liveRegionOf(frame, 'codex');
+    if (!region.composerAtBottom) return isCodexStalePrompt(frame.contentLines);
     // Issue #2841: a prompt above the composer is conversation text, not a
     // dialog — the same veto branch 0.6 applies to the status branches.
-    return (
-      isCodexStalePrompt(frame.contentLines) ||
-      liveRegionOf(frame, 'codex').composerAtBottom
-    );
+    // Issue #4933: except a yes/no. `isQuotedPrompt` has already let through only
+    // one drawn under the box, and where the footer is proved to end above it, it
+    // is live; the #1160 guard reads rows above the box and has no say in it.
+    return !(region.footer?.decided === true && prompt.promptData?.type === 'yes_no');
   },
 
   // §4 D1 決定 4 (Issue #1928). All three inputs are readings this module
