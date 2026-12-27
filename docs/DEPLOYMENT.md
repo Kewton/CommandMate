@@ -294,6 +294,8 @@ WorkingDirectory=/path/to/CommandMate
 Environment=NODE_ENV=production
 ExecStart=/usr/bin/npm start
 Restart=on-failure
+# 起動し直しても直らない失敗（終了コード 78）で起動し直さない設定。CommandMate では実機で確かめていない
+# RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target
@@ -307,7 +309,7 @@ sudo systemctl start commandmate
 sudo systemctl status commandmate
 ```
 
-サーバーは、起動し直しても直らない失敗（データベースを使えない、設定が誤っているなど）では、待ち受けを開かずに終了コード 78 で終わります（[ログの読み方](./user-guide/troubleshooting.md#データベースを使えずサーバーが終わる)）。このときに何度も起動し直さないようにする設定は、systemd では `[Service]` の `RestartPreventExitStatus=78`、PM2 では `pm2 start` の `--stop-exit-codes 78`（`--` より前に付けます）です。どちらも CommandMate では実機で確かめていません。
+サーバーは、起動し直しても直らない失敗（データベースを使えない、設定が誤っているなど）では、待ち受けを開かずに終了コード 78 で終わります（[ログの読み方](./user-guide/troubleshooting.md#データベースを使えずサーバーが終わる)）。このときに何度も起動し直さないようにする設定は、systemd では `[Service]` の `RestartPreventExitStatus=78`、PM2 では `pm2 start` の `--stop-exit-codes 78`（`--` より前に付けます）です。どちらも CommandMate では実機で確かめていません。証明書（`CM_HTTPS_CERT`・`CM_HTTPS_KEY`）のファイルの誤りは終了コード 2 で終わり、この設定では止まりません。
 
 ## セキュリティ
 
@@ -428,6 +430,8 @@ fi
 ```
 
 ### データベースエラー
+
+リセットの前に、まずサーバーのログで理由を見てください（[データベースを使えずサーバーが終わる？](./user-guide/troubleshooting.md#データベースを使えずサーバーが終わる)）。
 
 ```bash
 # データベースのリセット

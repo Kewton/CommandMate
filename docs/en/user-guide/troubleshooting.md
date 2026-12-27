@@ -153,13 +153,47 @@ CommandMate cannot use its database, so it stopped before opening the port.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
-| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on | Read `Reason:` and `Next step:`, fix the cause, then start it again |
+| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on (a wrong certificate file is `2`) | Read `Reason:` and `Next step:`, fix the cause, then start it again |
 | `1` | Another process is using the port or the database | Stop the server or tool that uses it, then start again. It may work once the port or database is free |
 
-- While another process is using the database, the server tries to open it again every second. Once 60 seconds have passed since the first failure, it makes no new try and ends
-- When it finds the port already in use, it ends before opening the database. The block above is not printed, only `Port <port> is already in use`
+- While another process is using the database, the server waits a second after each failed try and opens it again. A try may itself wait several seconds, so the tries are more than a second apart. Once 60 seconds have passed since the first failure, it makes no new try and ends
+- When it finds the port already in use, it ends before opening the database. The block above is not printed, only `Port <port> is already in use`. This includes another process that has the same port open on another address (`0.0.0.0`, `::`). Stop that process or change `CM_PORT`
 - Exit code `1` with `The startup stopped before opening the port, on an unexpected error:` is an unexpected failure. Read what follows that line
 - `commandmate start --daemon` and the other ways to start return exit codes of their own, not this one ([Startup Outcomes](./cli-setup-guide.md#startup-outcomes-issue-5002))
+
+### When it says the file is damaged or is not a database
+
+Follow these steps when `Next step:` says `The file is damaged or is not a CommandMate database.`
+
+1. **First check that the location in `Database:` is your database.** If it is another file, correct `CM_DB_PATH` and start again. Overwrite nothing at that location, and do not go on to the steps below
+2. Stop all servers that use this database (including `--issue` servers), then move **every one that exists** of the main file, `-wal` and `-shm` to another folder and keep them. Step 3 of the section above (`.backup`) can fail on a damaged database, so in this case only, save it by moving
+3. Check that none of the three (the main file, `-wal` and `-shm`) is left in its original place. **If even one is left, do not go on.** If none is, put a copy from `db-backups/`, or your own backup, in the database's place with `cp -n` (which does not overwrite an existing file)
+4. Start the CommandMate version you have now. It applies the migrations that are needed when it starts
+
+**Updates made after the copy was taken (conversation history, settings changes, and so on) do not come back.**
+
+```bash
+# 2. Stop, then move everything that exists to another folder (DB is the location in the log's Database: line)
+commandmate stop
+DB=~/.commandmate/data/cm.db
+KEEP="$(dirname "$DB")/damaged-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$KEEP"
+for f in "$DB" "$DB-wal" "$DB-shm"; do
+  if [ -e "$f" ]; then mv "$f" "$KEEP/"; fi
+done
+
+# 3. Check that nothing is left in the original place
+#    Go on when all three say "No such file or directory". If even one file is listed, do not go on
+ls -l "$DB" "$DB-wal" "$DB-shm"
+
+#    Pick a copy and put it in the database's place (its name starts with the file name of $DB; -n does not overwrite an existing file)
+ls -l "$(dirname "$DB")/db-backups/"
+cp -n "$(dirname "$DB")/db-backups/cm.db.v61-to-v62.<time>.<id>.sqlite" "$DB"
+chmod 600 "$DB"
+
+# 4. Start the version you have now
+commandmate start --daemon
+```
 
 ## The screen stays on "Updating to the latest version" / breaks when you move between screens?
 

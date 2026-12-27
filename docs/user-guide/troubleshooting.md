@@ -153,13 +153,47 @@ CommandMate cannot use its database, so it stopped before opening the port.
 
 | 終了コード | 意味 | すること |
 |---|---|---|
-| `78` | 起動し直しても直らない失敗。設定の誤り、壊れた DB、新しい版の DB、権限や空き容量の不足、migration の失敗など | `Reason:` と `Next step:` を見て、原因を直してから起動し直す |
+| `78` | 起動し直しても直らない失敗。設定の誤り、壊れた DB、新しい版の DB、権限や空き容量の不足、migration の失敗など（証明書のファイルの誤りは `2`） | `Reason:` と `Next step:` を見て、原因を直してから起動し直す |
 | `1` | ポートか DB を、ほかのプロセスが使っている | 使っているサーバーや道具を止めてから起動し直す。空けば直ることがあります |
 
-- DB をほかのプロセスが使っているときは、1 秒おきに開き直します。最初の失敗から 60 秒を過ぎると、新しく試さずに終わります
-- ポートがすでに使われていると分かったときは、DB を開く前に終わります。上のまとまりは出ず、`Port <ポート> is already in use` だけが出ます
+- DB をほかのプロセスが使っているときは、1 秒あけて開き直します。1 回の試みの中でも数秒待つことがあるので、実際の間隔は 1 秒より長くなります。最初の失敗から 60 秒を過ぎると、新しく試さずに終わります
+- ポートがすでに使われていると分かったときは、DB を開く前に終わります。上のまとまりは出ず、`Port <ポート> is already in use` だけが出ます。ほかのプロセスが、同じポートをほかの番地（`0.0.0.0`・`::`）で開いているときも含みます。そのプロセスを止めるか、`CM_PORT` を変えてください
 - 終了コード `1` でも、`The startup stopped before opening the port, on an unexpected error:` と出ているときは、想定外の失敗です。続く内容を見てください
 - `commandmate start --daemon` などの入口は、この番号とは別の終了コードを返します（[起動の結果](./cli-setup-guide.md#起動の結果issue-5002)）
+
+### 壊れている・DB でないと出たとき
+
+`Next step:` に `The file is damaged or is not a CommandMate database.` と出たときの手順です。
+
+1. **先に `Database:` の場所が自分の DB かを確かめます。** 違うファイルなら `CM_DB_PATH` を直して起動し直します。そのファイルには何も上書きせず、下の手順もしません
+2. この DB を使うサーバーを（`--issue` のサーバーも）すべて止め、本体・`-wal`・`-shm` のうち**在る物を全部**、別のフォルダーへ移して残します。上の節の手順 3（`.backup`）は壊れた DB では失敗することがあるので、このときだけは移して残します
+3. 本体・`-wal`・`-shm` の 3 つとも、元の場所に残っていないことを確かめます。**1 つでも残っていれば、先へ進まないでください。** 残っていなければ、`db-backups/` の複製か自分のバックアップを、`cp -n`（在れば上書きしない）で DB の場所へ置きます
+4. CommandMate の版は今のままで起動します。必要な migration は起動のときに行われます
+
+**複製を取った後の更新（会話の履歴・設定の変更など）は戻りません。**
+
+```bash
+# 2. 止めてから、在る物を全部、別のフォルダーへ移す（DB は、ログの Database: の場所）
+commandmate stop
+DB=~/.commandmate/data/cm.db
+KEEP="$(dirname "$DB")/damaged-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$KEEP"
+for f in "$DB" "$DB-wal" "$DB-shm"; do
+  if [ -e "$f" ]; then mv "$f" "$KEEP/"; fi
+done
+
+# 3. 元の場所に残っていないことを確かめる
+#    3 つとも「無い」（No such file or directory）と出れば進む。1 つでもファイルが出たら、先へ進まない
+ls -l "$DB" "$DB-wal" "$DB-shm"
+
+#    複製を選んで DB の場所へ置く（名前の頭が $DB のファイル名と同じ物。-n は、在れば上書きしない）
+ls -l "$(dirname "$DB")/db-backups/"
+cp -n "$(dirname "$DB")/db-backups/cm.db.v61-to-v62.<時刻>.<ID>.sqlite" "$DB"
+chmod 600 "$DB"
+
+# 4. 今の版のまま起動する
+commandmate start --daemon
+```
 
 ## 画面が「最新バージョンに更新しています」のまま／画面の移動で壊れる？
 
