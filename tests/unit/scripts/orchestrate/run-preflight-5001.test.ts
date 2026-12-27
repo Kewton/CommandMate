@@ -1,0 +1,1169 @@
+/**
+ * run-preflight.mjs: the check to run right before a heavy run (Issue #5001).
+ *
+ * The product's `main(argv, deps)` is called directly, and every external call goes through the one
+ * `deps.spawnSync` of this bench. `git` is the real one, on repositories under os.tmpdir() that are
+ * made once and never written to by a row; a row may put one false answer in the place of one git call.
+ * `commandmate` is always a fake that answers with raw text. Any other command fails the test. Nothing
+ * reaches the real origin, a server, the network or a person's settings. Only B1 and B21 start the
+ * product as a child.
+ *
+ * Each row carries one mark: `[先に赤]` calls the product and is red until it exists, by the value it
+ * observes and not by a failed import; `[対照]` checks the test's own tools and is green from the start.
+ *
+ * What the product is held to here, beside the exits:
+ *   - the line for people of a row starts with `<name>:` and holds `given` and `found` as they are in the JSON;
+ *   - `base` is given the HEAD of the worktree and finds the develop of the remote;
+ *   - a place is given and found as an absolute path; a thing that is not there is found as `missing`;
+ *   - an Issue outside the range is given as the Issue and finds the range.
+ *
+ * @vitest-environment node
+ */
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { defineTableTest } from '@tests/helpers/table-test';
+import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { walkTree } from '@tests/helpers/tolerant-walk';
+import {
+  type Branch,
+  type Named,
+  type Names,
+  type RowName,
+  type RunPreflightObservation,
+  ABSENT,
+  OVERRIDE_REASON,
+  runPreflightOracle,
+} from './run-preflight-5001.oracle';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+const SCRIPTS_DIR = path.join(REPO_ROOT, 'scripts');
+const PRODUCT = path.join(SCRIPTS_DIR, 'orchestrate/run-preflight.mjs');
+
+const WT = 'thing-issue-5001';
+const TASK = 'task-5001';
+const ISSUES = '4368-4370,5001';
+const CONTRACT = '.commandmate/tasks/issue-5001.yaml';
+const OTHER_CONTRACT = '.commandmate/tasks/other.yaml';
+const ABSENT_CONTRACT = '.commandmate/tasks/absent.yaml';
+const CHILD_TIMEOUT_MS = 60_000;
+
+/** The variables that would point git at another repository than the one it is told. */
+const GIT_PLACE_VARIABLES = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+];
+
+// ---------------------------------------------------------------------------
+// The repositories: made once, and only read by the rows
+// ---------------------------------------------------------------------------
+
+type Place =
+  | Branch
+  /** Contains the develop it fetched last, while the remote has moved on: that commit is not here. */
+  | 'stale'
+  /** As `stale`, with one commit in the middle of the history gone. */
+  | 'broken'
+  /** Contains the remote's develop, and has no `origin/develop` of its own. */
+  | 'noref'
+  /** One commit deep: HEAD is the remote's develop. */
+  | 'shallow'
+  /** One commit deep, and the remote has moved on. */
+  | 'shallowStale'
+  /** As `shallowStale`, with the new commit fetched one deep. */
+  | 'shallowFetched';
+
+let root: string;
+let elsewhere: string;
+let runDir: string;
+/** The commits of develop, oldest first. `ahead.git` has all four, `origin.git` the first three. */
+let commits: string[];
+const temps: string[] = [];
+
+const at = (place: Place): string => path.join(root, place);
+
+function gitEnv(): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: 'test',
+    PATH: process.env.PATH,
+    HOME: path.join(root, 'home'),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ALLOW_PROTOCOL: 'file',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_TEMPLATE_DIR: path.join(root, 'template'),
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_AUTHOR_DATE: '2026-12-27T00:00:00Z',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_DATE: '2026-12-27T00:00:00Z',
+  };
+}
+
+/** The real git, for the bench's own use. */
+function rawGit(cwd: string, args: string[], extra: Record<string, string> = {}, input?: string) {
+  return spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: { ...gitEnv(), ...extra },
+    input,
+    timeout: CHILD_TIMEOUT_MS,
+  });
+}
+
+function git(cwd: string, ...args: string[]): string {
+  const result = rawGit(cwd, args);
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')}: ${result.status} ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+const headOf = (place: Place): string => git(at(place), 'rev-parse', 'HEAD');
+
+function commit(cwd: string, message: string): string {
+  git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
+  return git(cwd, 'rev-parse', 'HEAD');
+}
+
+function clone(place: Place, { from = 'origin.git', depth = 0 } = {}): string {
+  const source = path.join(root, from);
+  const shallow = depth > 0 ? ['--depth', String(depth), pathToFileURL(source).href] : [source];
+  git(root, 'clone', '-q', '-b', 'develop', ...shallow, at(place));
+  git(at(place), 'checkout', '-q', '-b', 'work');
+  return at(place);
+}
+
+const pointAt = (place: Place, remote: string): string => git(at(place), 'remote', 'set-url', 'origin', path.join(root, remote));
+
+function writeContracts(dir: string): void {
+  fs.mkdirSync(path.join(dir, '.commandmate/tasks'), { recursive: true });
+  for (const file of [CONTRACT, OTHER_CONTRACT]) fs.writeFileSync(path.join(dir, file), 'version: 1\n');
+  fs.symlinkSync(path.join(root, 'outside.yaml'), path.join(dir, '.commandmate/tasks/linked.yaml'));
+}
+
+beforeAll(() => {
+  root = fs.realpathSync(makeTempDir('run-preflight-5001-'));
+  elsewhere = path.join(root, 'elsewhere');
+  runDir = path.join(root, 'run');
+  for (const dir of ['home', 'template', 'elsewhere/.commandmate/tasks', 'run/logs']) {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+  }
+  fs.writeFileSync(path.join(root, 'outside.yaml'), 'version: 1\n');
+  fs.writeFileSync(path.join(elsewhere, '.commandmate/tasks/only-here.yaml'), 'version: 1\n');
+  fs.writeFileSync(path.join(runDir, 'taken.log'), 'an earlier run\n');
+  fs.symlinkSync(path.join(root, 'nowhere.log'), path.join(runDir, 'dangling.log'));
+
+  git(root, 'init', '-q', '--bare', '-b', 'develop', 'origin.git');
+  git(root, 'init', '-q', '--bare', '-b', 'develop', 'ahead.git');
+  git(root, 'init', '-q', '-b', 'develop', 'seed');
+  const seed = path.join(root, 'seed');
+  commits = ['c1', 'c2', 'c3'].map((message) => commit(seed, message));
+  git(seed, 'push', '-q', path.join(root, 'origin.git'), 'develop');
+  commits.push(commit(seed, 'c4'));
+  git(seed, 'push', '-q', path.join(root, 'ahead.git'), 'develop');
+
+  commit(clone('contains'), 'own');
+  git(clone('behind'), 'reset', '-q', '--hard', commits[1]);
+  git(clone('diverged'), 'reset', '-q', '--hard', commits[1]);
+  commit(at('diverged'), 'own');
+  commit(clone('unreadable'), 'own');
+  pointAt('unreadable', 'no-such.git');
+
+  for (const place of ['stale', 'broken'] as const) {
+    commit(clone(place), 'own');
+    pointAt(place, 'ahead.git');
+  }
+  fs.rmSync(path.join(at('broken'), '.git/objects', commits[1].slice(0, 2), commits[1].slice(2)));
+
+  commit(clone('noref'), 'own');
+  git(at('noref'), 'remote', 'set-head', 'origin', '--delete');
+  git(at('noref'), 'update-ref', '-d', 'refs/remotes/origin/develop');
+
+  clone('shallow', { depth: 1 });
+  clone('shallowStale', { depth: 1 });
+  pointAt('shallowStale', 'ahead.git');
+  clone('shallowFetched', { depth: 1 });
+  git(at('shallowFetched'), 'remote', 'set-url', 'origin', pathToFileURL(path.join(root, 'ahead.git')).href);
+  git(at('shallowFetched'), 'fetch', '-q', '--depth', '1', 'origin', 'develop');
+
+  const places: Place[] = [
+    'contains', 'behind', 'diverged', 'unreadable', 'stale', 'broken', 'noref', 'shallow', 'shallowStale', 'shallowFetched',
+  ];
+  for (const place of places) writeContracts(at(place));
+  fs.symlinkSync(at('contains'), path.join(root, 'link-to-contains'));
+});
+
+afterEach(() => {
+  for (const dir of temps.splice(0)) removeTempDir(dir);
+});
+
+afterAll(() => {
+  removeTempDir(root);
+});
+
+function mkTemp(): string {
+  const dir = fs.realpathSync(makeTempDir('run-preflight-5001-row-'));
+  temps.push(dir);
+  return dir;
+}
+
+// ---------------------------------------------------------------------------
+// The bench: one `spawnSync`, one `fs`
+// ---------------------------------------------------------------------------
+
+interface Answer {
+  status: number | null;
+  signal?: string | null;
+  stdout?: string;
+  stderr?: string;
+  error?: { code: string };
+}
+interface SpawnOptions {
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  input?: string;
+  timeout?: number;
+}
+interface Call {
+  /** The command with its arguments, as one line. */
+  line: string;
+  input: string | null;
+  timeout: number | null;
+  env: Record<string, string | undefined>;
+}
+interface World {
+  place: Place;
+  /** The place that is given, when it is not the clone itself. */
+  worktree?: string;
+  /** Where the product is run from. */
+  cwd?: string;
+  ls?: Answer;
+  task?: Answer;
+  /** Takes one git call, without its `-C <place>`, before the real git does. */
+  git?: (args: string[]) => Answer | undefined;
+  /** Everything at and below this place answers EACCES. */
+  blocked?: string;
+  env?: Record<string, string>;
+}
+
+const json = (value: unknown): Answer => ({ status: 0, signal: null, stdout: `${JSON.stringify(value, null, 2)}\n`, stderr: '' });
+const text = (stdout: string): Answer => ({ status: 0, signal: null, stdout, stderr: '' });
+const failed = (status: number): Answer => ({ status, signal: null, stdout: '', stderr: 'failed' });
+const TIMED_OUT: Answer = { status: null, signal: 'SIGTERM', stdout: '', stderr: '', error: { code: 'ETIMEDOUT' } };
+/** The whole answer is there, but a signal ended the child. */
+const signalled = (answer: Answer): Answer => ({ ...answer, status: null, signal: 'SIGTERM' });
+
+const worktreeOf = (world: World): string => world.worktree ?? at(world.place);
+
+const lsRows = (listed: unknown): unknown[] => [
+  { id: 'thing', name: 'develop', path: path.join(root, 'seed') },
+  { id: WT, name: 'work', path: listed },
+];
+const lsAnswer = (listed: unknown): Answer => json(lsRows(listed));
+
+/** What `commandmate task show` prints around the values that are read. */
+const taskAnswer = (over: Record<string, unknown> = {}): Answer =>
+  json({ task: { id: TASK, worktreeId: WT, contractPath: CONTRACT, status: 'open', ...over }, runs: [] });
+
+function answerCommandmate(world: World, args: string[]): Answer | undefined {
+  const line = args.join(' ');
+  if (line === 'ls --json') return world.ls ?? lsAnswer(worktreeOf(world));
+  if (line === `task show ${TASK} --json`) return world.task ?? taskAnswer();
+  return undefined;
+}
+
+const withoutPlace = (args: string[]): string[] => (args[0] === '-C' ? args.slice(2) : args);
+
+function benchSpawn(world: World, calls: Call[], unexpected: string[]) {
+  return (command: string, args: string[], options: SpawnOptions = {}): unknown => {
+    const line = [command, ...args].join(' ');
+    calls.push({ line, input: options.input ?? null, timeout: options.timeout ?? null, env: { ...options.env } });
+    if (command === 'git' && options.env !== undefined) {
+      // The limit is recorded above; a busy machine must not turn it into an answer.
+      return world.git?.(withoutPlace(args)) ?? spawnSync(command, args, { ...options, env: options.env as NodeJS.ProcessEnv, timeout: CHILD_TIMEOUT_MS });
+    }
+    const answer = command === 'commandmate' ? answerCommandmate(world, args) : undefined;
+    if (answer === undefined) unexpected.push(line);
+    return answer ?? { status: null, signal: null, stdout: '', stderr: '', error: { code: 'ENOENT' } };
+  };
+}
+
+type AnyFunction = (...args: unknown[]) => unknown;
+
+/** The real fs, where every function that touches `blocked` or below fails as it does without the permission. */
+function blockedFs(blocked: string | undefined): typeof fs {
+  if (blocked === undefined) return fs;
+  const touches = (place: unknown): boolean =>
+    typeof place === 'string' && (path.resolve(place) === blocked || path.resolve(place).startsWith(blocked + path.sep));
+  const wrap = (fn: AnyFunction, name: string): AnyFunction =>
+    new Proxy(fn, {
+      apply(target, _self, args: unknown[]) {
+        if (!touches(args[0])) return Reflect.apply(target, fs, args);
+        if (name === 'existsSync') return false;
+        throw Object.assign(new Error(`EACCES: permission denied, ${name} '${String(args[0])}'`), { code: 'EACCES' });
+      },
+      get(target, key) {
+        const value: unknown = Reflect.get(target, key);
+        return key === 'native' && typeof value === 'function' ? wrap(value as AnyFunction, name) : value;
+      },
+    });
+  return new Proxy(fs, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === 'function' ? wrap(value as AnyFunction, String(key)) : value;
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The product, and what one run of it shows
+// ---------------------------------------------------------------------------
+
+type Main = (argv: string[], deps: Record<string, unknown>) => number;
+
+interface Row {
+  name: string;
+  answer: string;
+  kind: string | null;
+  given: string | null;
+  found: string | null;
+  reason: string | null;
+  override: string | null;
+  used: boolean;
+}
+interface Report {
+  exit: number | null;
+  develop: string | null;
+  head: string | null;
+  rows: Row[];
+}
+interface Run {
+  missing: boolean;
+  code: number | null;
+  json: Report;
+  /** The lines of stdout, and of stderr. */
+  out: string[];
+  err: string[];
+  calls: Call[];
+}
+
+/** What stands for the JSON when there is none: every value differs from every expectation. */
+const NO_REPORT: Report = { exit: null, develop: '(no report)', head: '(no report)', rows: [] };
+const NO_ROW: Row = {
+  name: '(no report)',
+  answer: '(no report)',
+  kind: '(no report)',
+  given: '(no report)',
+  found: '(no report)',
+  reason: '(no report)',
+  override: '(no report)',
+  used: false,
+};
+
+async function loadMain(): Promise<Main | null> {
+  if (!fs.existsSync(PRODUCT)) return null;
+  const loaded = (await import(/* @vite-ignore */ pathToFileURL(PRODUCT).href)) as { main: Main };
+  return loaded.main;
+}
+
+type Key = 'wt' | 'worktree' | 'run-dir' | 'issues' | 'issue' | 'head' | 'log' | 'contract' | 'task';
+/** `null` leaves the key out. */
+type Given = Partial<Record<Key, string | null>>;
+
+function request(world: World, given: Given = {}, overrides: string[] = []): string[] {
+  const all: Record<Key, string | null> = {
+    wt: WT,
+    worktree: worktreeOf(world),
+    'run-dir': runDir,
+    issues: ISSUES,
+    issue: '5001',
+    head: headOf(world.place),
+    log: path.join(runDir, 'verify.log'),
+    contract: CONTRACT,
+    task: TASK,
+    ...given,
+  };
+  return [
+    ...Object.entries(all).flatMap(([key, value]) => (value === null ? [] : [`--${key}`, value])),
+    ...overrides.flatMap((override) => ['--override', override]),
+  ];
+}
+
+const BASE_OVERRIDE = [`base=${OVERRIDE_REASON}`];
+
+async function runArgv(world: World, argv: string[]): Promise<Run> {
+  const main = await loadMain();
+  const calls: Call[] = [];
+  if (main === null) return { missing: true, code: null, json: NO_REPORT, out: [], err: [], calls };
+  const out: string[] = [];
+  const err: string[] = [];
+  const unexpected: string[] = [];
+  const code = main(argv, {
+    spawnSync: benchSpawn(world, calls, unexpected),
+    cwd: world.cwd ?? elsewhere,
+    env: { ...gitEnv(), ...world.env },
+    fs: blockedFs(world.blocked),
+    stdout: (line: string) => out.push(line),
+    stderr: (line: string) => err.push(...line.split('\n')),
+  });
+  expect(unexpected, 'a call that is not a read of git, `ls --json` or `task show --json`').toEqual([]);
+  const report = argv.includes('--json') && out.length > 0 ? (JSON.parse(out.join('\n')) as Report) : NO_REPORT;
+  return { missing: false, code, json: report, out, err, calls };
+}
+
+const run = (world: World, given: Given = {}, overrides: string[] = []): Promise<Run> =>
+  runArgv(world, [...request(world, given, overrides), '--json']);
+
+const rowOf = (result: Run, name: RowName): Row => result.json.rows.find((row) => row.name === name) ?? NO_ROW;
+
+/** The line for people that belongs to one row. */
+const lineOf = (result: Run, name: RowName): string => result.err.find((line) => line.startsWith(`${name}:`)) ?? '(no such line)';
+
+/** The exit with the answers of the rows that are asked for. */
+function seen(result: Run, ...names: RowName[]): Record<string, unknown> {
+  return { exit: result.code, ...Object.fromEntries(names.map((name) => [name, rowOf(result, name).answer])) };
+}
+
+function namedOf(result: Run, name: RowName): Named {
+  const { given, found } = rowOf(result, name);
+  const line = lineOf(result, name);
+  return { given, found, shown: given !== null && found !== null && line.includes(given) && line.includes(found) };
+}
+
+const names = (given: string, found: string): Named => ({ given, found, shown: true });
+
+const overriddenRows = (result: Run): { override: string[]; used: string[] } => ({
+  override: result.json.rows.filter((row) => row.override !== null).map((row) => row.name),
+  used: result.json.rows.filter((row) => row.used).map((row) => row.name),
+});
+
+/** Every file under the bench with its size and its time, and every ref of the repositories. */
+function snapshot(place: Place): { files: string[]; refs: string[] } {
+  const files: string[] = [];
+  walkTree(
+    root,
+    (full, _name, stat) => {
+      files.push(`${path.relative(root, full)}${stat.isDirectory() ? '/' : ` ${stat.size} ${stat.mtimeMs}`}`);
+    },
+    { followSymlinks: false }
+  );
+  const refs = [at(place), path.join(root, 'origin.git'), path.join(root, 'ahead.git')].map((dir) => git(dir, 'for-each-ref'));
+  return { files: files.sort(), refs };
+}
+
+// ---------------------------------------------------------------------------
+// Table A
+// ---------------------------------------------------------------------------
+
+const TABLE_NAMES: Record<Names, () => { world?: Partial<World>; given?: Given }> = {
+  none: () => ({}),
+  record: () => ({ given: { log: path.join(runDir, 'taken.log') } }),
+  contract: () => ({ given: { contract: ABSENT_CONTRACT }, world: { task: taskAnswer({ contractPath: ABSENT_CONTRACT }) } }),
+  path: () => ({ world: { ls: lsAnswer(elsewhere) } }),
+  unreadable: () => ({ world: { ls: failed(1) } }),
+};
+
+async function observe(row: Record<string, unknown>): Promise<RunPreflightObservation> {
+  const place = row.branch as Branch;
+  const { world, given } = TABLE_NAMES[row.names as Names]();
+  const result = await run({ place, ...world }, given, row.override === 'base' ? BASE_OVERRIDE : []);
+  if (result.missing) return { missing: true };
+
+  const marks = new Map<string | null, string>([
+    [headOf(place), '<head>'],
+    [commits[2], '<develop>'],
+    [at(place), '<worktree>'],
+    [elsewhere, '<elsewhere>'],
+    [path.join(runDir, 'taken.log'), '<taken log>'],
+    [path.join(at(place), ABSENT_CONTRACT), '<absent contract>'],
+  ]);
+  const marked = (value: string | null): string | null => marks.get(value) ?? value;
+  return {
+    missing: false,
+    exit: result.code,
+    reported: result.json.exit,
+    rows: result.json.rows.map(({ name, answer, kind, override, used }) => {
+      const named = namedOf(result, name as RowName);
+      return {
+        name,
+        answer,
+        kind,
+        override,
+        used,
+        named: answer === 'mismatch' ? { ...named, given: marked(named.given), found: marked(named.found) } : null,
+      };
+    }),
+  };
+}
+
+defineTableTest<RunPreflightObservation>({
+  name: '[先に赤] table A: the state of the branch x the names x the override (#5001)',
+  axes: {
+    branch: { values: ['contains', 'behind', 'diverged', 'unreadable'], neutral: 'contains' },
+    names: { values: ['none', 'record', 'contract', 'path', 'unreadable'], neutral: 'none' },
+    override: { values: ['none', 'base'], neutral: 'none' },
+  },
+  oracle: runPreflightOracle,
+  run: observe,
+});
+
+// ---------------------------------------------------------------------------
+// Table B: in front of a heavy run
+// ---------------------------------------------------------------------------
+
+const quoted = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
+
+function writeExecutable(file: string, body: string): void {
+  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+
+/** The real path of a command on this machine's PATH. */
+function commandPath(name: string): string {
+  const found = (process.env.PATH ?? '').split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file));
+  if (found === undefined) throw new Error(`${name} is not on PATH`);
+  return found;
+}
+
+/** `<the product> … && <a run that leaves a mark and ends 20>` in a real sh. */
+function chain(world: World, argv: string[]): { marks: number; code: number | null } {
+  const dir = mkTemp();
+  const bin = path.join(dir, 'bin');
+  const marks = path.join(dir, 'marks');
+  for (const made of [bin, marks]) fs.mkdirSync(made);
+  writeExecutable(path.join(bin, 'git'), `exec ${quoted(commandPath('git'))} "$@"`);
+  writeExecutable(path.join(bin, 'node'), `exec ${quoted(process.execPath)} "$@"`);
+  const print = (answer: Answer | undefined): string => `printf '%s' ${quoted(answer?.stdout ?? '')}`;
+  writeExecutable(
+    path.join(bin, 'commandmate'),
+    [
+      'case "$*" in',
+      `  'ls --json') ${print(answerCommandmate(world, ['ls', '--json']))} ;;`,
+      `  'task show ${TASK} --json') ${print(answerCommandmate(world, ['task', 'show', TASK, '--json']))} ;;`,
+      '  *) exit 97 ;;',
+      'esac',
+    ].join('\n')
+  );
+  const heavy = path.join(dir, 'heavy.sh');
+  writeExecutable(heavy, `: > ${quoted(marks)}/$$\nexit 20`);
+  const line = `node ${[PRODUCT, ...argv].map(quoted).join(' ')} && ${quoted(heavy)}`;
+  const child = spawnSync('/bin/sh', ['-c', line], {
+    cwd: elsewhere,
+    encoding: 'utf8',
+    env: { ...gitEnv(), PATH: bin },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { marks: fs.readdirSync(marks).length, code: child.status };
+}
+
+describe('in front of a heavy run (#5001)', () => {
+  it.each([
+    { title: 'the branch is behind', place: 'behind', given: {}, code: 63 },
+    { title: 'the remote cannot be read', place: 'unreadable', given: {}, code: 61 },
+    { title: 'a key is left out', place: 'contains', given: { 'run-dir': null }, code: 2 },
+  ] satisfies { title: string; place: Place; given: Given; code: number }[])(
+    '[先に赤] B1 $title: the run does not start, and the line ends $code',
+    ({ place, given, code }) => {
+      expect(chain({ place }, request({ place }, given))).toEqual({ marks: 0, code });
+    }
+  );
+
+  it('[先に赤] B1 everything agrees: the run starts once, and the line ends with its own 20', () => {
+    expect(chain({ place: 'contains' }, request({ place: 'contains' }))).toEqual({ marks: 1, code: 20 });
+  });
+
+  it('[先に赤] B21 as a real child without arguments it exits 2 and prints no report', () => {
+    const child = spawnSync(process.execPath, [PRODUCT], {
+      cwd: elsewhere,
+      encoding: 'utf8',
+      env: { ...gitEnv(), PATH: path.join(root, 'template') },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect({ code: child.status, out: child.stdout }).toEqual({ code: 2, out: '' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Table B: the branch
+// ---------------------------------------------------------------------------
+
+const isLsRemote = (args: string[]): boolean => args[0] === 'ls-remote';
+const isCatFile = (args: string[]): boolean => args[0] === 'cat-file';
+const isReadHead = (args: string[]): boolean => args[0] === 'rev-parse' && args[args.length - 1].startsWith('HEAD');
+/** The question whether HEAD holds the remote's develop; not the one the other way round. */
+const isContains = (args: string[]): boolean => args[0] === 'merge-base' && args[args.length - 1] === 'HEAD';
+
+const instead =
+  (matches: (args: string[]) => boolean, answer: Answer): World['git'] =>
+  (args) =>
+    matches(args) ? answer : undefined;
+
+describe('the branch and the develop of the remote (#5001)', () => {
+  it('[対照] the four branches are what their names say', () => {
+    const sides = (place: Place): string => git(at(place), 'rev-list', '--left-right', '--count', `HEAD...${commits[2]}`);
+    expect({ contains: sides('contains'), behind: sides('behind'), diverged: sides('diverged') }).toEqual({
+      contains: '1\t0',
+      behind: '0\t1',
+      diverged: '1\t1',
+    });
+    expect(rawGit(at('unreadable'), ['ls-remote', '--exit-code', 'origin', 'refs/heads/develop']).status).toBe(128);
+  });
+
+  it('[対照] B2 the history of the broken clone cannot be read to its end, and that of the stale one can', () => {
+    expect(rawGit(at('stale'), ['rev-list', '--count', 'HEAD']).stdout.trim()).toBe('4');
+    expect(rawGit(at('broken'), ['rev-list', '--count', 'HEAD']).status).not.toBe(0);
+    for (const place of ['stale', 'broken'] as const) {
+      expect(rawGit(at(place), ['cat-file', '--batch-check'], {}, `${commits[3]}\n`).stdout).toBe(`${commits[3]} missing\n`);
+    }
+  });
+
+  it('[先に赤] B2 the commit is not here and the history is whole: 63, with the fetch to run first', async () => {
+    const result = await run({ place: 'stale' });
+    expect({ ...seen(result, 'base'), kind: rowOf(result, 'base').kind }).toEqual({ exit: 63, base: 'mismatch', kind: 'not-contained' });
+    expect(namedOf(result, 'base')).toEqual(names(headOf('stale'), commits[3]));
+    expect(lineOf(result, 'base')).toContain('git fetch origin develop');
+  });
+
+  it('[先に赤] B2 the commit is not here and the history is broken: 61', async () => {
+    const result = await run({ place: 'broken' });
+    expect({ ...seen(result, 'base'), kind: rowOf(result, 'base').kind }).toEqual({ exit: 61, base: 'unreadable', kind: null });
+  });
+
+  it('[対照] B3 the develop fetched last is in the branch, and is not the one of the remote', () => {
+    expect(rawGit(at('stale'), ['merge-base', '--is-ancestor', 'refs/remotes/origin/develop', 'HEAD']).status).toBe(0);
+    expect(git(at('stale'), 'rev-parse', 'refs/remotes/origin/develop')).toBe(commits[2]);
+    expect(git(at('stale'), 'ls-remote', 'origin', 'refs/heads/develop')).toBe(`${commits[3]}\trefs/heads/develop`);
+  });
+
+  it('[先に赤] B3 the remote is asked, not the ref fetched last: 63', async () => {
+    const result = await run({ place: 'stale' });
+    expect({ exit: result.code, develop: result.json.develop, head: result.json.head }).toEqual({
+      exit: 63,
+      develop: commits[3],
+      head: headOf('stale'),
+    });
+  });
+
+  it('[先に赤] B4 without a ref fetched last, a branch that holds the commit is 0', async () => {
+    expect(git(at('noref'), 'for-each-ref', 'refs/remotes')).toBe('');
+    expect(seen(await run({ place: 'noref' }), 'base')).toEqual({ exit: 0, base: 'ok' });
+  });
+
+  it.each([
+    { title: 'fails with 128', answer: () => failed(128) },
+    { title: 'finds no such branch', answer: () => failed(2) },
+    { title: 'times out', answer: () => TIMED_OUT },
+    { title: 'is 0 and empty', answer: () => text('') },
+    { title: 'is 0 and not 40 digits', answer: () => text(`${commits[2].slice(0, 12)}\trefs/heads/develop\n`) },
+    {
+      title: 'is 0 and two lines',
+      answer: () => text(`${commits[2]}\trefs/heads/develop\n${commits[1]}\trefs/heads/develop\n`),
+    },
+  ])('[先に赤] B5 the answer of the remote $title: 61', async ({ answer }) => {
+    const result = await run({ place: 'contains', git: instead(isLsRemote, answer()) });
+    const { kind, found } = rowOf(result, 'base');
+    expect({ ...seen(result, 'base'), kind, found, develop: result.json.develop }).toEqual({
+      exit: 61,
+      base: 'unreadable',
+      kind: null,
+      found: null,
+      develop: null,
+    });
+  });
+
+  it('[対照] B6 the shallow clones are shallow, and in the fetched one git says the new commit is on another line', () => {
+    for (const place of ['shallow', 'shallowStale', 'shallowFetched'] as const) {
+      expect(git(at(place), 'rev-parse', '--is-shallow-repository')).toBe('true');
+    }
+    expect(rawGit(at('shallowFetched'), ['merge-base', '--is-ancestor', commits[3], 'HEAD']).status).toBe(1);
+    expect(rawGit(at('shallowFetched'), ['merge-base', '--is-ancestor', 'HEAD', commits[3]]).status).toBe(1);
+  });
+
+  it.each([
+    { title: 'the commit is not here', place: 'shallowStale', exit: 61, base: 'unreadable' },
+    { title: 'the commit is here, on a line that was cut', place: 'shallowFetched', exit: 61, base: 'unreadable' },
+    { title: 'the commit is HEAD itself', place: 'shallow', exit: 0, base: 'ok' },
+  ] satisfies { title: string; place: Place; exit: number; base: string }[])(
+    '[先に赤] B6 a shallow clone, and $title: $exit',
+    async ({ place, exit, base }) => {
+      expect(seen(await run({ place }), 'base')).toEqual({ exit, base });
+    }
+  );
+
+  it.each([
+    { title: 'cat-file answers with unknown words', matches: isCatFile, answer: text('something else\n') },
+    { title: 'cat-file fails', matches: isCatFile, answer: failed(128) },
+    { title: 'merge-base ends 128', matches: isContains, answer: failed(128) },
+  ])('[先に赤] B24 $title: 61', async ({ matches, answer }) => {
+    const result = await run({ place: 'contains', git: instead(matches, answer) });
+    expect(seen(result, 'base')).toEqual({ exit: 61, base: 'unreadable' });
+  });
+
+  it.each([
+    { title: 'given', head: undefined, answer: 'unreadable' },
+    { title: 'none', head: 'none', answer: 'not-checked' },
+  ])('[先に赤] B26 HEAD cannot be read, and --head is $title: 61, and base is not read as ok', async ({ head, answer }) => {
+    const result = await run({ place: 'contains', git: instead(isReadHead, failed(128)) }, head === undefined ? {} : { head });
+    expect({ ...seen(result, 'base', 'head'), reported: result.json.head }).toEqual({
+      exit: 61,
+      base: 'unreadable',
+      head: answer,
+      reported: null,
+    });
+  });
+
+  it('[対照] B22 with GIT_DIR handed on, git answers for the other repository', () => {
+    const other = path.join(at('behind'), '.git');
+    const asked = rawGit(elsewhere, ['-C', at('contains'), 'rev-parse', 'HEAD'], { GIT_DIR: other });
+    expect(asked.stdout.trim()).toBe(headOf('behind'));
+    expect(headOf('behind')).not.toBe(headOf('contains'));
+  });
+
+  it('[先に赤] B22 variables that point git elsewhere are not handed on: the given worktree is read', async () => {
+    const other = path.join(at('behind'), '.git');
+    const env = {
+      GIT_DIR: other,
+      GIT_WORK_TREE: at('behind'),
+      GIT_COMMON_DIR: other,
+      GIT_INDEX_FILE: path.join(other, 'index'),
+      GIT_OBJECT_DIRECTORY: path.join(other, 'objects'),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(other, 'objects'),
+    };
+    const result = await run({ place: 'contains', env });
+    expect({ ...seen(result, 'base', 'path', 'head'), reported: result.json.head }).toEqual({
+      exit: 0,
+      base: 'ok',
+      path: 'ok',
+      head: 'ok',
+      reported: headOf('contains'),
+    });
+    const handedOn = result.calls.flatMap((call) => GIT_PLACE_VARIABLES.filter((name) => call.env[name] !== undefined));
+    expect(handedOn).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Table B: the names and the places
+// ---------------------------------------------------------------------------
+
+describe('the worktree (#5001)', () => {
+  it('[先に赤] B7 the list does not have the id: 63', async () => {
+    const result = await run({ place: 'contains', ls: json([{ id: 'thing', path: at('contains') }]) });
+    expect(seen(result, 'path')).toEqual({ exit: 63, path: 'mismatch' });
+    expect(namedOf(result, 'path')).toEqual(names(at('contains'), ABSENT));
+  });
+
+  it('[先に赤] B7 the list has another place for the id: 63', async () => {
+    const result = await run({ place: 'contains', ls: lsAnswer(at('behind')) });
+    expect(seen(result, 'path')).toEqual({ exit: 63, path: 'mismatch' });
+    expect(namedOf(result, 'path')).toEqual(names(at('contains'), at('behind')));
+  });
+
+  it.each(['given', 'listed'])('[先に赤] B7 the %s place is a symlink to the same worktree: ok', async (side) => {
+    const link = path.join(root, 'link-to-contains');
+    const world: World =
+      side === 'given'
+        ? { place: 'contains', worktree: link, ls: lsAnswer(at('contains')) }
+        : { place: 'contains', ls: lsAnswer(link) };
+    expect(seen(await run(world), 'path', 'base', 'contract')).toEqual({ exit: 0, path: 'ok', base: 'ok', contract: 'ok' });
+  });
+
+  it('[先に赤] B7 the list may be inside an object: ok', async () => {
+    const result = await run({ place: 'contains', ls: json({ worktrees: lsRows(at('contains')) }) });
+    expect(seen(result, 'path')).toEqual({ exit: 0, path: 'ok' });
+  });
+
+  it.each([
+    { title: 'ls fails', row: 'path', world: () => ({ ls: failed(1) }) },
+    { title: 'ls times out', row: 'path', world: () => ({ ls: TIMED_OUT }) },
+    { title: 'ls is not JSON', row: 'path', world: () => ({ ls: text('ID  NAME\n') }) },
+    { title: 'ls has no path for the id', row: 'path', world: () => ({ ls: lsAnswer(undefined) }) },
+    { title: 'task show fails', row: 'task', world: () => ({ task: failed(1) }) },
+    { title: 'task show times out', row: 'task', world: () => ({ task: TIMED_OUT }) },
+    { title: 'task show is not JSON', row: 'task', world: () => ({ task: text('Task task-5001\n') }) },
+    { title: 'task show has no worktree', row: 'task', world: () => ({ task: taskAnswer({ worktreeId: undefined }) }) },
+  ] satisfies { title: string; row: RowName; world: () => Partial<World> }[])('[先に赤] B8 $title: 61', async ({ row, world }) => {
+    const result = await run({ place: 'contains', ...world() });
+    expect({ ...seen(result, row), found: rowOf(result, row).found }).toEqual({ exit: 61, [row]: 'unreadable', found: null });
+  });
+
+  it.each([
+    { title: 'is not there', worktree: () => path.join(root, 'no-such-worktree'), found: () => ABSENT },
+    { title: 'is a file', worktree: () => path.join(root, 'outside.yaml'), found: () => 'not a directory' },
+    { title: 'is a folder inside the worktree', worktree: () => path.join(at('contains'), '.commandmate'), found: () => at('contains') },
+  ])('[先に赤] B23 the given place $title: 63, and what would be read there is not checked', async ({ worktree, found }) => {
+    const result = await run({ place: 'contains', worktree: worktree() });
+    expect(seen(result, 'path', 'base', 'head', 'contract')).toEqual({
+      exit: 63,
+      path: 'mismatch',
+      base: 'not-checked',
+      head: 'not-checked',
+      contract: 'not-checked',
+    });
+    expect(namedOf(result, 'path')).toEqual(names(worktree(), found()));
+  });
+
+  it('[先に赤] B14 --head is another commit: 63, and both are named', async () => {
+    const other = 'a'.repeat(40);
+    const result = await run({ place: 'contains' }, { head: other });
+    expect(seen(result, 'head', 'base')).toEqual({ exit: 63, head: 'mismatch', base: 'ok' });
+    expect(namedOf(result, 'head')).toEqual(names(other, headOf('contains')));
+  });
+});
+
+describe('the run folder, the record and the log (#5001)', () => {
+  it.each([
+    { title: 'is not there, relative to where it is run', given: 'runs/2026-12-23', at: () => path.join(elsewhere, 'runs/2026-12-23'), found: ABSENT },
+    { title: 'is a file', given: '../run/taken.log', at: () => path.join(runDir, 'taken.log'), found: 'not a directory' },
+  ])('[先に赤] B9 --run-dir $title: 63, and nothing is made', async ({ given, at: place, found }) => {
+    const before = snapshot('contains');
+    const result = await run({ place: 'contains' }, { 'run-dir': given });
+    expect(seen(result, 'run-dir')).toEqual({ exit: 63, 'run-dir': 'mismatch' });
+    expect(namedOf(result, 'run-dir')).toEqual(names(place(), found));
+    expect(snapshot('contains')).toEqual(before);
+  });
+
+  it.each([
+    { title: 'is already there', log: 'taken.log', exit: 63, record: 'mismatch', found: 'taken.log' },
+    { title: 'has no folder to be in', log: 'no-such/verify.log', exit: 63, record: 'mismatch', found: null },
+    { title: 'is not there yet', log: 'logs/verify.log', exit: 0, record: 'ok', found: null },
+  ])('[先に赤] B10 the log $title: $exit, and nothing is made', async ({ log, exit, record, found }) => {
+    const before = snapshot('contains');
+    const place = path.join(runDir, log);
+    const result = await run({ place: 'contains' }, { log: place });
+    expect(seen(result, 'record')).toEqual({ exit, record });
+    if (record === 'mismatch') {
+      expect(namedOf(result, 'record')).toEqual(names(place, found === null ? ABSENT : path.join(runDir, found)));
+    }
+    expect(snapshot('contains')).toEqual(before);
+  });
+
+  it('[先に赤] B27 the log is a symlink to nothing: it is already there, 63', async () => {
+    const place = path.join(runDir, 'dangling.log');
+    expect(fs.existsSync(place)).toBe(false);
+    expect(seen(await run({ place: 'contains' }, { log: place }), 'record')).toEqual({ exit: 63, record: 'mismatch' });
+  });
+
+  it.each([
+    { row: 'B11', issues: '4368-4370', issue: '4369', held: true },
+    { row: 'B11', issues: '4368-4370', issue: '4371', held: false },
+    { row: 'B11', issues: '4368,4370', issue: '4369', held: false },
+    { row: 'B35', issues: '3869-3864-3865-3866', issue: '3865', held: true },
+    { row: 'B35', issues: '3869-3864-3865-3866', issue: '3867', held: false },
+    { row: 'B35', issues: '4370-4368', issue: '4369', held: false },
+    { row: 'B35', issues: '4368-4370,4375', issue: '4369', held: true },
+    { row: 'B35', issues: '4368-4370,4375', issue: '4375', held: true },
+    { row: 'B35', issues: '4368-4370,4375', issue: '4372', held: false },
+  ])('[先に赤] $row the range $issues holds #$issue: $held', async ({ issues, issue, held }) => {
+    const result = await run({ place: 'contains' }, { issues, issue });
+    expect(seen(result, 'record')).toEqual(held ? { exit: 0, record: 'ok' } : { exit: 63, record: 'mismatch' });
+    if (!held) expect(namedOf(result, 'record')).toEqual(names(issue, issues));
+  });
+});
+
+describe('the contract and the task (#5001)', () => {
+  it.each([
+    { title: 'is not there', contract: ABSENT_CONTRACT, task: ABSENT_CONTRACT, given: ABSENT_CONTRACT, found: () => ABSENT },
+    { title: 'is outside by ../', contract: '../outside.yaml', task: '../outside.yaml', given: '../outside.yaml', found: () => path.join(root, 'outside.yaml') },
+    {
+      title: 'is outside by a symlink',
+      contract: '.commandmate/tasks/linked.yaml',
+      task: '.commandmate/tasks/linked.yaml',
+      given: '.commandmate/tasks/linked.yaml',
+      found: () => path.join(root, 'outside.yaml'),
+    },
+    { title: 'is not the one of the task', contract: CONTRACT, task: OTHER_CONTRACT, given: CONTRACT, found: () => path.join(at('contains'), OTHER_CONTRACT) },
+  ])('[先に赤] B12 the contract $title: 63', async ({ contract, task, given, found }) => {
+    const result = await run({ place: 'contains', task: taskAnswer({ contractPath: task }) }, { contract });
+    expect(seen(result, 'contract', 'task')).toEqual({ exit: 63, contract: 'mismatch', task: 'ok' });
+    expect(namedOf(result, 'contract')).toEqual(names(path.join(at('contains'), given), found()));
+  });
+
+  it('[先に赤] B13 the task is of another worktree: 63', async () => {
+    const result = await run({ place: 'contains', task: taskAnswer({ worktreeId: 'thing-issue-4999' }) });
+    expect(seen(result, 'task')).toEqual({ exit: 63, task: 'mismatch' });
+    expect(namedOf(result, 'task')).toEqual(names(WT, 'thing-issue-4999'));
+  });
+
+  it.each([
+    { title: 'relative', contract: () => CONTRACT },
+    { title: 'absolute', contract: () => path.join(at('contains'), CONTRACT) },
+  ])('[先に赤] B28 run from outside the worktree, a contract given as a(n) $title path: ok', async ({ contract }) => {
+    const result = await run({ place: 'contains', cwd: elsewhere }, { contract: contract() });
+    expect(seen(result, 'contract')).toEqual({ exit: 0, contract: 'ok' });
+  });
+
+  it('[先に赤] B29 a contract that is only where it is run, not in the worktree: 63', async () => {
+    const contract = '.commandmate/tasks/only-here.yaml';
+    expect(fs.existsSync(path.join(elsewhere, contract))).toBe(true);
+    const result = await run({ place: 'contains', cwd: elsewhere, task: taskAnswer({ contractPath: contract }) }, { contract });
+    expect(seen(result, 'contract')).toEqual({ exit: 63, contract: 'mismatch' });
+    expect(namedOf(result, 'contract')).toEqual(names(path.join(at('contains'), contract), ABSENT));
+  });
+
+  it.each([
+    {
+      title: 'the answer is flat',
+      task: () => json({ id: TASK, worktreeId: WT, contractPath: CONTRACT }),
+      contract: CONTRACT,
+      expected: { exit: 61, task: 'unreadable', contract: 'unreadable' },
+    },
+    {
+      title: 'the task has no contract and one is given',
+      task: () => taskAnswer({ contractPath: null }),
+      contract: CONTRACT,
+      expected: { exit: 61, task: 'ok', contract: 'unreadable' },
+    },
+    {
+      title: 'the task has no contract and none is given',
+      task: () => taskAnswer({ contractPath: null }),
+      contract: 'none',
+      expected: { exit: 0, task: 'ok', contract: 'not-checked' },
+    },
+  ])('[先に赤] B33 $title: $expected.exit', async ({ task, contract, expected }) => {
+    expect(seen(await run({ place: 'contains', task: task() }, { contract }), 'task', 'contract')).toEqual(expected);
+  });
+});
+
+describe('what cannot be read is not read as agreeing (#5001)', () => {
+  it('[対照] B25 every function fails at and below the blocked place, existsSync says false, and the rest is real', () => {
+    const blocked = blockedFs(runDir);
+    const log = path.join(runDir, 'taken.log');
+    const denied = expect.objectContaining({ code: 'EACCES' }) as unknown;
+    expect(() => blocked.statSync(runDir)).toThrow(denied as Error);
+    expect(() => blocked.lstatSync(log)).toThrow(denied as Error);
+    expect(() => blocked.realpathSync.native(log)).toThrow(denied as Error);
+    expect({ blocked: blocked.existsSync(log), real: fs.existsSync(log) }).toEqual({ blocked: false, real: true });
+    expect(blocked.readFileSync(path.join(root, 'outside.yaml'), 'utf8')).toBe('version: 1\n');
+  });
+
+  it.each([
+    { title: 'the run folder', row: 'run-dir', blocked: () => runDir, given: () => ({ log: path.join(elsewhere, 'verify.log') }) },
+    { title: 'the folder of the log', row: 'record', blocked: () => path.join(runDir, 'logs'), given: () => ({ log: path.join(runDir, 'logs/verify.log') }) },
+    { title: 'the folder of the contract', row: 'contract', blocked: () => path.join(at('contains'), '.commandmate/tasks'), given: () => ({}) },
+    { title: 'the worktree', row: 'path', blocked: () => at('contains'), given: () => ({}) },
+  ] satisfies { title: string; row: RowName; blocked: () => string; given: () => Given }[])(
+    '[先に赤] B25 $title cannot be looked at: 61',
+    async ({ row, blocked, given }) => {
+      expect(seen(await run({ place: 'contains', blocked: blocked() }, given()), row)).toEqual({ exit: 61, [row]: 'unreadable' });
+    }
+  );
+
+  it.each([
+    { title: 'merge-base', row: 'base', world: () => ({ git: instead(isContains, signalled(text(''))) }) },
+    { title: 'ls', row: 'path', world: () => ({ ls: signalled(lsAnswer(at('contains'))) }) },
+    { title: 'task show', row: 'task', world: () => ({ task: signalled(taskAnswer()) }) },
+  ] satisfies { title: string; row: RowName; world: () => Partial<World> }[])(
+    '[先に赤] B34 a signal ended $title: 61',
+    async ({ row, world }) => {
+      expect(seen(await run({ place: 'contains', ...world() }), row)).toEqual({ exit: 61, [row]: 'unreadable' });
+    }
+  );
+
+  it('[先に赤] B16 a row that is given none is not checked, and is not called ok', async () => {
+    const result = await run({ place: 'contains' }, { head: 'none', log: 'none', contract: 'none', task: 'none' });
+    expect(seen(result, 'base', 'path', 'head', 'run-dir', 'record', 'contract', 'task')).toEqual({
+      exit: 0,
+      base: 'ok',
+      path: 'ok',
+      head: 'not-checked',
+      'run-dir': 'ok',
+      record: 'not-checked',
+      contract: 'not-checked',
+      task: 'not-checked',
+    });
+  });
+
+  it('[先に赤] B17 two rows disagree and one cannot be read: 61, and all three are shown', async () => {
+    const world: World = { place: 'contains', ls: failed(1), task: taskAnswer({ worktreeId: 'thing-issue-4999' }) };
+    const given = { head: 'a'.repeat(40) };
+    const result = await run(world, given);
+    expect(seen(result, 'base', 'path', 'head', 'task')).toEqual({
+      exit: 61,
+      base: 'ok',
+      path: 'unreadable',
+      head: 'mismatch',
+      task: 'mismatch',
+    });
+    const people = await runArgv(world, request(world, given));
+    expect({ code: people.code, out: people.out }).toEqual({ code: 61, out: [] });
+    for (const name of ['path', 'head', 'task'] as const) expect(people.err).toContain(lineOf(result, name));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Table B: the override
+// ---------------------------------------------------------------------------
+
+describe('the override (#5001)', () => {
+  it('[先に赤] B18 where everything agrees it is not used, and says so', async () => {
+    const result = await run({ place: 'contains' }, {}, BASE_OVERRIDE);
+    const { answer, override, used } = rowOf(result, 'base');
+    expect({ exit: result.code, answer, override, used }).toEqual({ exit: 0, answer: 'ok', override: OVERRIDE_REASON, used: false });
+    expect(lineOf(result, 'base')).toContain('使われなかった');
+  });
+
+  it.each([
+    { title: 'the head is another', row: 'head', world: () => ({}), given: { head: 'a'.repeat(40) } },
+    { title: 'the task is of another worktree', row: 'task', world: () => ({ task: taskAnswer({ worktreeId: 'thing-issue-4999' }) }), given: {} },
+    { title: 'the run folder is not there', row: 'run-dir', world: () => ({}), given: { 'run-dir': 'runs/2026-12-23' } },
+  ] satisfies { title: string; row: RowName; world: () => Partial<World>; given: Given }[])(
+    '[先に赤] B30 it is for base alone: the branch is behind and $title, 63',
+    async ({ row, world, given }) => {
+      const result = await run({ place: 'behind', ...world() }, given, BASE_OVERRIDE);
+      expect(seen(result, 'base', row)).toEqual({ exit: 63, base: 'mismatch', [row]: 'mismatch' });
+      expect(overriddenRows(result)).toEqual({ override: ['base'], used: ['base'] });
+    }
+  );
+
+  it.each([
+    { title: 'a broken history', world: () => ({ place: 'broken' }) },
+    { title: 'a shallow clone', world: () => ({ place: 'shallowStale' }) },
+    { title: 'an unknown answer of git', world: () => ({ place: 'contains', git: instead(isCatFile, text('something else\n')) }) },
+    { title: 'a HEAD that cannot be read', world: () => ({ place: 'contains', git: instead(isReadHead, failed(128)) }) },
+  ] satisfies { title: string; world: () => World }[])('[先に赤] B31 it does not pass $title: 61', async ({ world }) => {
+    const result = await run(world(), {}, BASE_OVERRIDE);
+    const { answer, override, used } = rowOf(result, 'base');
+    expect({ exit: result.code, answer, override, used }).toEqual({ exit: 61, answer: 'unreadable', override: OVERRIDE_REASON, used: false });
+    expect(lineOf(result, 'base')).toContain('効かない');
+  });
+
+  it('[先に赤] B32 it passes a remote that cannot be read: 0, with the answer and the reason left as they are', async () => {
+    const result = await run({ place: 'contains', git: instead(isLsRemote, failed(128)) }, {}, BASE_OVERRIDE);
+    const { answer, override, used } = rowOf(result, 'base');
+    expect({ exit: result.code, answer, override, used }).toEqual({ exit: 0, answer: 'unreadable', override: OVERRIDE_REASON, used: true });
+    expect(lineOf(result, 'base')).toContain(`overridden: ${OVERRIDE_REASON}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Table B: the arguments, the calls, the other tools
+// ---------------------------------------------------------------------------
+
+describe('the arguments (#5001)', () => {
+  const contains: World = { place: 'contains' };
+  const KEYS: Key[] = ['wt', 'worktree', 'run-dir', 'issues', 'issue', 'head', 'log', 'contract', 'task'];
+  const NEEDED: Key[] = ['wt', 'worktree', 'run-dir', 'issues', 'issue'];
+
+  it.each([
+    ...KEYS.map((key) => ({ title: `--${key} left out`, argv: () => request(contains, { [key]: null }) })),
+    ...NEEDED.map((key) => ({ title: `--${key} none`, argv: () => request(contains, { [key]: 'none' }) })),
+    { title: 'an unknown key', argv: () => [...request(contains), '--item', 'tests'] },
+    { title: 'the same key twice', argv: () => [...request(contains), '--task', TASK] },
+    { title: 'a key without its value', argv: () => [...request(contains, { task: null }), '--task'] },
+    { title: 'a head that is not 40 digits', argv: () => request(contains, { head: headOf('contains').slice(0, 39) }) },
+    { title: 'an override without a reason', argv: () => request(contains, {}, ['base=']) },
+    { title: 'an override with a line break', argv: () => request(contains, {}, ['base=one\ntwo']) },
+    { title: 'an override of another row', argv: () => request(contains, {}, [`path=${OVERRIDE_REASON}`]) },
+    { title: 'the override twice', argv: () => request(contains, {}, [...BASE_OVERRIDE, ...BASE_OVERRIDE]) },
+  ])('[先に赤] B15 $title: 2, and nothing is read', async ({ argv }) => {
+    const result = await runArgv(contains, [...argv(), '--json']);
+    expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
+  });
+});
+
+describe('it only reads (#5001)', () => {
+  const ALWAYS = [
+    'commandmate ls --json @15000',
+    `commandmate task show ${TASK} --json @15000`,
+    'git -C <worktree> rev-parse --show-toplevel @10000',
+    'git -C <worktree> rev-parse HEAD @10000',
+    'git -C <worktree> ls-remote --exit-code origin refs/heads/develop @30000',
+    'git -C <worktree> cat-file --batch-check @10000 < <develop>',
+  ];
+
+  it.each([
+    { place: 'contains', exit: 0, develop: 2, more: ['git -C <worktree> merge-base --is-ancestor <develop> HEAD @10000'] },
+    {
+      place: 'behind',
+      exit: 63,
+      develop: 2,
+      more: [
+        'git -C <worktree> merge-base --is-ancestor <develop> HEAD @10000',
+        'git -C <worktree> rev-parse --is-shallow-repository @10000',
+        'git -C <worktree> merge-base --is-ancestor HEAD <develop> @10000',
+      ],
+    },
+    {
+      place: 'stale',
+      exit: 63,
+      develop: 3,
+      more: ['git -C <worktree> rev-parse --is-shallow-repository @10000', 'git -C <worktree> rev-list --count HEAD @10000'],
+    },
+  ] satisfies { place: Place; exit: number; develop: number; more: string[] }[])(
+    '[先に赤] B19 $place: the calls are these and no other, each with a time limit, and no file and no ref changes',
+    async ({ place, exit, develop, more }) => {
+      const before = snapshot(place);
+      const result = await run({ place });
+      const marked = (value: string): string => value.replaceAll(at(place), '<worktree>').replaceAll(commits[develop], '<develop>');
+      const calls = result.calls.map(
+        ({ line, timeout, input }) => `${marked(line)} @${timeout}${input === null ? '' : ` < ${marked(input).trim()}`}`
+      );
+      expect(result.code).toBe(exit);
+      expect(calls.sort()).toEqual([...ALWAYS, ...more].sort());
+      expect(result.calls.filter(({ timeout }) => timeout === null || timeout < 1)).toEqual([]);
+      const gitCalls = result.calls.filter(({ line }) => line.startsWith('git '));
+      expect(gitCalls.filter(({ env }) => env.GIT_TERMINAL_PROMPT !== '0' || env.GIT_NO_LAZY_FETCH !== '1')).toEqual([]);
+      expect(snapshot(place)).toEqual(before);
+    }
+  );
+
+  it('[対照] B19 the bench names a command that is not one of the reads, and answers it with nothing', () => {
+    const calls: Call[] = [];
+    const unexpected: string[] = [];
+    const spawn = benchSpawn({ place: 'contains' }, calls, unexpected);
+    spawn('commandmate', ['verify', WT], { env: {} });
+    spawn('npx', ['vitest', 'run'], { env: {} });
+    spawn('git', ['status']);
+    spawn('commandmate', ['ls', '--json'], { env: {} });
+    expect(unexpected).toEqual([`commandmate verify ${WT}`, 'npx vitest run', 'git status']);
+  });
+});
+
+/** The scripts under `dir` that name the product, beside the product itself. */
+function namingTheProduct(dir: string): { read: string[]; naming: string[] } {
+  const read: string[] = [];
+  const naming: string[] = [];
+  walkTree(dir, (full, name, stat) => {
+    if (name === 'node_modules') return false;
+    if (!stat.isFile() || !/\.(?:[cm]?[jt]s|sh)$/.test(name) || full === PRODUCT) return undefined;
+    read.push(path.relative(dir, full));
+    if (fs.readFileSync(full, 'utf8').includes('run-preflight')) naming.push(path.relative(dir, full));
+    return undefined;
+  });
+  return { read, naming };
+}
+
+describe('the other tools (#5001)', () => {
+  const VERIFYING = [
+    'orchestrate/wait-verify.mjs',
+    'orchestrate/precheck.mjs',
+    'orchestrate/run-log.mjs',
+    'orchestrate/merge-pr.mjs',
+    'orchestrate/merge-train.mjs',
+    'orchestrate/contract.mjs',
+    'run-related-unit-tests.mjs',
+  ];
+
+  it('[対照] B20 no tool and no gate calls it: what is verified, and how, is as before', () => {
+    const { read, naming } = namingTheProduct(SCRIPTS_DIR);
+    expect(read).toEqual(expect.arrayContaining(VERIFYING));
+    expect(naming).toEqual([]);
+    expect(fs.readFileSync(path.join(REPO_ROOT, '.commandmate/verify.yaml'), 'utf8')).not.toContain('run-preflight');
+  });
+
+  it('[対照] B20 a copy of a tool with the name added is found', () => {
+    const dir = mkTemp();
+    for (const file of ['precheck.mjs', 'wait-verify.mjs']) {
+      fs.copyFileSync(path.join(SCRIPTS_DIR, 'orchestrate', file), path.join(dir, file));
+    }
+    fs.appendFileSync(path.join(dir, 'wait-verify.mjs'), "\nimport './run-preflight.mjs';\n");
+    expect(namingTheProduct(dir).naming).toEqual(['wait-verify.mjs']);
+  });
+});
