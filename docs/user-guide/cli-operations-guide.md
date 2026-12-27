@@ -751,7 +751,14 @@ exit 0 です。
 
 - 保留中は stderr に `ended its turn with background work still running` と出し、待機を続けます
   （完了後の出力には `heldForSelfResume=<秒>` が付きます）
-- 保留が解けるのは、エージェントが再開して新しいターンが始まり、次の `stop` が届いたとき。その `stop` で完了とします
+- 保留は、間に確認画面が挟まっても続きます（Issue #4879）。保留が解けるのは、エージェントが再開して新しいターンが
+  始まったとき（そのターンの `stop` で完了とします）、次の `stop` が届いたとき、セッションかエージェントのプロセスが
+  終わったとき、下の 30 分の上限に達したときです
+- 次の 2 つでは、バックグラウンド作業が続いていても完了と言うことがあります
+  - `wait` が確認画面などで exit 10 を返した後に、もう一度始めた `wait`。前の `wait` が見た `stop` のことを知りません。
+    exit 10 のときに stderr に出る `Note: ... background work was still running ...` の 1 行が、これを知らせます
+    （stdout の JSON は変わりません）
+  - エージェントの質問（`AskUserQuestion`）に答えた後。答えると新しいターンが始まり、保留が解けます
 - 30 分は `stop` の時刻から数えます（サーバーとの時計のずれで `stop` が未来に見えるときだけ、この `wait` が最初に見た時刻から）。上限に達しても再開しなければ、
   `Note: ... completing on that stop` を出してその `stop` で完了とします
 - 対象のツールは **Antigravity**（Issue #2614）と **Claude**（Issue #3430。`run_in_background` の `Bash`・

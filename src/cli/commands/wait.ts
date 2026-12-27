@@ -1343,6 +1343,10 @@ A turn the agent will resume by itself (Issue #2614):
   closedDetail is read off the turn the stop closed (Issue #4613), so Claude's
   idle_prompt 60 s after the stop does not end the hold.
 
+  A permission prompt in between does not end the hold either (Issue #4879).
+  But a wait started again after an exit 10 does not know of the background
+  work and can report completion too early; a Note: line on stderr says so.
+
   The hold is a constant 1800 s after the stop, not a flag: an agent that never
   wakes is completed on its stop with a note, and --timeout / --stall-timeout
   below that still win and return 124. Every wake starts a new hold, so an
