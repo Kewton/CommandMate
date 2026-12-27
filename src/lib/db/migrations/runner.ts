@@ -124,6 +124,11 @@ export function runMigrations(db: Database.Database, migrations: Migration[]): v
     if (isMigrationBackupSkipped()) {
       console.warn(`${SKIP_MIGRATION_BACKUP_ENV}=1: migrating without a pre-migration backup`);
     } else {
+      // Issue #5002: meet another process's write lock before the copy is made.
+      // VACUUM INTO succeeds under that lock and the migration does not, so each
+      // new try at a locked database would add a copy and push out older ones.
+      db.exec('BEGIN IMMEDIATE');
+      db.exec('ROLLBACK');
       const backup = createPreMigrationBackup(db, currentVersion, targetVersion);
       console.log(`Pre-migration backup: ${backup.path}`);
     }

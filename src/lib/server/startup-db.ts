@@ -24,6 +24,7 @@ import {
   BACKUP_FAILED_CODE,
   findMigrationBackupDir,
   isCopyNotWritten,
+  isMigrationBackupSkipped,
   SKIP_MIGRATION_BACKUP_ENV,
 } from '@/lib/db/migrations/pre-migration-backup';
 import { getCurrentVersion, MIGRATION_FAILED_CODE, NEWER_SCHEMA_CODE } from '@/lib/db/migrations/runner';
@@ -63,6 +64,8 @@ const MAX_LINE_LENGTH = 400;
 const MAX_ORIGINAL_TEXT_LENGTH = 8000;
 
 const UNPRINTABLE = /[\p{Cc}\u2028\u2029]+/gu;
+/** One such character at a time, but for the line break and the tab. */
+const UNPRINTABLE_IN_LINES = /(?![\n\t])[\p{Cc}\u2028\u2029]/gu;
 
 // ---------------------------------------------------------------------------
 // What went wrong
@@ -79,7 +82,7 @@ const STORAGE_CODE_FAMILIES = ['SQLITE_CANTOPEN', 'SQLITE_READONLY', 'SQLITE_IOE
  * what to repair, while a `CM_DB_*` code only says which step met it.
  */
 const KIND_RULES: ReadonlyArray<readonly [FailureKind, (code: string) => boolean]> = [
-  ['lock', (code) => code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_')],
+  ['lock', (code) => code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_') || code === 'SQLITE_PROTOCOL'],
   ['damaged', (code) => code.startsWith('SQLITE_CORRUPT') || code === 'SQLITE_NOTADB'],
   [
     'storage',
@@ -185,9 +188,11 @@ function firstLineOf(text: string): string {
 /** The whole text of an error the block cannot hold: it has several lines, or its `Reason` line was cut. */
 function textBeforeBlock(text: string, reasonCut: boolean): string[] {
   if (!reasonCut && !/[\r\n]/.test(text.trim())) return [];
-  if (text.length <= MAX_ORIGINAL_TEXT_LENGTH) return [text];
+  // A space for each character, so the length and the place of the cut stay the same.
+  const clean = text.replace(UNPRINTABLE_IN_LINES, ' ');
+  if (text.length <= MAX_ORIGINAL_TEXT_LENGTH) return [clean];
   return [
-    text.slice(0, MAX_ORIGINAL_TEXT_LENGTH),
+    clean.slice(0, MAX_ORIGINAL_TEXT_LENGTH),
     `(cut here: this error has ${text.length} characters, and the first ${MAX_ORIGINAL_TEXT_LENGTH} are shown)`,
   ];
 }
@@ -196,7 +201,8 @@ function textBeforeBlock(text: string, reasonCut: boolean): string[] {
 function schemaLines(dbPath: string, first: number | null, current: number | null): string[] {
   if (first === null || current === null || current < first) return [];
   if (current === first) return ['No migration was applied.'];
-  const backupDir = findMigrationBackupDir(dbPath, first);
+  // A start that skips the copy may still find one: an earlier start's, with older data.
+  const backupDir = isMigrationBackupSkipped() ? null : findMigrationBackupDir(dbPath, first);
   const copy = backupDir === null ? '' : ` A copy from before the migration is kept in ${backupDir}.`;
   return [blockLine('', `The database is now at schema v${current}.${copy}`).line];
 }
@@ -329,8 +335,8 @@ const DEFAULT_DEPS: StartupDbDeps = {
  * holds it may be an older one on the same database.
  *
  * The database is opened again only when another process explains the failure:
- * its schema moved (at once, however late), or it is locked (each second, up to
- * 60 seconds after the first lock).
+ * its schema moved (at once, however late), or it is locked (a second after each
+ * failed try, up to 60 seconds after the first lock).
  */
 export async function openStartupDatabase(
   target: { host: string; port: number },
