@@ -287,6 +287,8 @@ async function freePort(): Promise<number> {
 
 interface BootOptions {
   port: number;
+  /** Text of CM_PORT when it is not to be `port`. */
+  portSetting?: string;
   bind?: string;
   /** Also open the listener of the remote door. */
   remote?: boolean;
@@ -333,7 +335,7 @@ function latestDatabase(): string {
 function stubEnvironment(file: string, options: BootOptions): void {
   const environment: Record<string, string | undefined> = {
     CM_BIND: options.bind ?? '127.0.0.1',
-    CM_PORT: String(options.port),
+    CM_PORT: options.portSetting ?? String(options.port),
     CM_DB_PATH: file,
     CM_AUTH_TOKEN_HASH: options.remote ? 'b'.repeat(64) : undefined,
     CM_AUTH_SCOPE: options.remote ? 'remote-only' : undefined,
@@ -711,5 +713,16 @@ describe('server.ts opens its database before any listener (Issue #5002)', () =>
 
   it('[先に赤] D11 a connect that fails in another way: the start goes on', async () => {
     expect(await startWithAnswer('unreachable')).toEqual(BOOT_ROWS.D11);
+  });
+
+  it('[対照] D12 CM_PORT=abc: no listener, the database not opened, exit 78, no database named', async () => {
+    const seen = await boot(databasePath('data'), { port: await freePort(), portSetting: 'abc' });
+    expect({
+      settled: seen.settled,
+      listens: h.state.listens,
+      databaseOpens: h.state.databaseOpens,
+      exits: seen.exits,
+      databaseNotResolved: printed('err').includes('Database: not resolved'),
+    }).toEqual(BOOT_ROWS.D12);
   });
 });

@@ -22,6 +22,12 @@ export const ONE_LONG_LINE = 'one long line '.padEnd(1000, 'x');
 /** One line that fills the `Reason:` line to its last character. */
 export const ONE_FITTING_LINE = 'one line that fits '.padEnd(BLOCK_LIMITS.width - 'Reason: '.length, 'x');
 
+/** Two lines with ESC, BEL, a tab, CR, U+2028 and U+2029 in them. */
+export const TWO_LINES_WITH_CONTROLS = 'first \u001b[31mline\u0007 of\ttwo\rparts\nsecond\u2028line\u2029of two';
+
+/** The same as printed: one space for each of them, but for the tab and the line break. */
+export const TWO_LINES_AS_PRINTED = 'first  [31mline  of\ttwo parts\nsecond line of two';
+
 export type NextStep =
   /** fix the named setting and start again */
   | 'setting'
@@ -72,6 +78,16 @@ export interface DiskView {
   rows: string;
   /** Source version of each copy, relative to the version before the start. */
   copies: string[];
+}
+
+/** What became of the copies that earlier starts had left. */
+export interface CopiesView {
+  /** Names of the earlier copies that are gone. */
+  lost: string[];
+  /** Completed copies that were not there before. */
+  added: number;
+  /** Copies left half made. */
+  partial: number;
 }
 
 export interface FailureRow {
@@ -148,6 +164,17 @@ export const FAILURE_ROWS = {
     }),
     disk: { version: '+1', rows: 'changed', copies: ['+0', '+1'] },
   },
+  // The one copy is an earlier start's: this start took none, so it names none.
+  A6b: {
+    reason: 'failed: refused by the test',
+    view: stopped({
+      next: 'report',
+      reasonCode: 'SQLITE_CONSTRAINT_TRIGGER',
+      opens: 2,
+      schema: 'moved +1',
+    }),
+    disk: { version: '+1', rows: 'changed', copies: ['+0'] },
+  },
   A7: {
     reason: 'file is not a database',
     view: stopped({ next: 'restore', reasonCode: 'SQLITE_NOTADB', schema: 'absent' }),
@@ -193,10 +220,18 @@ export const FAILURE_ROWS = {
   // No text to look for: only that the line is not empty.
   A15undefined: { reason: '', view: stopped({ next: 'reason and log' }) },
   A15control: { reason: 'value', view: stopped({ next: 'reason and log' }) },
+  // 'full text' is measured against TWO_LINES_AS_PRINTED.
+  A15b: { reason: 'first', view: stopped({ next: 'reason and log', before: 'full text' }) },
   // One try a second from 0 to 60 seconds, both ends included.
   A16: {
     reason: 'simulated lock',
     view: stopped({ next: 'stop others', exitCode: 1, opens: 61, reasonCode: 'SQLITE_BUSY' }),
+  },
+  // The copy can be made; the first migration is what cannot write.
+  A18: {
+    reason: 'attempt to write a readonly database',
+    view: stopped({ next: 'storage', reasonCode: 'SQLITE_READONLY' }),
+    disk: { ...NOTHING_CHANGED, copies: ['+0'] },
   },
 } satisfies Record<string, FailureRow>;
 
@@ -294,6 +329,7 @@ export const RETRY_ROWS = {
   B4two: AFTER_ONE_LOCK,
   B5recovery: AFTER_ONE_LOCK,
   B5snapshot: AFTER_ONE_LOCK,
+  B5protocol: AFTER_ONE_LOCK,
   B6: gaveUp({}),
   B7busyx: gaveUp({}),
   B7locked: gaveUp({}),
@@ -320,7 +356,27 @@ export const RETRY_ROWS = {
   B15: gaveUp({ next: 'report', schema: 'absent' }),
   B16: gaveUp({ opens: 2, next: 'update', schema: 'moved +4', notices: 1 }),
   B17: AFTER_ONE_LOCK,
+  B19: gaveUp({ exitCode: 1, opens: 61, lastStart: 60_000, waits: 60, next: 'stop others', notices: 'few' }),
 } satisfies Record<string, RetryView>;
+
+/** Waiting for a lock adds no copy and pushes none out; the start that migrates takes one. */
+export const COPIES_ROWS = {
+  A6b: { lost: [], added: 0, partial: 0 },
+  B18: { lost: [], added: 1, partial: 0 },
+  B19: { lost: [], added: 0, partial: 0 },
+} satisfies Record<string, CopiesView>;
+
+/** Least time between the notice of a lock and the next open: a second, less what a timer may be early. */
+export const LEAST_LOCK_WAIT_MS = 900;
+
+/** The real parts together: one lock, released at the notice. */
+export const REAL_LOCK_ROW = {
+  result: { ok: true },
+  notices: 1,
+  waited: true,
+  version: 'latest',
+  copies: COPIES_ROWS.B18,
+};
 
 // ---------------------------------------------------------------------------
 // The database side
@@ -414,4 +470,5 @@ export const BOOT_ROWS = {
   D10any: { settled: true, hosts: ['127.0.0.1'], listens: ['local'] },
   D10localhost: { settled: true, hosts: ['first address of localhost'], listens: ['local'] },
   D11: { settled: true, looked: true, databaseOpened: true, listens: ['local'], exits: [] },
+  D12: { settled: true, listens: [], databaseOpens: 0, exits: [78], databaseNotResolved: true },
 };

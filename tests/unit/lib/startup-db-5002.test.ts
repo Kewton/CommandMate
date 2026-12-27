@@ -40,19 +40,25 @@ import { removeTempDir } from '@tests/helpers/temp-dir';
 import { closeOpenTestDatabases } from '@tests/helpers/test-db-isolation';
 import {
   BLOCK_LIMITS,
+  COPIES_ROWS,
   ERROR_CODES,
   FAILURE_ROWS,
   HEADLINE,
+  LEAST_LOCK_WAIT_MS,
   MIGRATION_FAILED_TEXT,
   ONE_FITTING_LINE,
   ONE_LONG_LINE,
   OPENED_ROW,
   ORIGINAL_TEXT_LIMIT,
+  REAL_LOCK_ROW,
   RETRY_ROWS,
   SKIP_VARIABLE,
+  TWO_LINES_AS_PRINTED,
+  TWO_LINES_WITH_CONTROLS,
   backupNotWrittenText,
   newerSchemaText,
   wrappedFailureOracle,
+  type CopiesView,
   type DiskView,
   type FailureRow,
   type FailureView,
@@ -225,6 +231,27 @@ function diskAfter(file: string, before: { version: number; rows: string | null 
       .filter((from): from is string => from !== undefined)
       .map((from) => `+${stepsBetween(before.version, Number(from))}`)
       .sort(),
+  };
+}
+
+/** Leave the copies of earlier starts, one per source version, oldest first; their names. */
+function leaveCopies(file: string, sources: number[]): string[] {
+  const backups = path.join(path.dirname(file), 'db-backups');
+  fs.mkdirSync(backups);
+  return sources.map((from, i) => {
+    const name = `${path.basename(file)}.v${from}-to-v${from + 1}.2026010${i + 1}T000000000Z.0000000${i + 1}.sqlite`;
+    fs.writeFileSync(path.join(backups, name), 'a copy of an earlier start');
+    return name;
+  });
+}
+
+/** Compare the copies by name with those `leaveCopies` left. */
+function copiesAfter(file: string, earlier: string[]): CopiesView {
+  const names = fs.readdirSync(path.join(path.dirname(file), 'db-backups'));
+  return {
+    lost: earlier.filter((name) => !names.includes(name)),
+    added: names.filter((name) => name.endsWith('.sqlite') && !earlier.includes(name)).length,
+    partial: names.filter((name) => name.endsWith('.partial')).length,
   };
 }
 
@@ -581,6 +608,25 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
     expectFailure(await startWithRefusedMigration(row, 1), row);
   });
 
+  it('[先に赤] A6b the same without a copy, beside the copy of an earlier start: that one is not named', async () => {
+    const row = FAILURE_ROWS.A6b;
+    const observe = async (): Promise<unknown> => {
+      const file = path.join(tempDir(), 'cm.db');
+      databaseAt(file, 2);
+      refuseVersion(file, migrations[migrations.length - 1].version);
+      const before = { version: versionOf(file), rows: rowsOf(file) };
+      const earlier = leaveCopies(file, [before.version]);
+      vi.stubEnv(SKIP_VARIABLE, '1');
+      const seen = await startOn(startup, file);
+      return {
+        view: failureView(seen, { dbPath: file, first: before.version, reason: row.reason }),
+        disk: diskAfter(file, before),
+        copies: copiesAfter(file, earlier),
+      };
+    };
+    expect(await observe()).toEqual({ view: row.view, disk: row.disk, copies: COPIES_ROWS.A6b });
+  });
+
   it('[先に赤] A7 a file that is not a database: restore, and the file keeps its bytes', async () => {
     const row = FAILURE_ROWS.A7;
     const observe = async (): Promise<unknown> => {
@@ -716,6 +762,12 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
     expectFailure(await startWith(new Error('bad \u001b[31mvalue\u0007 here'), row), row);
   });
 
+  it('[先に赤] A15b control characters in an error of two lines: a space for each, the lines and tabs kept', async () => {
+    const row = FAILURE_ROWS.A15b;
+    const error = failure(TWO_LINES_WITH_CONTROLS);
+    expectFailure(await startWith(error, row, versions(7), TWO_LINES_AS_PRINTED), row);
+  });
+
   it('[先に赤] A16 a lock that never goes away: exit 1, stop the other server', async () => {
     const row = FAILURE_ROWS.A16;
     expectFailure(await startWith(failure('simulated lock', 'SQLITE_BUSY'), row), row);
@@ -746,6 +798,25 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
 
   it('[先に赤] A17 a database one migration old: opens and says nothing', async () => {
     expect(await startThatWorks([], (file) => databaseAt(file, 1))).toEqual(OPENED_ROW);
+  });
+
+  it.skipIf(runsAsRoot)('[対照] A18 a database file that can only be read: storage, nothing in it changes', async () => {
+    const row = FAILURE_ROWS.A18;
+    const observe = async (): Promise<unknown> => {
+      const file = path.join(tempDir(), 'cm.db');
+      databaseAt(file, 1);
+      // As a server leaves it; otherwise the switch to WAL fails before the migrations are reached.
+      edit(file, (db) => db.pragma('journal_mode = WAL'));
+      const before = { version: versionOf(file), rows: rowsOf(file) };
+      fs.chmodSync(file, 0o444);
+      cleanups.push(() => fs.chmodSync(file, 0o600));
+      const seen = await startOn(startup, file);
+      return {
+        view: failureView(seen, { dbPath: file, first: before.version, reason: row.reason }),
+        disk: diskAfter(file, before),
+      };
+    };
+    expectFailure(await observe(), row);
   });
 });
 
@@ -886,6 +957,11 @@ describe('B: the database is opened again only for a lock or a schema that moved
     expect(await retry(5, [{ error }, OPENS])).toEqual(RETRY_ROWS.B5snapshot);
   });
 
+  it('[先に赤] B5 SQLITE_PROTOCOL is a lock', async () => {
+    const error = failure('simulated failure', 'SQLITE_PROTOCOL');
+    expect(await retry(5, [{ error }, OPENS])).toEqual(RETRY_ROWS.B5protocol);
+  });
+
   it('[先に赤] B6 the words "database is locked" without a code are not a lock', async () => {
     expect(await retry(5, [{ error: failure('database is locked') }, OPENS])).toEqual(RETRY_ROWS.B6);
   });
@@ -984,6 +1060,79 @@ describe('B: the database is opened again only for a lock or a schema that moved
       return retryView(seen, file, 0, 7);
     };
     expect(await observe()).toEqual(RETRY_ROWS.B17);
+  });
+
+  /** A WAL database one migration old, two copies of earlier starts, and a held write lock. */
+  function lockedOldDatabase(): { file: string; first: number; earlier: string[]; holder: Database.Database } {
+    const file = path.join(tempDir(), 'cm.db');
+    databaseAt(file, 1);
+    edit(file, (db) => db.pragma('journal_mode = WAL'));
+    const earlier = leaveCopies(file, migrations.slice(-4, -2).map((migration) => migration.version));
+    const holder = connect(file);
+    holder.exec('BEGIN IMMEDIATE');
+    return { file, first: versionOf(file), earlier, holder };
+  }
+
+  it(
+    '[先に赤] B18 a real lock and the real parts: waits a second, opens, and takes one copy',
+    async () => {
+      const observe = async (): Promise<unknown> => {
+        const { file, earlier, holder } = lockedOldDatabase();
+        let notices = 0;
+        let noticedAt = Infinity;
+        let nextOpenAt = -Infinity;
+        vi.spyOn(console, 'warn').mockImplementation((line: unknown) => {
+          if (!String(line).startsWith('Opening the database again')) return;
+          notices += 1;
+          if (notices > 1) return;
+          holder.exec('ROLLBACK');
+          noticedAt = performance.now();
+        });
+        // The first line each open prints, before it takes a copy or migrates.
+        vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+          if (notices === 0 || nextOpenAt > 0) return;
+          if (String(line).startsWith('Current schema version:')) nextOpenAt = performance.now();
+        });
+        vi.stubEnv('CM_DB_PATH', file);
+        const result = await startup.openStartupDatabase(TARGET, { isPortAnswering: async () => false });
+        closeOpenTestDatabases();
+        holder.close();
+        return {
+          result,
+          notices,
+          waited: nextOpenAt - noticedAt >= LEAST_LOCK_WAIT_MS,
+          version: versionOf(file) === migrations[migrations.length - 1].version ? 'latest' : 'other',
+          copies: copiesAfter(file, earlier),
+        };
+      };
+      expect(await observe()).toEqual(REAL_LOCK_ROW);
+    },
+    30_000
+  );
+
+  it('[先に赤] B19 a real lock that stays, on the real migrations: no copy is added and none is lost', async () => {
+    const observe = async (): Promise<unknown> => {
+      const { file, first, earlier } = lockedOldDatabase();
+      const seen = await run(startup, {
+        getEnv: () => ({ CM_DB_PATH: file }),
+        getDb: () => {
+          const db = connect(file, { timeout: 20 });
+          try {
+            runMigrations(db, migrations);
+          } catch (error) {
+            db.close();
+            throw error;
+          }
+          return db;
+        },
+      });
+      return {
+        view: retryView(seen, file, first, 7),
+        version: versionOf(file) === first ? 'same' : 'changed',
+        copies: copiesAfter(file, earlier),
+      };
+    };
+    expect(await observe()).toEqual({ view: RETRY_ROWS.B19, version: 'same', copies: COPIES_ROWS.B19 });
   });
 });
 
