@@ -375,13 +375,15 @@ function isCodexFooterRow(chars: AttributedChar[], ruleColour: string | null, hi
 export interface CodexFooterRowTests {
   isStatusBar(text: string): boolean;
   endsInYesNo(text: string): boolean;
+  /** Whether it begins with the token codex folds a pasted text into: a draft, not a footer. */
+  startsWithPaste(text: string): boolean;
 }
 
 /** Where the footer under codex's composer ends. */
 export interface CodexFooterEnd {
   /** Index of the last raw row that is the composer's or its footer's. */
   row: number;
-  /** Whether colour proves that the footer ends there, so that what is below is not codex's. */
+  /** Whether its colours and shape say that the footer ends there, so that what is below is not codex's. */
   decided: boolean;
 }
 
@@ -411,8 +413,11 @@ interface CodexFooterRow {
  * tells the two apart: a folded name goes on in the colour it had, or beside the
  * `\u00B7` it was cut at. Key hints end the walk, because nothing after them is a name.
  *
- * A question that looks like a folded name (same colour, same indent, no key hints
- * between, or a `\u00B7` at its head) is read as the name.
+ * A question that looks like a folded name (coloured, indented by two columns or more,
+ * no key hints between, and starting in the colour the row above ends in or with a
+ * `\u00B7`) is read as the name. So is one with a ` \u00B7 ` in it right under the rule, where
+ * a status bar would be. One that starts in that colour but is no footer row, like the
+ * rest of a row tmux cut at column 0, is left out of the footer, whose end is then not decided.
  *
  * @returns null when no end can be given: no composer, a ruled one without its
  *   closing rule, no footer row under one without rules, or a broken escape sequence
@@ -441,7 +446,11 @@ function findCodexFooterTop(rows: string[]): CodexFooterTop | null {
   return closing < 0 ? null : { row: closing, ruled: true, ruleColour: ruleInk(rows, closing), live: true };
 }
 
-/** The same on a pane whose attributes are gone: the bottom-most `\u203A` row has to do for the composer. */
+/**
+ * The same where no live composer row is found: the bottom-most `\u203A` row has to do for
+ * the composer. A pane whose attributes are gone comes here, and so does a coloured one
+ * whose bottom-most `\u203A` row is a dialog's option.
+ */
 function findUncolouredFooterTop(rows: string[]): CodexFooterTop | null {
   let glyph = rows.length - 1;
   while (glyph >= 0 && !CODEX_PROMPT_GLYPH_PATTERN.test(stripAnsi(rows[glyph]))) glyph--;
@@ -485,7 +494,8 @@ function* codexRowsUnder(rows: string[], top: number): Generator<CodexFooterRow 
 /**
  * What the row right under the composer is: `none` of the footer; a footer row
  * `alone`, since nothing shows whether the next one belongs to it; the `whole`
- * footer; or a status `bar` that may go on.
+ * footer; or a status `bar` that may go on. A row that begins with a paste token is
+ * never a bar: it is the draft of a box whose `\u203A` is not drawn.
  */
 function readFirstFooterRow(
   row: CodexFooterRow,
@@ -500,6 +510,7 @@ function readFirstFooterRow(
   }
   // A coloured question right under the composer: a bar has something before its name.
   if (is.endsInYesNo(text) && !text.includes(' \u00B7 ')) return 'none';
+  if (is.startsWithPaste(text)) return 'alone';
   const isBar = top.ruled ? / \u00B7(?: |$)/.test(text.trimEnd()) : is.isStatusBar(text);
   return isBar ? 'bar' : 'alone';
 }
@@ -531,9 +542,10 @@ function followCodexFooter(
       continue;
     }
     const joined = open || row.text.trimStart().startsWith('\u00B7');
+    const sameColour = continuesColour(last, row);
     const isFooter = isCodexFooterRow(row.chars, top.ruleColour, false);
-    if (!isFooter || !(joined || continuesColour(last, row))) {
-      open = joined || mayBeBarRow(row, hasBadge);
+    if (!isFooter || !(joined || sameColour)) {
+      open = joined || sameColour || mayBeBarRow(row, hasBadge);
       break;
     }
     end = at;
@@ -549,9 +561,9 @@ function isCutAtDot(row: CodexFooterRow): boolean {
   return row.text.trimEnd().endsWith('\u00B7');
 }
 
-/** Whether `row` starts in the colour `above` ended in, as folded text does. */
+/** Whether `row` starts in the colour `above`, a footer row, ended in, as folded text does. A blank row does not. */
 function continuesColour(above: CodexFooterRow, row: CodexFooterRow): boolean {
-  return row.inked[0].fg === above.inked[above.inked.length - 1].fg;
+  return row.inked.length > 0 && row.inked[0].fg === above.inked[above.inked.length - 1].fg;
 }
 
 /** Whether something is drawn at the right edge (`Plan mode`): the row below then starts in a colour of its own. */
@@ -891,9 +903,10 @@ export interface AttributedChar {
   bold: boolean;
   /**
    * The foreground colour as its SGR arguments (`'5;6'`, `'2;255;178;66'`,
-   * `'36'`), or null for the default. Only {@link readCodexGlyphRow} reads it
+   * `'36'`), or null for the default. {@link readCodexGlyphRow} reads it
    * (Issue #3927): a dialog paints its highlighted row's glyph and label in one
-   * colour.
+   * colour. So do the readers of codex's footer ({@link isCodexFooterRow},
+   * {@link findCodexFooterEnd}), which tell its rows by their colours.
    */
   fg: string | null;
   /** SGR 7 / 27: reverse video (Issue #4839 PR-3; only `turn-region.ts` reads it). */

@@ -11,13 +11,20 @@
  * Two lists. {@link RED_SCREENS}: at least one of the three readings is wrong before
  * the fix. {@link CONTROL_SCREENS}: every reading is the same before and after it.
  * Rows marked `known limit` are NOT the right answer: they hold what the product
- * says on a screen where the end of the footer cannot be proved, so that a change
- * there is seen.
+ * says on a screen where the end of the footer cannot be told, or where a question
+ * cannot be told from the footer, so that a change there is seen.
+ *
+ * Five of them the fix made worse: before it, the reading right before an answer and
+ * History's read the question, and now all three miss it. They are the three of
+ * {@link missed} and the two of {@link missedUnderRule}.
+ *
+ * The 24 to 40 column screens with a name and a question are composed: some of their
+ * rows are wider than the pane they stand for.
  */
 
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { FORMS, visible } from './quoted-yes-no-4921.oracle';
+import { carried, FORMS, visible } from './quoted-yes-no-4921.oracle';
 
 const FIXTURES = path.resolve(__dirname, '../../fixtures');
 
@@ -274,6 +281,14 @@ const PLAIN_UNDER: readonly Capture[] = [
 ];
 const COLOURED_UNDER: readonly Capture[] = ['wide idle', 'w40 idle', 'w24 idle', 'no rules working'];
 const BAR_SHAPED = 'rm a · ~/x · Go';
+const EXIT_ROWS = ['Token usage: total=12', 'To continue this session, run codex resume', '~/repo $'];
+
+/** A question under `capture` among other rows. */
+const liveAmong = (capture: Capture, how: string, rows: (question: string) => string[]): Screen => ({
+  id: `a question under ${capture}, ${how}`,
+  build: form => draw(capture, { below: rows(PLAIN(form)) }, [`below: ${asked(form, LIVE)}`]),
+  expected: { asks: 'all', subject: LIVE },
+});
 
 const LIVE_SCREENS: readonly Screen[] = [
   ...PLAIN_UNDER.map(capture => live(capture, '', PLAIN)),
@@ -282,6 +297,9 @@ const LIVE_SCREENS: readonly Screen[] = [
     live(capture, ', yellow and indented', form => `  ${SHELL_YELLOW}${asked(form, LIVE)}${RESET}`),
     live(capture, ', shaped like a status bar', form => `  ${asked(form, BAR_SHAPED)}`, BAR_SHAPED),
   ]),
+  liveAmong('wide idle', 'after two rows of an exit', question => [...EXIT_ROWS.slice(0, 2), question]),
+  liveAmong('wide idle', 'after a blank row', question => ['', question]),
+  liveAmong('wide draft', 'over a row whose colour is cut short', question => [question, `  ${ESC}38;2;137;220m~/repo $${RESET}`]),
 ];
 
 const NAMES: readonly (readonly [Named, Fold])[] = [
@@ -309,7 +327,6 @@ const NAME_SCREENS: readonly Screen[] = NAMES.map(([capture, fold]) => ({
 }));
 
 const SHELL_ROWS = ['~/repo $'];
-const EXIT_ROWS = ['Token usage: total=12', 'To continue this session, run codex resume', '~/repo $'];
 const WARNING_ROW = `${AGENTS} ⚠ ${WARNING_INK}1 warning${OFF} · ${BOLD}f2${RESET} to view`;
 
 const NAME_ABOVE_ROWS: readonly Screen[] = ([
@@ -423,7 +440,10 @@ function movedDot(capture: 'w30 idle', form: string, before: string): string[] {
   return swapOnce(renamed(capture, FOLDS['on one row'](form)), `${OFF} ·\n  ${ink}`, `${OFF}\n  ${before}${ink}`);
 }
 
-/** The status bar without its colours, the whole name on its one row. The status is pinned to today's. */
+/**
+ * The status bar without its colours, the whole name on its one row. The status is pinned
+ * to today's; where that is `running`, it is not the right answer: the turn is over.
+ */
 const oneRowBar = (how: string, ink: string): Screen => ({
   id: `a name on one row, wide idle, the status bar ${how}`,
   build: form => {
@@ -440,6 +460,23 @@ const missed = (capture: Named, what: string, row: (form: string) => string): Sc
   expected: { asks: 'none', word: idleWord },
 });
 
+/** known limit: no footer is drawn, and a real question with a ` · ` in it stands where the status bar would. */
+const missedUnderRule = (what: string, row: (form: string) => string): Screen => ({
+  id: `known limit: a question with a · in it right under the rule, wide draft, ${what}`,
+  build: form => draw('wide draft', { footer: [], below: [`${OFF}${row(form)}`] }, [`below: ${visible(row(form))}`]),
+  expected: { asks: 'none', word: idleWord },
+});
+
+/** codex-cli 0.157, which draws no rules: a draft of two rows, and a name that ends in a spelling. */
+const NAME_UNDER_OLD_DRAFT: Screen = {
+  id: 'a name on one row, no rules working, under a draft of two rows',
+  build: form => {
+    const { footer, spelled } = namedFooter('no rules working', 'on one row', form);
+    return draw('no rules working', { box: [`${GLYPH} hello`, '  world', ''], footer }, [spelled]);
+  },
+  expected: NONE,
+};
+
 export const RED_SCREENS: readonly Screen[] = [
   ...LIVE_SCREENS,
   ...NAME_SCREENS,
@@ -453,6 +490,9 @@ export const RED_SCREENS: readonly Screen[] = [
   missed('wide draft', 'in its colour', form => inInk(inkOf('wide draft'))(form)),
   missed('w40 draft', 'in its colour', form => inInk(inkOf('w40 draft'))(form)),
   missed('wide draft', 'yellow after a ·', form => `  · ${SHELL_YELLOW}${asked(form, LIVE)}${RESET}`),
+  missedUnderRule('shaped like a status bar', form => `  ${asked(form, BAR_SHAPED)}`),
+  missedUnderRule('yellow and indented', form => `  ${SHELL_YELLOW}${asked(form, 'Delete a · b')}${RESET}`),
+  NAME_UNDER_OLD_DRAFT,
   {
     id: 'a name on one row, no rules working, the whole pane without a colour',
     build: form => {
@@ -522,6 +562,23 @@ const oldDraft = (id: string, held: readonly string[]): Screen => ({
   expected: limited(NAME, always('running')),
 });
 
+/**
+ * A pane made narrower, 80 columns to 62, whose old rows tmux cut at the new width: the
+ * rest of each rule and of the name goes on at column 0, in the attributes it had.
+ */
+const CUT_RULE = [`${RULE_INK}${'─'.repeat(62)}`, '─'.repeat(18)];
+const CUT_BY_TMUX: Screen = {
+  id: 'known limit: old rows cut by tmux, the rest of the name at column 0, wide idle',
+  build: form => {
+    const { box, footer } = partsOf('wide idle');
+    return draw('wide idle', {
+      box: [...CUT_RULE, ...box.slice(1, -1), ...CUT_RULE],
+      footer: swapOnce(footer, DRAWN_NAME['wide idle'][1], `Ship the\n${asked(form, 'notes')}`),
+    }, [`footer: ${asked(form, 'notes')}`]);
+  },
+  expected: limited('notes', idleWord),
+};
+
 /** The neutral screen of the control table. */
 const PLAIN_RULES: Screen = {
   id: 'known limit: a name on one row, wide idle, the rules without a colour',
@@ -579,6 +636,12 @@ export const CONTROL_SCREENS: readonly Screen[] = [
   nameLimit('a badge on the first row, the name folded', 'wide idle', 'over two rows',
     ([first, ...rest]) => [`${first}${BADGE}`, ...rest], limited('notes', idleWord)),
 
+  nameLimit('a badge on the second row, the name folded', 'w40 draft', 'over two rows',
+    ([first, second, ...rest]) => [first, `${second}${BADGE}`, ...rest], limited('notes', idleWord)),
+  nameLimit('a dim badge on the second row of a name over three', 'wide draft', 'over three rows',
+    ([first, second, ...rest]) => [first, `${second}   ${DIM}Plan mode${RESET}`, ...rest], limited('notes', idleWord)),
+  CUT_BY_TMUX,
+
   nameLimit('a bar of the name alone', 'wide idle', 'on one row',
     (footer, form) => [`${OFF}  ${inkOf('wide idle')}${asked(form, NAME)}${OFF}`, lastOf(footer)], limited(NAME, idleWord)),
 
@@ -592,11 +655,21 @@ export const CONTROL_SCREENS: readonly Screen[] = [
     ]),
     expected: limited(NAME, idleWord),
   },
+  {
+    id: 'known limit: a draft without its ›, two paste tokens at its head, under an old empty box, wide idle',
+    build: form => draw('wide idle', {
+      footer: [],
+      below: [`${OFF}${PASTE_TOKEN} · ${TOKEN_INK}[Pasted Content 99 chars]${OFF}`, `  ${asked(form, NAME)}`],
+    }, [`below: ${asked(form, NAME)}`]),
+    expected: limited(NAME, idleWord),
+  },
 
   // Real questions the status still misses, as today.
   questionLimit('a question right under the rule', () => [], form => [`${OFF}  ${asked(form, LIVE)}`]),
   questionLimit('a question right under the rule, yellow and indented', () => [],
     form => [`${OFF}  ${SHELL_YELLOW}${asked(form, LIVE)}${RESET}`]),
+  questionLimit("a question in the name's colour at column 0, right under the name", footer => footer,
+    form => [`${inkOf('wide draft')}${asked(form, LIVE)}${OFF}`]),
   questionLimit('a question under a bar whose colour is cut short', footer =>
     swapOnce(footer, inkOf('wide draft'), `${ESC}38;2;137;220m`), form => [PLAIN(form)]),
   questionLimit('a yellow, indented question shaped like a status bar', footer => footer, yellow(BAR_SHAPED), BAR_SHAPED),
@@ -679,6 +752,106 @@ export function expectedReadings(row: Record<string, unknown>): Observed {
     history: asking,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Everything a question carries, with a name that ends in a spelling above it
+// ---------------------------------------------------------------------------
+
+export const CARRYING_SCREENS: readonly string[] = NAME_AND_QUESTION.map(({ id }) => id);
+export const CARRYING_NEUTRAL = CARRYING_SCREENS[0];
+
+export const SAME_AS_CARRYING_NEUTRAL: readonly { value: string; reason: string }[] = [
+  {
+    value: 'a name on one row, wide idle, and a question in its own colour under the key hints',
+    reason: 'the same rows; what differs is the colour, which is not carried',
+  },
+];
+
+/** The whole prompt each reading hands on, and why an answer to it would be refused. */
+export interface Handed {
+  status: Record<string, unknown> | null;
+  answer: Record<string, unknown> | null;
+  history: Record<string, unknown> | null;
+  refusal: unknown;
+}
+
+const handed = (prompt: Record<string, unknown>): Handed =>
+  ({ status: prompt, answer: prompt, history: prompt, refusal: null });
+
+const confirmation = (form: string): Record<string, unknown> => ({
+  type: 'yes_no',
+  question: questionOf(form, LIVE),
+  options: ['yes', 'no'],
+  status: 'pending',
+  ...(DEFAULTS[form] !== undefined && { defaultOption: DEFAULTS[form] }),
+});
+
+/**
+ * The target begins right under the box's `›` row: at the status bar, or at the second
+ * row of a draft of two. What that row begins with is written here for each capture. It
+ * is `truncated`: the name in it is a second yes/no, so which rows are the question's
+ * cannot be told.
+ */
+export function expectedHanded(row: Record<string, unknown>): Handed {
+  const tops: readonly (readonly [Named, string])[] = [
+    ['wide idle', 'GPT-6.3-Astra high'],
+    ['wide draft', 'GPT-6.3-Astra high'],
+    ['w40 idle', 'GPT-6.3-Astra high'],
+    ['w40 draft', 'ok'], // `› a draft that wraps at forty columns`, then `  ok`
+    ['w30 idle', 'GPT-6.3-Astra high'],
+    ['w24 idle', 'GPT-6.3-Astra high'],
+    ['no rules working', 'GPT-6-Sol low'],
+  ];
+  const top = tops.find(([capture]) => String(row.screen).includes(`, ${capture}, and a question`));
+  if (top === undefined) throw new Error(`${String(row.screen)}: where its target begins is not written`);
+  return handed({ ...confirmation(row.form as string), ...carried(frameOf(row), [top[1], 'truncated']) });
+}
+
+/**
+ * One of those screens written out letter by letter, not through `carried()`: a mistake
+ * shared by that function and the product would pass everywhere else.
+ */
+export const WRITTEN_OUT: { row: Record<string, unknown>; expected: Handed } = {
+  row: { screen: 'a name over three rows, w24 idle, and a question', form: '(y/n)' },
+  expected: handed({
+    type: 'yes_no',
+    question: 'Overwrite the config?',
+    options: ['yes', 'no'],
+    status: 'pending',
+    instructionText: [
+      '• I’ll run sleep 40 and',
+      '  wait for it to finish.',
+      '    ▸ Running sleep 40',
+      '',
+      '■ Conversation',
+      'interrupted - use /',
+      'feedback if something',
+      'went wrong',
+      '',
+      '  1 background terminal',
+      '',
+      '› Ask Codex to do anyth',
+      '',
+      '  GPT-6.3-Astra high ·',
+      '  ~/codex-probe-0.179.0/',
+      '  repo · Ship',
+      '  the',
+      '  notes? (y/n)',
+      '  ← for agents',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTarget: [
+      'GPT-6.3-Astra high ·',
+      '  ~/codex-probe-0.179.0/',
+      '  repo · Ship',
+      '  the',
+      '  notes? (y/n)',
+      '  ← for agents',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTargetCompleteness: 'truncated',
+  }),
+};
 
 /** One screen with a question under its box, and the same one without the question's row. */
 export const QUESTION_FRAME: string = frameOf({ screen: RED_NEUTRAL, form: '(y/n)' });

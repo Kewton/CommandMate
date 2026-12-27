@@ -188,9 +188,13 @@ function locateComposer({ raw, contentLines }: LiveRegionRows): LiveRegionHit | 
   return locateWithOldRows(raw, contentLines, null);
 }
 
+/** The token codex folds a pasted text into, at the head of a row. */
+const CODEX_PASTE_TOKEN_HEAD = /^\s*\[Pasted Content \d+ chars?\]/;
+
 const FOOTER_ROW_TESTS: CodexFooterRowTests = {
   isStatusBar: isCodexStatusBar,
   endsInYesNo: text => matchYesNoSpellings(text).length > 0,
+  startsWithPaste: text => CODEX_PASTE_TOKEN_HEAD.test(text),
 };
 
 /**

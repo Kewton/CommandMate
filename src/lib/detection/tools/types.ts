@@ -122,8 +122,9 @@ export interface LiveRegionFooter {
   /** Index into `contentLines` of the last row that is the box's or its footer's. */
   readonly endRow: number;
   /**
-   * Whether the footer is proved to end there. When it is not, a row below may
-   * still be the tool's own, so it is no evidence that something is asked.
+   * Whether the tool judged, from the colours and the shape of the rows, that the
+   * footer ends there. When it did not, a row below may still be the tool's own, so
+   * it is no evidence that something is asked.
    */
   readonly decided: boolean;
 }

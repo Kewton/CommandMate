@@ -50,8 +50,11 @@ import { capturePane } from '@/lib/tmux/tmux';
 import { defineTableTest, type AxisSpec } from '@tests/helpers/table-test';
 import { walkTree } from '@tests/helpers/tolerant-walk';
 import {
+  CARRYING_NEUTRAL,
+  CARRYING_SCREENS,
   CONTROL_NEUTRAL,
   CONTROL_SCREENS,
+  expectedHanded,
   expectedReadings,
   FORM_NAMES,
   frameOf,
@@ -60,9 +63,12 @@ import {
   QUESTION_FRAME_WITHOUT_IT,
   RED_NEUTRAL,
   RED_SCREENS,
+  SAME_AS_CARRYING_NEUTRAL,
   SAME_AS_CONTROL_NEUTRAL,
   SAME_AS_RED_NEUTRAL,
+  WRITTEN_OUT,
   type Answer,
+  type Handed,
   type Observed,
 } from './codex-yes-no-below-box-4933.oracle';
 
@@ -118,6 +124,41 @@ defineTableTest<Observed>({
   },
   oracle: expectedReadings,
   run: observe,
+});
+
+/** The whole prompt of each reading: published or not, nothing left out. */
+function observeHanded(row: Record<string, unknown>): Handed {
+  const raw = frameOf(row);
+  const { promptCheck, refusal } = assessPromptAnswerability('codex', raw);
+  const whole = (prompt: object | undefined): Record<string, unknown> | null => (prompt ? { ...prompt } : null);
+  return {
+    status: whole(detectSessionStatus(raw, 'codex').promptDetection.promptData),
+    answer: whole(promptCheck.promptData),
+    history: whole(detectPromptWithOptions(raw, 'codex').promptData),
+    refusal,
+  };
+}
+
+defineTableTest<Handed>({
+  name: 'Issue #4933: codex, everything a question carries with a name ending in a yes/no above it',
+  axes: {
+    screen: {
+      values: CARRYING_SCREENS,
+      neutral: CARRYING_NEUTRAL,
+      label: (value) => `[先に赤] ${String(value)}`,
+      alike: SAME_AS_CARRYING_NEUTRAL,
+    },
+    form: FORM_AXIS,
+  },
+  oracle: expectedHanded,
+  run: observeHanded,
+});
+
+describe('Issue #4933: one of those screens with what it carries written out', () => {
+  it('[先に赤] every reading carries it, and so does the oracle', () => {
+    expect(observeHanded(WRITTEN_OUT.row)).toEqual(WRITTEN_OUT.expected);
+    expect(expectedHanded(WRITTEN_OUT.row)).toEqual(WRITTEN_OUT.expected);
+  });
 });
 
 describe('Issue #4933: the pane is read again right before a send types', () => {
