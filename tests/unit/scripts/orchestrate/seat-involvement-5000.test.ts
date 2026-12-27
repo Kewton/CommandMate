@@ -6,8 +6,7 @@
  * real record is read. What cannot be read is a wrapper around `deps.fs`: no permission is changed and no
  * FIFO is made. Only B27 starts the product as a child, with an empty home.
  *
- * Every row carries one mark: `[先に赤]` calls the product and is red until it exists, by the value it
- * observes and not by a failed import; `[対照]` checks the test's own tools and is green from the start.
+ * A row marked `[対照]` checks the test's own tools; every other row calls the product, or reads its text.
  *
  * What the lines for people are held to here, beside the words the specification gives:
  *   - the number of files with only one of the two is `席だけ n` and `番号だけ n`;
@@ -19,13 +18,14 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { walkTree } from '@tests/helpers/tolerant-walk';
 import { CLI_TOOL_IDS } from '@/lib/cli-tools/types';
+import { TOOLS, main as productMain } from '../../../../scripts/orchestrate/seat-involvement.mjs';
 import {
   type Counts,
   type Kind,
@@ -179,10 +179,6 @@ function fifoFs(place: string, opened: string[]): typeof fs {
 // ---------------------------------------------------------------------------
 
 type Main = (argv: string[], deps: Record<string, unknown>) => number | Promise<number>;
-interface Product {
-  main: Main;
-  TOOLS: readonly string[];
-}
 
 interface Pair {
   seatLine: number;
@@ -217,57 +213,28 @@ interface Report {
   notSearched: { folders: number; otherFiles: number; otherEntries: string[] };
 }
 
-/** What stands for the JSON when there is none: every value differs from every expectation. */
-const NO_REPORT: Report = {
-  exit: null,
-  seat: '(no report)',
-  issue: '(no report)',
-  also: ['(no report)'],
-  records: '(no report)',
-  dirs: ['(no report)'],
-  runs: -1,
-  files: -1,
-  seatFiles: -1,
-  seatOnlyFiles: -1,
-  issueFiles: -1,
-  issueOnlyFiles: -1,
-  counts: { line: -1, name: -1, weak: -1 },
-  hits: [],
-  unreadable: [],
-  damaged: ['(no report)'],
-  notSearched: { folders: -1, otherFiles: -1, otherEntries: ['(no report)'] },
-};
-
-async function loadProduct(): Promise<Product | null> {
-  if (!fs.existsSync(PRODUCT)) return null;
-  return (await import(/* @vite-ignore */ pathToFileURL(PRODUCT).href)) as Product;
-}
-
 interface Deps {
   fs?: typeof fs;
   cwd?: string;
   stdout?: (line: string) => void;
 }
 interface Answer {
-  missing: boolean;
-  code: number | null;
+  code: number;
   /** The lines of stdout, and of stderr. */
   out: string[];
   err: string[];
 }
 
 async function call(argv: string[], deps: Deps = {}): Promise<Answer> {
-  const product = await loadProduct();
   const out: string[] = [];
   const err: string[] = [];
-  if (product === null) return { missing: true, code: null, out, err };
-  const code = await product.main(argv, {
+  const code = await (productMain as Main)(argv, {
     cwd: deps.cwd ?? path.parse(REPO_ROOT).root,
     fs: deps.fs ?? fs,
     stdout: deps.stdout ?? ((line: string) => out.push(line)),
     stderr: (line: string) => err.push(line),
   });
-  return { missing: false, code, out, err };
+  return { code, out, err };
 }
 
 interface Given {
@@ -286,8 +253,7 @@ function request(records: string, given: Given = {}): string[] {
 }
 
 interface Search {
-  missing: boolean;
-  code: number | null;
+  code: number;
   json: Report;
   /** The lines for people. */
   people: string[];
@@ -297,11 +263,10 @@ interface Search {
 async function search(records: string, given: Given = {}, deps: Deps = {}): Promise<Search> {
   const argv = request(records, given);
   const asJson = await call([...argv, '--json'], deps);
-  if (asJson.missing) return { missing: true, code: null, json: NO_REPORT, people: [] };
   const forPeople = await call(argv, deps);
   expect(forPeople.code, 'the exit is the same with and without --json').toBe(asJson.code);
   const json = JSON.parse(asJson.out.join('\n')) as Report;
-  return { missing: false, code: asJson.code, json, people: forPeople.out };
+  return { code: asJson.code, json, people: forPeople.out };
 }
 
 const seen = ({ code, json }: Search) => ({ exit: code, counts: json.counts, hits: json.hits });
@@ -351,7 +316,6 @@ async function observe(row: Record<string, unknown>): Promise<SeatInvolvementObs
     ...(row.other === 'unreadable' ? { [BLOCKED_NOTE]: 'claude-5 #5002\n' } : {}),
   });
   const result = await search(records, {}, { fs: blockedFs(path.join(records, BLOCKED_NOTE)) });
-  if (result.missing) return { missing: true };
   return {
     missing: false,
     exit: result.code,
@@ -368,7 +332,7 @@ async function observe(row: Record<string, unknown>): Promise<SeatInvolvementObs
 }
 
 defineTableTest<SeatInvolvementObservation>({
-  name: '[先に赤] table A: the text of the seat x the place of the number x another file (#5000)',
+  name: 'table A: the text of the seat x the place of the number x another file (#5000)',
   axes: {
     seat: {
       values: ['claude-5', 'claude5', 'claude 5', 'Claude 5', 'claude-4・5', 'claude-50', 'claude-15', 'none'],
@@ -401,7 +365,7 @@ describe('the kinds of a hit (#5000)', () => {
     { title: 'with the number too: line', first: '# #5002 の照らし — claude-45', kind: 'line', issueLines: [1] },
     { title: 'without the number: name', first: '# 照らし — claude-45', kind: 'name', issueLines: [] },
   ] satisfies { title: string; first: string; kind: Kind; issueLines: number[] }[])(
-    '[先に赤] B1 the number is in the file name and the seat on the first line, $title',
+    'B1 the number is in the file name and the seat on the first line, $title',
     async ({ first, kind, issueLines }) => {
       const name = `${RUN}/check-spec-5002-p1.md`;
       const records = makeRecords({ [name]: lines(first, '', '結論: 進めてよい') });
@@ -413,7 +377,7 @@ describe('the kinds of a hit (#5000)', () => {
     }
   );
 
-  it('[先に赤] B1b the paper of the cause is weak and the index beside it is line: both come out of bug-rca', async () => {
+  it('B1b the paper of the cause is weak and the index beside it is line: both come out of bug-rca', async () => {
     const records = makeRecords({
       'bug-rca/index.md': lines('# 塊の一覧', '| k19 | #5002 | claude-48 |'),
       'bug-rca/k19-wait.md': lines('# 待ちの塊', '根: #5002', '書いた人: claude-48'),
@@ -439,7 +403,7 @@ describe('the kinds of a hit (#5000)', () => {
   it.each([
     { title: 'the seat in the file name, the number in the text', name: 'return-claude-45.md', text: '#5002 の返し\n', issueLines: [1] },
     { title: 'both in the file name of an empty file', name: 'return-claude-45-5002.md', text: '', issueLines: [] },
-  ])('[先に赤] B2 $title: name', async ({ name, text, issueLines }) => {
+  ])('B2 $title: name', async ({ name, text, issueLines }) => {
     const records = makeRecords({ [`${RUN}/${name}`]: text });
     const file = path.join(records, RUN, name);
     expect(seen(await search(records, { seat: 'claude-45' }))).toEqual({
@@ -449,7 +413,7 @@ describe('the kinds of a hit (#5000)', () => {
     });
   });
 
-  it('[先に赤] B3 a file with both the line form and the weak form is one hit: line', async () => {
+  it('B3 a file with both the line form and the weak form is one hit: line', async () => {
     const records = makeRecords({ [NOTE]: lines('claude-5 に頼む', '#5002', '本文', 'claude-5 の #5002') });
     expect(seen(await search(records))).toEqual({
       exit: 65,
@@ -473,7 +437,7 @@ describe('the kinds of a hit (#5000)', () => {
       first: 'line 1・name 0・weak 2',
       onlyWeak: false,
     },
-  ])('[先に赤] B4 $title, and the first line has the three numbers', async ({ files, first, onlyWeak }) => {
+  ])('B4 $title, and the first line has the three numbers', async ({ files, first, onlyWeak }) => {
     const result = await search(makeRecords(files));
     expect({
       exit: result.code,
@@ -481,6 +445,31 @@ describe('the kinds of a hit (#5000)', () => {
       onlyWeakFirst: firstLine(result).includes(ONLY_WEAK),
       onlyWeakAnywhere: shows(result, ONLY_WEAK),
     }).toEqual({ exit: 65, numbers: true, onlyWeakFirst: onlyWeak, onlyWeakAnywhere: onlyWeak });
+  });
+});
+
+describe('weak pairs that are as near as each other (#5000)', () => {
+  it.each([
+    {
+      title: 'a number above and one below the seat: the one above',
+      text: ['#5002', '本文', 'claude-5', '本文', '#5002'],
+      pairs: [{ seatLine: 3, issueLine: 1, distance: 2 }],
+    },
+    {
+      title: 'two lines of the seat around one number: the upper line of the seat first',
+      text: ['本文', '本文', 'claude-5', '本文', '本文', '#5002', '本文', '本文', 'claude-5'],
+      pairs: [
+        { seatLine: 3, issueLine: 6, distance: 3 },
+        { seatLine: 9, issueLine: 6, distance: 3 },
+      ],
+    },
+  ])('B35 $title', async ({ text, pairs }) => {
+    const result = await search(makeRecords({ [NOTE]: lines(...text) }));
+    expect({ exit: result.code, counts: result.json.counts, pairs: result.json.hits.map((hit) => hit.pairs) }).toEqual({
+      exit: 65,
+      counts: COUNTS.weak,
+      pairs: [pairs],
+    });
   });
 });
 
@@ -499,7 +488,7 @@ describe('how a seat and a number are written (#5000)', () => {
     { text: 'claude-4・5・6', seat: 'claude-6', found: true },
     { text: 'claude-4・50', seat: 'claude-5', found: false },
     { text: 'claude-3、12-27', seat: 'claude-12', found: false },
-  ])('[先に赤] B5 seats in a row, `$text` for $seat: found $found', async ({ text, seat, found }) => {
+  ])('B5 seats in a row, `$text` for $seat: found $found', async ({ text, seat, found }) => {
     await expectOnOneLine(`${text} が #5002 を見た`, { seat }, found);
   });
 
@@ -510,7 +499,7 @@ describe('how a seat and a number are written (#5000)', () => {
     { text: 'claude_5', found: false },
     { text: 'claude-opus', found: false },
     { text: 'claude に頼む', found: true },
-  ])('[先に赤] B6 the seat without a number, `claude` in `$text`: found $found', async ({ text, found }) => {
+  ])('B6 the seat without a number, `claude` in `$text`: found $found', async ({ text, found }) => {
     await expectOnOneLine(`${text} #5002`, { seat: 'claude' }, found);
   });
 
@@ -518,7 +507,7 @@ describe('how a seat and a number are written (#5000)', () => {
     { seat: 'codex', text: 'codex-2', found: false },
     { seat: 'codex', text: 'codex の返し', found: true },
     { seat: 'opencode', text: 'opencode-v2', found: false },
-  ])('[先に赤] B7 `$seat` in the text `$text`: found $found', async ({ seat, text, found }) => {
+  ])('B7 `$seat` in the text `$text`: found $found', async ({ seat, text, found }) => {
     await expectOnOneLine(`${text} #5002`, { seat }, found);
   });
 
@@ -527,7 +516,7 @@ describe('how a seat and a number are written (#5000)', () => {
     { seat: 'codex', name: 'codex-review-5002.md', found: true },
     { seat: 'codex', name: 'codex-2-5002.md', found: false },
     { seat: 'opencode', name: 'opencode-v2-5002.md', found: false },
-  ])('[先に赤] B7 `$seat` in the file name `$name`: found $found', async ({ seat, name, found }) => {
+  ])('B7 `$seat` in the file name `$name`: found $found', async ({ seat, name, found }) => {
     const records = makeRecords({ [`${RUN}/${name}`]: '本文\n' });
     const file = path.join(records, RUN, name);
     const hit = { file, kind: 'name', seatAs: [seat], seatLines: [], issueLines: [], pairs: [] };
@@ -541,26 +530,26 @@ describe('how a seat and a number are written (#5000)', () => {
     { text: 'L10', found: false },
     { text: 'XL1', found: false },
     { text: 'l1', found: false },
-  ])('[先に赤] B8 another name of the seat, `--also L1` in `$text`: found $found', async ({ text, found }) => {
+  ])('B8 another name of the seat, `--also L1` in `$text`: found $found', async ({ text, found }) => {
     await expectOnOneLine(`${text} が #5002 を見た`, { also: ['L1'] }, found, 'L1');
   });
 
   it.each<{ title: string; also: string[]; says: boolean }>([
     { title: 'none was given', also: [], says: true },
     { title: 'one was given', also: ['L1'], says: false },
-  ])('[先に赤] B9 whether other names were added is told: $title', async ({ also, says }) => {
+  ])('B9 whether other names were added is told: $title', async ({ also, says }) => {
     const result = await search(makeRecords(), { also });
     expect({ exit: result.code, also: result.json.also, says: shows(result, '足していない') }).toEqual({ exit: 0, also, says });
   });
 
   it.each(['5002-p1b', 'issue-5002', 'run-5002.jsonl', '#5002'])(
-    '[先に赤] B10 the number written as `%s` in the text is found',
+    'B10 the number written as `%s` in the text is found',
     async (text) => {
       await expectOnOneLine(`claude-5 ${text}`, {}, true);
     }
   );
 
-  it('[先に赤] B10 a .jsonl file is read, and the number in its name is found', async () => {
+  it('B10 a .jsonl file is read, and the number in its name is found', async () => {
     const name = `${RUN}/run-5002.jsonl`;
     const records = makeRecords({ [name]: '{"seat":"claude-5"}\n' });
     expect(seen(await search(records))).toEqual({
@@ -570,12 +559,16 @@ describe('how a seat and a number are written (#5000)', () => {
     });
   });
 
+  it('B39 seats in a row written from the last to the first, `claude-48〜44` for claude-46: found', async () => {
+    await expectOnOneLine('claude-48〜44 が #5002 を見た', { seat: 'claude-46' }, true);
+  });
+
   it.each([
     { text: 'xclaude-5 #5002', seat: SEAT, found: false },
     { text: 'claude-5a #5002', seat: SEAT, found: false },
     { text: 'claude_5 #5002', seat: SEAT, found: true },
     { text: 'claude-4・5002', seat: 'claude-50', found: false },
-  ])('[先に赤] B32 the edges of a seat, $seat in `$text`: found $found', async ({ text, seat, found }) => {
+  ])('B32 the edges of a seat, $seat in `$text`: found $found', async ({ text, seat, found }) => {
     await expectOnOneLine(text, { seat }, found);
   });
 });
@@ -588,7 +581,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
   it.each([
     { title: 'is not there', asFile: false },
     { title: 'is a file', asFile: true },
-  ])('[先に赤] B11 the folder of the records $title: 61, with its place', async ({ asFile }) => {
+  ])('B11 the folder of the records $title: 61, with its place', async ({ asFile }) => {
     const records = path.join(mkTemp(), 'records');
     if (asFile) fs.writeFileSync(records, 'claude-5 #5002\n');
     const result = await search(records);
@@ -603,7 +596,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     { title: 'runs', gone: 'runs', kept: 'bug-rca/index.md', dir: [] },
     { title: 'bug-rca', gone: 'bug-rca', kept: NOTE, dir: [] },
     { title: 'the folder of --dir', gone: 'more', kept: NOTE, dir: ['more'] },
-  ])('[先に赤] B11 $title is not there: 61, with its place, and the rest is searched', async ({ gone, kept, dir }) => {
+  ])('B11 $title is not there: 61, with its place, and the rest is searched', async ({ gone, kept, dir }) => {
     const records = makeRecords({ [kept]: 'claude-5 #5002\n' });
     fs.rmSync(path.join(records, gone), { recursive: true, force: true });
     const place = path.join(records, gone);
@@ -616,7 +609,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     });
   });
 
-  it('[先に赤] B12 there is a run and no file to read: 61, and something is named as not read', async () => {
+  it('B12 there is a run and no file to read: 61, and something is named as not read', async () => {
     const records = makeRecords();
     fs.rmSync(path.join(records, RUN, 'plain.md'));
     const result = await search(records);
@@ -628,7 +621,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     });
   });
 
-  it('[先に赤] B12 there is no run, and one file in bug-rca: 61, and the folder of the runs is named', async () => {
+  it('B12 there is no run, and one file in bug-rca: 61, and the folder of the runs is named', async () => {
     const records = makeRecords({ 'bug-rca/index.md': '塊の一覧\n' });
     fs.rmSync(path.join(records, RUN), { recursive: true });
     const result = await search(records);
@@ -645,7 +638,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     { title: 'the folder of a run is denied', blocked: 'runs/2026-11-30', code: 'EACCES' },
     { title: 'a file is gone after it was listed', blocked: `${RUN}/a.md`, code: 'ENOENT' },
   ] satisfies { title: string; blocked: string; code: 'EACCES' | 'ENOENT' }[])(
-    '[先に赤] B13 $title: 61, with its place, and the rest is read',
+    'B13 $title: 61, with its place, and the rest is read',
     async ({ blocked, code }) => {
       const records = makeRecords({
         [blocked.endsWith('.md') ? blocked : `${blocked}/a.md`]: '本文\n',
@@ -663,7 +656,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     }
   );
 
-  it('[先に赤] B14 hits and a file that cannot be read: 61, and every hit comes out with its line', async () => {
+  it('B14 hits and a file that cannot be read: 61, and every hit comes out with its line', async () => {
     const records = makeRecords({
       [`${RUN}/a-blocked.md`]: '本文\n',
       [`${RUN}/strong.md`]: 'ひとつ目 claude-5 #5002\n',
@@ -694,7 +687,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     expect(firstLine(result)).toContain('読めない');
   });
 
-  it('[先に赤] B15 a file with NUL in it, as UTF-16 has: 61, with its place', async () => {
+  it('B15 a file with NUL in it, as UTF-16 has: 61, with its place', async () => {
     const records = makeRecords({ [NOTE]: Buffer.from('claude-5 #5002\n', 'utf16le') });
     const result = await search(records);
     expect({ ...seen(result), unreadable: pathsOf(result) }).toEqual({
@@ -710,7 +703,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     { title: 'there is a hit', text: 'claude-5 #5002\n', also: [], exit: 65, counts: COUNTS.line },
     { title: 'another name is not only letters and digits', text: '本文\n', also: ['審判'], exit: 61, counts: COUNTS.none },
     { title: 'another name is only letters and digits', text: '本文\n', also: ['L1'], exit: 0, counts: COUNTS.none },
-  ])('[先に赤] B16 a file with damaged UTF-8, $title: $exit, and the file is named', async ({ text, also, exit, counts }) => {
+  ])('B16 a file with damaged UTF-8, $title: $exit, and the file is named', async ({ text, also, exit, counts }) => {
     const records = makeRecords({ [NOTE]: damaged(text) });
     const file = path.join(records, NOTE);
     const result = await search(records, { also });
@@ -722,7 +715,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     });
   });
 
-  it('[先に赤] B17 a link to a regular file in the same folder is read', async () => {
+  it('B17 a link to a regular file in the same folder is read', async () => {
     const records = makeRecords({ [`${RUN}/real.md`]: 'claude-5 #5002\n' });
     const at = (name: string): string => path.join(records, RUN, name);
     fs.symlinkSync(at('real.md'), at('link.md'));
@@ -744,7 +737,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     { title: 'a file in another run', target: '../2026-12-02/other.txt' },
     { title: 'nothing', target: 'nowhere.md' },
     { title: 'itself', target: 'link.md' },
-  ])('[先に赤] B17 a link to $title: 61, with its place, and it is not read', async ({ target }) => {
+  ])('B17 a link to $title: 61, with its place, and it is not read', async ({ target }) => {
     const records = makeRecords({ [`${LATER_RUN}/other.txt`]: 'claude-5 #5002\n' });
     fs.writeFileSync(path.join(path.dirname(records), 'outside.md'), 'claude-5 #5002\n');
     const link = path.join(records, RUN, 'link.md');
@@ -758,7 +751,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     });
   });
 
-  it('[先に赤] B17 the folder of a run is itself a link, to another run: 61, with its place', async () => {
+  it('B17 the folder of a run is itself a link, to another run: 61, with its place', async () => {
     const records = makeRecords();
     const link = path.join(records, LATER_RUN);
     fs.symlinkSync(path.join(records, RUN), link);
@@ -770,7 +763,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     });
   });
 
-  it('[先に赤] B34 a folder with the name of a record: 61, with its place, and it is not opened', async () => {
+  it('B34 a folder with the name of a record: 61, with its place, and it is not opened', async () => {
     const records = makeRecords();
     const place = path.join(records, RUN, 'folder.md');
     fs.mkdirSync(place);
@@ -779,7 +772,7 @@ describe('what cannot be read is never read as not found (#5000)', () => {
     expect({ exit: result.code, unreadable: pathsOf(result), opened }).toEqual({ exit: 61, unreadable: [place], opened: [] });
   });
 
-  it('[先に赤] B34 a FIFO with the name of a record: 61, with its place, and it is not opened', async () => {
+  it('B34 a FIFO with the name of a record: 61, with its place, and it is not opened', async () => {
     const records = makeRecords({ [`${RUN}/pipe.md`]: 'claude-5 #5002\n' });
     const place = path.join(records, RUN, 'pipe.md');
     const opened: string[] = [];
@@ -803,7 +796,7 @@ describe('where it looks (#5000)', () => {
     'queue.md': 'claude-5 #5002\n',
   };
 
-  it('[先に赤] B18 folders below, other extensions and the rest of the records are not searched, and are named', async () => {
+  it('B18 folders below, other extensions and the rest of the records are not searched, and are named', async () => {
     const result = await search(makeRecords(HIDDEN_HITS));
     const { folders, otherFiles, otherEntries } = result.json.notSearched;
     expect({ ...seen(result), folders, otherFiles, otherEntries: [...otherEntries].sort() }).toEqual({
@@ -818,7 +811,7 @@ describe('where it looks (#5000)', () => {
     expect(wanted.filter((text) => !shows(result, text))).toEqual([]);
   });
 
-  it('[先に赤] B19 a folder given with --dir is searched too', async () => {
+  it('B19 a folder given with --dir is searched too', async () => {
     const records = makeRecords(HIDDEN_HITS);
     const dir = path.join(records, RUN, 'sub');
     const result = await search(records, { dir: [dir] });
@@ -830,7 +823,7 @@ describe('where it looks (#5000)', () => {
     });
   });
 
-  it('[先に赤] B29 a relative place of the records is taken from where it is run, and shown as an absolute one', async () => {
+  it('B29 a relative place of the records is taken from where it is run, and shown as an absolute one', async () => {
     const records = makeRecords({ [NOTE]: 'claude-5 #5002\n' });
     const result = await search('records', {}, { cwd: path.dirname(records) });
     expect({ exit: result.code, records: result.json.records, files: result.json.hits.map((hit) => hit.file), shown: shows(result, records) }).toEqual({
@@ -841,10 +834,49 @@ describe('where it looks (#5000)', () => {
     });
   });
 
+  it('B36 people are told by which name a file was hit, and how much was not searched', async () => {
+    const records = makeRecords({ ...HIDDEN_HITS, [NOTE]: 'L1 が #5002 を見た\n' });
+    const result = await search(records, { also: ['L1'] });
+    const hitLine = result.people.find((line) => line.includes(path.join(records, NOTE))) ?? '(no such line)';
+    expect({
+      exit: result.code,
+      hitBy: hitLine.includes('当たった呼び名: L1'),
+      folders: shows(result, '下のフォルダー 2'),
+      otherFiles: shows(result, 'ほかの拡張子 3'),
+    }).toEqual({ exit: 65, hitBy: true, folders: true, otherFiles: true });
+  });
+
+  it('B37 a relative place of --dir is taken from where it is run, and shown as an absolute one', async () => {
+    const records = makeRecords();
+    const root = path.dirname(records);
+    write(root, { 'more/deep.md': 'claude-5 #5002\n' });
+    const dir = path.join(root, 'more');
+    const result = await search(records, { dir: ['more'] }, { cwd: root });
+    expect({ exit: result.code, dirs: result.json.dirs, files: result.json.hits.map((hit) => hit.file), shown: shows(result, dir) }).toEqual({
+      exit: 65,
+      dirs: [dir],
+      files: [path.join(dir, 'deep.md')],
+      shown: true,
+    });
+  });
+
+  it('B38 --dir names a run that is searched anyway: each file is read and hit once', async () => {
+    const records = makeRecords({ [NOTE]: 'claude-5 #5002\n' });
+    const result = await search(records, { dir: [path.join(records, RUN)] });
+    expect({ ...seenWithFiles(result), files: result.json.files }).toEqual({
+      exit: 65,
+      counts: COUNTS.line,
+      hits: [{ file: path.join(records, NOTE), kind: 'line', seatAs: [SEAT], seatLines: [1], issueLines: [1], pairs: [] }],
+      seatFiles: 1,
+      issueFiles: 1,
+      files: 2,
+    });
+  });
+
   it.each([
     { title: 'the first by name', withHit: RUN, without: LATER_RUN },
     { title: 'the last by name', withHit: LATER_RUN, without: RUN },
-  ])('[先に赤] B33 of two runs only $title has the seat and the number: 65', async ({ withHit, without }) => {
+  ])('B33 of two runs only $title has the seat and the number: 65', async ({ withHit, without }) => {
     const records = makeRecords({ [`${withHit}/hit.md`]: 'claude-5 #5002\n', [`${without}/other.md`]: '本文\n' });
     const result = await search(records);
     expect({ exit: result.code, runs: result.json.runs, files: result.json.hits.map((hit) => hit.file) }).toEqual({
@@ -856,7 +888,7 @@ describe('where it looks (#5000)', () => {
 });
 
 describe('what it says (#5000)', () => {
-  it('[先に赤] B20 nothing is found: it says not found in the records, and never that the seat is not involved', async () => {
+  it('B20 nothing is found: it says not found in the records, and never that the seat is not involved', async () => {
     const result = await search(makeRecords());
     const all = [...result.people, JSON.stringify(result.json)].join('\n');
     expect({
@@ -870,7 +902,7 @@ describe('what it says (#5000)', () => {
     { exit: 0, text: '本文\n', blocked: false },
     { exit: 65, text: 'claude-5 #5002\n', blocked: false },
     { exit: 61, text: '本文\n', blocked: true },
-  ])('[先に赤] B21 the last line at $exit is what the records cannot show', async ({ exit, text, blocked }) => {
+  ])('B21 the last line at $exit is what the records cannot show', async ({ exit, text, blocked }) => {
     const records = makeRecords({ [NOTE]: text });
     const result = await search(records, {}, blocked ? { fs: blockedFs(path.join(records, NOTE)) } : {});
     expect({ exit: result.code, last: result.people[result.people.length - 1] }).toEqual({ exit, last: LAST_LINE });
@@ -881,7 +913,7 @@ describe('what it says (#5000)', () => {
     ...new Set([...people.join('\n').matchAll(new RegExp(`${mark}(\\d+)`, 'g'))].map((found) => Number(found[1]))),
   ];
 
-  it('[先に赤] B22 weak: the three nearest pairs with their distances, the rest counted, all in the JSON', async () => {
+  it('B22 weak: the three nearest pairs with their distances, the rest counted, all in the JSON', async () => {
     const seatRows = [1, 2, 3, 4, 5, 6, 7, 20, 30, 40];
     const issueRows = [23, 31, 42];
     const text = Array.from({ length: 45 }, (_, index) => {
@@ -924,7 +956,7 @@ describe('what it says (#5000)', () => {
     }).toEqual({ seats: [30, 40, 20], issues: [31, 42, 23], distances: [1, 2, 3], rest: true });
   });
 
-  it('[先に赤] B22 name: the first three lines, the rest counted, all in the JSON', async () => {
+  it('B22 name: the first three lines, the rest counted, all in the JSON', async () => {
     const rows = [1, 2, 3, 4, 5].map((row) => `seat-row-${row} claude-5`);
     const result = await search(makeRecords({ [NUMBERED_NOTE]: lines(...rows) }));
     expect({
@@ -935,7 +967,7 @@ describe('what it says (#5000)', () => {
     }).toEqual({ kinds: ['name'], seatLines: [[1, 2, 3, 4, 5]], shown: [1, 2, 3], rest: true });
   });
 
-  it('[先に赤] B22 line: the first three lines that have both, the rest counted, all in the JSON', async () => {
+  it('B22 line: the first three lines that have both, the rest counted, all in the JSON', async () => {
     const rows = [2, 3, 4, 5, 6, 7].map((row) => `both-row-${row} claude-5 #5002`);
     const result = await search(makeRecords({ [NOTE]: lines('seat-row-1 claude-5', ...rows) }));
     expect({
@@ -955,7 +987,7 @@ describe('what it says (#5000)', () => {
     });
   });
 
-  it('[先に赤] B23 a line of ten thousand characters: at most 160 of them are shown, with the seat and the number', async () => {
+  it('B23 a line of ten thousand characters: at most 160 of them are shown, with the seat and the number', async () => {
     const result = await search(makeRecords({ [NOTE]: `${'あ'.repeat(5000)}claude-5 に #5002${'い'.repeat(5000)}\n` }));
     const excerpts = result.people.flatMap((line) => line.match(/あ*claude-5 に #5002い*/g) ?? []);
     expect({
@@ -966,7 +998,7 @@ describe('what it says (#5000)', () => {
     }).toEqual({ exit: 65, excerpts: 1, within: true, longest: true });
   });
 
-  it('[先に赤] B23 a line with control characters: none is shown, and there are as many lines as without them', async () => {
+  it('B23 a line with control characters: none is shown, and there are as many lines as without them', async () => {
     const plain = await search(makeRecords({ [NOTE]: 'claude-5 に #5002 を頼む\n' }));
     const result = await search(makeRecords({ [NOTE]: 'claude-5 \u001b[31mに\u2028 #5002 \u202eを頼む\n' }));
     expect({
@@ -990,7 +1022,7 @@ describe('what it says (#5000)', () => {
     { title: 'no hit', files: {}, exit: 0, seatFiles: 2, issueFiles: 3 },
     { title: 'one hit', files: { [NOTE]: 'claude-5 #5002\n' }, exit: 65, seatFiles: 3, issueFiles: 4 },
   ])(
-    '[先に赤] B31 two files with only the seat and three with only the number, $title: the numbers of files are told',
+    'B31 two files with only the seat and three with only the number, $title: the numbers of files are told',
     async ({ files, exit, seatFiles, issueFiles }) => {
       const result = await search(makeRecords({ ...SEAT_ONLY, ...NUMBER_ONLY, ...files }));
       expect({
@@ -1015,7 +1047,7 @@ describe('what it says (#5000)', () => {
   it.each<{ title: string; files: Files; seatFiles: number; issueFiles: number; named: string[] }>([
     { title: 'the seat', files: NUMBER_ONLY, seatFiles: 0, issueFiles: 3, named: [SEAT] },
     { title: 'the number', files: SEAT_ONLY, seatFiles: 2, issueFiles: 0, named: [ISSUE] },
-  ])('[先に赤] B31 $title is in no file: 0, and it asks whether that one was mistyped', async ({ files, seatFiles, issueFiles, named }) => {
+  ])('B31 $title is in no file: 0, and it asks whether that one was mistyped', async ({ files, seatFiles, issueFiles, named }) => {
     const result = await search(makeRecords(files));
     const asking = result.people.filter((line) => line.includes(MISTYPED)).join('\n');
     expect({ exit: result.code, ...filesOf(result), named: [SEAT, ISSUE].filter((text) => asking.includes(text)) }).toEqual({
@@ -1051,13 +1083,14 @@ describe('the arguments (#5000)', () => {
     { title: '--seat claude45', argv: (records) => request(records, { seat: 'claude45' }) },
     { title: '--seat Claude-45', argv: (records) => request(records, { seat: 'Claude-45' }) },
     { title: '--seat claude-045', argv: (records) => request(records, { seat: 'claude-045' }) },
+    { title: '--seat claude-0', argv: (records) => request(records, { seat: 'claude-0' }) },
     { title: '--seat claude-100', argv: (records) => request(records, { seat: 'claude-100' }) },
     { title: 'an empty --also', argv: (records) => request(records, { also: [''] }) },
     { title: 'a control character in --also', argv: (records) => request(records, { also: ['L\u001b1'] }) },
     { title: 'a value that starts with -', argv: (records) => request(records, { also: ['-h'] }) },
     { title: 'a key without its value', argv: (records) => [...request(records), '--dir'] },
   ])(
-    '[先に赤] B24 $title: 2, the reason on stderr, and nothing is read',
+    'B24 $title: 2, the reason on stderr, and nothing is read',
     async ({ argv }) => {
       const read: string[] = [];
       const watched = wrappedFs((name, _args, real) => {
@@ -1074,13 +1107,12 @@ describe('the arguments (#5000)', () => {
     }
   );
 
-  it('[先に赤] B30 the tools it knows are those CommandMate has', async () => {
-    const tools = (await loadProduct())?.TOOLS ?? [];
-    expect([...tools].sort()).toEqual([...CLI_TOOL_IDS].sort());
+  it('B30 the tools it knows are those CommandMate has', () => {
+    expect([...TOOLS].sort()).toEqual([...CLI_TOOL_IDS].sort());
   });
 
   it.each([{ asJson: false }, { asJson: true }])(
-    '[先に赤] B28 the output fails, --json $asJson: 1, not the exit of the search',
+    'B28 the output fails, --json $asJson: 1, not the exit of the search',
     async ({ asJson }) => {
       const argv = request(makeRecords({ [NOTE]: 'claude-5 #5002\n' }));
       const stdout = (): void => {
@@ -1095,7 +1127,7 @@ describe('as a real child (#5000)', () => {
   it.each([
     { title: 'by its own path', linked: false },
     { title: 'through a symlink', linked: true },
-  ])('[先に赤] B27 started $title without arguments: 2 with its usage, not a silent 0', ({ linked }) => {
+  ])('B27 started $title without arguments: 2 with its usage, not a silent 0', ({ linked }) => {
     const home = mkTemp();
     const link = path.join(mkTemp(), 'linked.mjs');
     fs.symlinkSync(PRODUCT, link);
@@ -1153,7 +1185,7 @@ const FORBIDDEN = [
 const refused = (modules: string[]): string[] => modules.filter((name) => !name.startsWith('node:') || FORBIDDEN.includes(name));
 
 describe('it only reads (#5000)', () => {
-  it('[先に赤] B25 the entries, what is in them and their times are the same after a search', async () => {
+  it('B25 the entries, what is in them and their times are the same after a search', async () => {
     const records = makeRecords({ [NOTE]: 'claude-5 #5002\n', 'bug-rca/index.md': '#5002\n' });
     const root = path.dirname(records);
     const before = snapshot(root);
@@ -1179,8 +1211,8 @@ describe('it only reads (#5000)', () => {
     expect(snapshot(dir)).toHaveLength(touched.length + 1);
   });
 
-  it('[先に赤] B26 the script loads only modules of node, and none that starts or sends', () => {
-    const modules = fs.existsSync(PRODUCT) ? modulesOf(fs.readFileSync(PRODUCT, 'utf8')) : [];
+  it('B26 the script loads only modules of node, and none that starts or sends', () => {
+    const modules = modulesOf(fs.readFileSync(PRODUCT, 'utf8'));
     expect({ readsFiles: modules.includes('node:fs'), refused: refused(modules) }).toEqual({ readsFiles: true, refused: [] });
   });
 
