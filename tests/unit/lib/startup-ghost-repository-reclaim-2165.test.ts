@@ -31,6 +31,7 @@ import {
   getRepositoryByPath,
 } from '@/lib/db/db-repository';
 import type { Worktree } from '@/types/models';
+import { expectStartupFencesClean, installStartupFences, type StartupFences } from '@tests/helpers/startup-fence';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 
 const h = vi.hoisted(() => ({
@@ -73,6 +74,8 @@ vi.mock('@/lib/db/db-instance', () => ({
   getDbInstance: () => h.db.current,
   closeDbInstance: vi.fn(),
 }));
+// Issue #5002: the step before the listener; its own tests run the real one.
+vi.mock('@/lib/server/startup-db', () => ({ openStartupDatabase: async () => ({ ok: true }) }));
 
 /**
  * `reclaimGhostRepositories` stays REAL — it is the code under test. The
@@ -140,14 +143,15 @@ vi.mock('@/lib/timer-manager', async importOriginal => ({
   initTimerManager: vi.fn(),
   stopAllTimers: vi.fn(),
 }));
-vi.mock('@/lib/resource-cleanup', async importOriginal => ({
-  ...(await importOriginal<typeof import('@/lib/resource-cleanup')>()),
+// Replaced whole: the real one signals processes of this machine (Issue #5002).
+vi.mock('@/lib/resource-cleanup', () => ({
   initResourceCleanup: vi.fn(),
   stopResourceCleanup: vi.fn(),
 }));
 
 // ============================================================================
 
+let fences: StartupFences;
 let sandbox: string;
 let logSpy: { mock: { calls: unknown[][] }; mockRestore: () => void };
 
@@ -194,13 +198,24 @@ beforeAll(async () => {
   const db = new Database(':memory:');
   runMigrations(db);
   h.db.current = db;
-  await import('../../../server');
-  await new Promise(resolve => setImmediate(resolve));
-  expect(h.listenCallbacks).toHaveLength(1);
+  // Up before the import: the startup looks at its port on the way to the listener.
+  const bootFences = installStartupFences();
+  try {
+    await import('../../../server');
+    // The listener opens after the database step, which is awaited (Issue #5002).
+    for (let waited = 0; h.listenCallbacks.length === 0 && waited < 5000; waited += 5) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    expect(h.listenCallbacks).toHaveLength(1);
+    expectStartupFencesClean(bootFences);
+  } finally {
+    bootFences.restore();
+  }
   db.close();
 });
 
 beforeEach(() => {
+  fences = installStartupFences();
   const db = new Database(':memory:');
   runMigrations(db);
   h.db.current = db;
@@ -214,9 +229,14 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  logSpy.mockRestore();
-  h.db.current?.close();
-  removeTempDir(sandbox);
+  try {
+    expectStartupFencesClean(fences);
+  } finally {
+    logSpy.mockRestore();
+    h.db.current?.close();
+    removeTempDir(sandbox);
+    fences.restore();
+  }
 });
 
 describe('startup reclaims the ghost rows (Issue #2165)', () => {

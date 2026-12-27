@@ -45,6 +45,11 @@
  * - `src/cli/utils/server-ready.ts` (`net.connect`, a TCP connect with no
  *   payload): the tests that reach it unmocked (`daemon-process-group-3087`)
  *   use a free port; the others mock `server-ready` or `DaemonManager`.
+ * - `src/lib/server/startup-db.ts` (`net.Socket#connect`, a TCP connect with no
+ *   payload): `server.ts` looks at its own port with it before it opens the
+ *   database (Issue #5002). A test that runs `server.ts`'s startup puts up
+ *   `startup-fence.ts`, which refuses such a connect to a fenced port and
+ *   records it.
  * - The hook relay (`scripts/hooks/cmate-agent-event.sh`) runs `curl`;
  *   `tests/setup.ts` covers it through `CM_HOST`.
  *

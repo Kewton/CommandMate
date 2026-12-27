@@ -297,6 +297,8 @@ WorkingDirectory=/path/to/CommandMate
 Environment=NODE_ENV=production
 ExecStart=/usr/bin/npm start
 Restart=on-failure
+# Meant to stop restarts after a failure that starting again does not fix (exit code 78). Not tested with CommandMate on a real machine
+# RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target
@@ -309,6 +311,8 @@ sudo systemctl enable commandmate
 sudo systemctl start commandmate
 sudo systemctl status commandmate
 ```
+
+On a failure that starting again does not fix (it cannot use its database, a setting is wrong, and so on), the server ends with exit code 78 without opening its port ([how to read the log](./user-guide/troubleshooting.md#server-ends-because-it-cannot-use-its-database)). The settings meant to keep it from being restarted over and over in that case are `RestartPreventExitStatus=78` under `[Service]` for systemd, and `--stop-exit-codes 78` on `pm2 start` (before the `--`) for PM2. Both have not been tested with CommandMate on a real machine. A certificate file (`CM_HTTPS_CERT`, `CM_HTTPS_KEY`) that is missing, unreadable or too large ends the server with exit code 2, which these settings do not stop.
 
 ## Security
 
@@ -429,6 +433,8 @@ fi
 ```
 
 ### Database Errors
+
+Before you reset it, look for the reason in the server log first ([Server ends because it cannot use its database?](./user-guide/troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
 
 ```bash
 # Reset the database

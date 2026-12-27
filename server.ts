@@ -252,7 +252,7 @@ async function resolveWorktreeAliasRedirect(url: string): Promise<WorktreeRedire
 // All WebSocket upgrades are handled by ws-server.ts (our own upgrade listener).
 (app as unknown as { setupWebSocketHandler?: () => void }).setupWebSocketHandler = () => {};
 
-app.prepare().then(() => {
+app.prepare().then(async () => {
   // Request handler for both HTTP and HTTPS.
   //
   // Issue #2489: a factory rather than a single handler, because the ONE thing a
@@ -651,6 +651,30 @@ app.prepare().then(() => {
     } catch (error) {
       console.error('Error initializing worktrees:', error);
     }
+  }
+
+  // Issue #5002: open and migrate the database before EITHER listener, and stop
+  // with a reason when it cannot be used. A server that listens without its
+  // database looks started while every API call fails. Before the Auto-Yes record
+  // below too: that one is consumed by reading it, so a start that stops here
+  // leaves it for the next one. The signal handlers stay at the end, so a signal
+  // that arrives during this step ends the process without rewriting the record.
+  //
+  // Dynamic import for the same reason as the reconcilers above: a static one
+  // adds to server.ts's eval-time graph, which perturbs Next's AsyncLocalStorage
+  // bootstrap under `tsx server.ts`. Do not hoist this.
+  try {
+    const { openStartupDatabase } = await import('./src/lib/server/startup-db');
+    const opened = await openStartupDatabase({ host: hostname, port });
+    if (!opened.ok) {
+      console.error(opened.message);
+      process.exit(opened.exitCode);
+      return;
+    }
+  } catch (error) {
+    console.error('The startup stopped before opening the port, on an unexpected error:', error);
+    process.exit(1);
+    return;
   }
 
   // Issue #3730: say which Auto-Yes grants the previous process's graceful

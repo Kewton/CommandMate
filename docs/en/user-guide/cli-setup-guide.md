@@ -281,7 +281,7 @@ commandmate start --port 3001
 `commandmate start --daemon`, `commandmate` with no arguments, the restart in `commandmate update`, `scripts/start.sh --daemon` and `scripts/build-and-start.sh --daemon` wait up to 5 minutes for the server they started to listen (for `update`, up to 5 minutes for the first HTTP answer and 30 seconds after it; the scripts also check liveness about 4 seconds after the start).
 
 - **Usable**: the port is listening and the process is alive: success (0). The scripts also check liveness after about 4 seconds.
-- **Exited**: the process ended before the port opened: failure. The last 20 lines of the server log are shown as the reason, and `start --daemon`, the no-argument command and `update` exit with 3; the scripts exit with 1.
+- **Exited**: the process ended before the port opened: failure. The last 20 lines of the server log are shown as the reason, and `start --daemon`, the no-argument command and `update` exit with 3; the scripts exit with 1. The server's own exit code is 78 when it cannot use its database or a setting is wrong (2 when a certificate file is missing, unreadable or too large), and 1 when another process is using the port or the database, but the CLI's 3 and the scripts' 1 stay the same ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
 - **Still starting**: after 5 minutes without a listener, it does not say success or `ready`; it says it is still starting and not confirmed to be usable, and exits with 0 (the server is left running). `update` exits with 3 on timeout. The scripts print the same wording, exit with 0 and keep the PID file.
 
 While waiting, a notice is printed once after 10 seconds and every 60 seconds after that. Ctrl+C while waiting differs by entry point: in the CLI (`start --daemon`, the no-argument command, `update`) it only stops waiting and the server keeps running; in the scripts the server also stops. On a machine without `lsof`, or where its answer is not certain, the scripts only check liveness after about 4 seconds and report success with a note that the listening port was not verified. `commandmate remote` also waits up to 5 minutes, but if the server exits, does not open within 5 minutes, or you press Ctrl+C before publishing starts, it publishes nothing, stops the server it started and exits 3 (see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)). With PM2 it does not wait for the listener; check the state with `pm2 status`.
@@ -589,6 +589,8 @@ node -v  # v22+ required
 
 ### Database Errors
 
+First check the server log for the reason ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)). The steps below delete not only your records but also the copies taken before migrations (`~/.commandmate/data/db-backups/`).
+
 ```bash
 # Reset database (data will be deleted)
 rm -rf ~/.commandmate/data
@@ -683,7 +685,7 @@ commandmate --version
 
 Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you install the earlier version, stop **all** servers that run from the same install or use a database you are taking back (including `--issue` servers). Then, one database at a time, take each database you will use with the earlier version back to a version it can open, with (a) or (b) below. v0.62.0 through v0.64.0 can open up to version 74, and v0.51.1 through v0.61.3 up to version 72. A database you cannot take back that far cannot be used with that version.
 
-> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there.
+> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there. This is up to the version you started, and v0.51.1 through v0.64.0 above behave this way. A version that checks the database before it opens its port does not start: it ends with the reason and the next step in the log ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
 >
 > | How you started it | Log | How to stop it |
 > |---|---|---|

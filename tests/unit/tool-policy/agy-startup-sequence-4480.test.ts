@@ -131,6 +131,7 @@ const START_STEPS: readonly StartStep[] = [
   { call: 'stampIngress', notRun: 'stamps a WebSocket upgrade\'s headers; no listener is started' },
   { call: 'stampIngress', notRun: 'stamps a WebSocket upgrade\'s headers; no listener is started' },
   { call: 'setupWebSocket', notRun: 'attaches a WebSocket server to the HTTP listener; no listener is started' },
+  { call: 'openStartupDatabase', notRun: 'connects to the port and opens the real database; no server is started' },
   { call: 'restoreAutoYesShutdownRecord', run: () => restoreAutoYesShutdownRecord() },
   { call: 'remoteServer.listen', notRun: 'opens a port; no server is started in a unit test' },
   { call: 'server.listen', notRun: 'opens a port; no server is started in a unit test' },
