@@ -15,7 +15,8 @@ import { waitForServer } from './server-ready';
 
 const logger = new CLILogger();
 
-export type StartOutcome = 'listening' | 'exited' | 'starting';
+/** `starting`: still alive at the cap. `aborted`: the caller's signal ended the wait. */
+export type StartOutcome = 'listening' | 'exited' | 'starting' | 'aborted';
 
 export const START_OUTCOME_TIMEOUT_MS = 5 * 60 * 1000;
 const WAIT_STEP_TIMEOUT_MS = 1000;
@@ -34,14 +35,16 @@ export interface StillStartingNoticeOptions {
   logPath: string;
   /** Defaults to true; update passes false. */
   includeCtrlC?: boolean;
+  /** true: the caller stops the server when the wait is cancelled, so say that instead. */
+  callerStops?: boolean;
 }
 
 /** Write one "still starting" notice; never includes the final verdict wording. */
 export function logStillStartingNotice(options: StillStartingNoticeOptions): void {
-  const footer =
-    options.includeCtrlC === false
-      ? ''
-      : ' Press Ctrl+C to stop waiting; the server keeps running.';
+  const ctrlCNote = options.callerStops
+    ? ' Press Ctrl+C to cancel; the server will be stopped and nothing will be published.'
+    : ' Press Ctrl+C to stop waiting; the server keeps running.';
+  const footer = options.includeCtrlC === false ? '' : ctrlCNote;
   logger.info(
     `${options.serverLabel} is still starting (PID: ${options.pid}). Server log: ${options.logPath}.${footer}`
   );
@@ -85,11 +88,18 @@ export interface WaitForStartOutcomeOptions {
   serverLabel: string;
   getLogPath: () => string;
   isRunning: () => boolean | Promise<boolean>;
+  /** Ends the wait with `aborted`; without it the wait runs to its own end. */
+  signal?: AbortSignal;
+  /** See {@link StillStartingNoticeOptions.callerStops}. */
+  callerStops?: boolean;
 }
 
 /**
  * Watch a freshly spawned server until it listens, exits, or reaches the cap.
  * One round waits up to one second for the listener, then checks liveness once.
+ *
+ * The signal is read before the first await and after every one, ahead of any
+ * other verdict: a server that opens just after a cancel must not count as open.
  */
 export async function waitForStartOutcome(
   options: WaitForStartOutcomeOptions
@@ -97,20 +107,26 @@ export async function waitForStartOutcome(
   const startedAt = Date.now();
   let nextNoticeAt = startedAt + FIRST_NOTICE_DELAY_MS;
   let lastLivenessCheckAt: number | null = null;
+  const aborted = (): boolean => options.signal?.aborted === true;
+
+  if (aborted()) return 'aborted';
 
   for (;;) {
     const listening = await waitForServer(options.host, options.port, {
       timeoutMs: WAIT_STEP_TIMEOUT_MS,
     });
+    if (aborted()) return 'aborted';
 
     if (!listening && lastLivenessCheckAt !== null) {
       const remaining = MIN_LIVENESS_INTERVAL_MS - (Date.now() - lastLivenessCheckAt);
       if (remaining > 0) {
         await delay(remaining);
+        if (aborted()) return 'aborted';
       }
     }
 
     const running = await options.isRunning();
+    if (aborted()) return 'aborted';
     lastLivenessCheckAt = Date.now();
 
     if (listening) {
@@ -130,6 +146,7 @@ export async function waitForStartOutcome(
         serverLabel: options.serverLabel,
         pid: options.pid,
         logPath: options.getLogPath(),
+        callerStops: options.callerStops,
       });
       nextNoticeAt += NOTICE_INTERVAL_MS;
     }
