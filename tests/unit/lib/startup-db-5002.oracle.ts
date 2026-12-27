@@ -13,8 +13,14 @@ export const HEADLINE = 'CommandMate cannot use its database, so it stopped befo
 /** What the closing block may measure. */
 export const BLOCK_LIMITS = { lines: 12, width: 400, tail: 20, nextStepLines: 3 } as const;
 
-/** Characters of a multi-line original error that are printed before the block. */
+/** Characters of an original error that are printed before the block. */
 export const ORIGINAL_TEXT_LIMIT = 8000;
+
+/** One line of 1,000 characters, which no `Reason:` line holds. */
+export const ONE_LONG_LINE = 'one long line '.padEnd(1000, 'x');
+
+/** One line that fills the `Reason:` line to its last character. */
+export const ONE_FITTING_LINE = 'one line that fits '.padEnd(BLOCK_LIMITS.width - 'Reason: '.length, 'x');
 
 export type NextStep =
   /** fix the named setting and start again */
@@ -111,7 +117,7 @@ export const FAILURE_ROWS = {
   },
   A2: {
     reason: 'Could not back up the database before migrating it',
-    view: stopped({ next: 'storage', skipAdvice: true }),
+    view: stopped({ next: 'storage', skipAdvice: true, before: 'full text' }),
     disk: { ...NOTHING_CHANGED, copies: [] },
   },
   A3: {
@@ -172,6 +178,12 @@ export const FAILURE_ROWS = {
     reason: 'first line of a long error',
     view: stopped({ next: 'reason and log', before: 'cut text' }),
   },
+  A13c: {
+    reason: 'one long line',
+    view: stopped({ next: 'reason and log', before: 'full text' }),
+  },
+  // The whole line is looked for: it is not cut, so nothing is printed before.
+  A13cFits: { reason: ONE_FITTING_LINE, view: stopped({ next: 'reason and log' }) },
   A14: {
     reason: 'Could not locate the bindings file',
     view: stopped({ next: 'reason and log', schema: 'absent', before: 'full text' }),

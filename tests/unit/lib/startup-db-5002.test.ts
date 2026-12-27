@@ -6,9 +6,8 @@
  * again (B), what the database modules throw (C), and the fences and texts (E).
  * The real `server.ts` is run by `tests/integration/server-startup-db-5002.test.ts`.
  *
- * Row names start with `[先に赤]` (red until the product changes) or `[対照]`
- * (green before and after). While `src/lib/server/startup-db.ts` does not exist,
- * its rows observe {@link MISSING} and fail on that value.
+ * Row names start with `[先に赤]` (red before the product changed) or `[対照]`
+ * (green before and after).
  *
  * Databases live under `CM_TEST_DB_ROOT`: the real `getEnv()` refuses the OS
  * temp directory. No schema version of the product is written here; the rows
@@ -17,7 +16,7 @@
  * @vitest-environment node
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -45,6 +44,8 @@ import {
   FAILURE_ROWS,
   HEADLINE,
   MIGRATION_FAILED_TEXT,
+  ONE_FITTING_LINE,
+  ONE_LONG_LINE,
   OPENED_ROW,
   ORIGINAL_TEXT_LIMIT,
   RETRY_ROWS,
@@ -77,6 +78,8 @@ import { getDbInstance } from '@/lib/db/db-instance';
 import { migrations } from '@/lib/db/migrations';
 import { createPreMigrationBackup } from '@/lib/db/migrations/pre-migration-backup';
 import { getCurrentVersion, runMigrations } from '@/lib/db/migrations/runner';
+import * as startup from '@/lib/server/startup-db';
+import type { StartupDbDeps, StartupDbResult } from '@/lib/server/startup-db';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
@@ -84,39 +87,12 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 // The step under test
 // ---------------------------------------------------------------------------
 
-type StartupDbResult = { ok: true } | { ok: false; exitCode: number; message: string };
+type StartupDbModule = typeof startup;
 
-interface StartupDbDeps {
-  getEnv(): { CM_DB_PATH: string };
-  isPortAnswering(host: string, port: number): Promise<boolean>;
-  getDb(): unknown;
-  readSchemaVersion(dbPath: string): number | null;
-  now(): number;
-  sleep(ms: number): Promise<void>;
-  log(line: string): void;
-}
-
-interface StartupDbModule {
-  openStartupDatabase(
-    target: { host: string; port: number },
-    deps?: Partial<StartupDbDeps>
-  ): Promise<StartupDbResult>;
-  readSchemaVersion(dbPath: string): number | null;
-}
-
-const STARTUP_DB_FILE = path.join(process.cwd(), 'src', 'lib', 'server', 'startup-db.ts');
-const MISSING = { missing: true };
 const TARGET = { host: '127.0.0.1', port: 51953 };
 
-let startup: StartupDbModule | null = null;
 let fences: StartupFences;
 const cleanups: Array<() => void> = [];
-
-beforeAll(async () => {
-  if (fs.existsSync(STARTUP_DB_FILE)) {
-    startup = (await import(/* @vite-ignore */ STARTUP_DB_FILE)) as StartupDbModule;
-  }
-});
 
 beforeEach(() => {
   fences = installStartupFences();
@@ -466,7 +442,6 @@ async function startWith(
   readVersion: (dbPath: string) => number | null = versions(7),
   original?: string
 ): Promise<unknown> {
-  if (!startup) return MISSING;
   const seen = await run(startup, {
     getEnv: () => ({ CM_DB_PATH: INJECTED_PATH }),
     readSchemaVersion: readVersion,
@@ -488,7 +463,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
   it('[先に赤] A1 a database of a newer version: update, and nothing in it changes', async () => {
     const row = FAILURE_ROWS.A1;
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const file = path.join(tempDir(), 'cm.db');
       databaseAt(file, 0);
       const newer = versionOf(file) + 1;
@@ -508,17 +482,29 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
     async () => {
       const row = FAILURE_ROWS.A2;
       const observe = async (): Promise<unknown> => {
-        if (!startup) return MISSING;
-        const file = path.join(tempDir(), 'cm.db');
+        // Long, so that the error, which names it twice, overflows the Reason line in any checkout.
+        const file = path.join(tempDir(), 'long-folder-name-'.padEnd(100, 'x'), 'cm.db');
+        fs.mkdirSync(path.dirname(file));
         databaseAt(file, 2);
         const backups = path.join(path.dirname(file), 'db-backups');
         fs.mkdirSync(backups);
         fs.chmodSync(backups, 0o500);
         cleanups.push(() => fs.chmodSync(backups, 0o700));
         const before = { version: versionOf(file), rows: rowsOf(file) };
-        const seen = await startOn(startup, file);
+        vi.stubEnv('CM_DB_PATH', file);
+        let original = '';
+        const seen = await run(startup, {
+          getDb: () => {
+            try {
+              return getDbInstance();
+            } catch (error) {
+              original = (error as Error).message;
+              throw error;
+            }
+          },
+        });
         return {
-          view: failureView(seen, { dbPath: file, first: before.version, reason: row.reason }),
+          view: failureView(seen, { dbPath: file, first: before.version, reason: row.reason, original }),
           disk: diskAfter(file, before),
         };
       };
@@ -544,7 +530,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
   it('[先に赤] A4 copying a damaged database: restore, without the way to start without the copy', async () => {
     const row = FAILURE_ROWS.A4;
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const file = path.join(tempDir(), 'cm.db');
       databaseAt(file, 2);
       let offset = 0;
@@ -575,7 +560,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
 
   /** A database two migrations old whose migration `fromEnd` places from the last is refused. */
   async function startWithRefusedMigration(row: FailureRow, fromEnd: 1 | 2): Promise<unknown> {
-    if (!startup) return MISSING;
     const file = path.join(tempDir(), 'cm.db');
     databaseAt(file, 2);
     refuseVersion(file, migrations[migrations.length - fromEnd].version);
@@ -600,7 +584,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
   it('[先に赤] A7 a file that is not a database: restore, and the file keeps its bytes', async () => {
     const row = FAILURE_ROWS.A7;
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const file = path.join(tempDir(), 'cm.db');
       fs.writeFileSync(file, 'this is not a database\n'.repeat(200));
       const sha = shaOf(file);
@@ -624,7 +607,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
   it('[先に赤] A9 a path that names a folder: storage', async () => {
     const row = FAILURE_ROWS.A9;
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const file = path.join(tempDir(), 'cm.db');
       fs.mkdirSync(file);
       return { view: failureView(await startOn(startup, file), { dbPath: file, reason: row.reason }) };
@@ -635,7 +617,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
   it.skipIf(runsAsRoot)('[先に赤] A10 a folder that cannot be made: storage', async () => {
     const row = FAILURE_ROWS.A10;
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const locked = path.join(tempDir(), 'locked');
       fs.mkdirSync(locked);
       fs.chmodSync(locked, 0o500);
@@ -648,7 +629,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
 
   /** Start with one wrong setting; the real settings reader refuses it. */
   async function startWithSetting(row: FailureRow, name: string, value: string): Promise<unknown> {
-    if (!startup) return MISSING;
     const file = path.join(tempDir(), 'cm.db');
     vi.stubEnv('CM_DB_PATH', file);
     vi.stubEnv(name, value);
@@ -697,6 +677,16 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
     expectFailure(await startWith(failure(text), row, versions(7), text), row);
   });
 
+  it('[先に赤] A13c an error of one line of 1,000 characters: the whole text first, then the block', async () => {
+    const row = FAILURE_ROWS.A13c;
+    expectFailure(await startWith(failure(ONE_LONG_LINE), row, versions(7), ONE_LONG_LINE), row);
+  });
+
+  it('[対照] A13c an error of one line that just fits the Reason line: nothing before the block', async () => {
+    const row = FAILURE_ROWS.A13cFits;
+    expectFailure(await startWith(failure(ONE_FITTING_LINE), row, versions(7), ONE_FITTING_LINE), row);
+  });
+
   it('[先に赤] A14 a module without its binary (a list of 12 paths): the whole text first, then the block', async () => {
     const row = FAILURE_ROWS.A14;
     const text = [
@@ -733,7 +723,6 @@ describe('A: a start that cannot use its database says why and how to go on (Iss
 
   /** A start that works, on the database `prepare` leaves at the path. */
   async function startThatWorks(place: string[], prepare: (file: string) => void): Promise<unknown> {
-    if (!startup) return MISSING;
     const file = path.join(tempDir(), ...place, 'cm.db');
     prepare(file);
     const seen = await startOn(startup, file);
@@ -783,7 +772,6 @@ const wrappedTable = defineTableTest<unknown>({
   },
   oracle: wrappedFailureOracle,
   run: async (row) => {
-    if (!startup) return MISSING;
     const seen = await run(startup, {
       getEnv: () => ({ CM_DB_PATH: INJECTED_PATH }),
       readSchemaVersion: versions(7),
@@ -819,7 +807,6 @@ interface Try {
 
 /** Tries in order; the last one repeats. `first` is the version before them. */
 async function retry(first: number | null, tries: Try[], movedTimes = 0): Promise<unknown> {
-  if (!startup) return MISSING;
   let version = first;
   let next = 0;
   const seen = await run(startup, {
@@ -978,7 +965,6 @@ describe('B: the database is opened again only for a lock or a schema that moved
 
   it('[先に赤] B17 a real connection holds the write lock: read as a lock, and it opens once released', async () => {
     const observe = async (): Promise<unknown> => {
-      if (!startup) return MISSING;
       const file = path.join(tempDir(), 'cm.db');
       databaseAt(file, 0);
       const holder = connect(file);
@@ -1264,7 +1250,6 @@ function entriesOf(dir: string): string[] {
 describe('C: reading the schema version changes nothing (Issue #5002)', () => {
   /** Read the version at `file` and look at what that left behind. */
   function read(dir: string, file: string): unknown {
-    if (!startup) return MISSING;
     const before = entriesOf(dir);
     const sha = fs.existsSync(file) ? shaOf(file) : null;
     const used = trackConnections();
@@ -1341,10 +1326,8 @@ describe('C: reading the schema version changes nothing (Issue #5002)', () => {
 
   it('[先に赤] C9 a path outside the test databases is refused, not read as unknown', () => {
     const observe = (): unknown => {
-      const step = startup;
-      if (!step) return MISSING;
       const used = trackConnections();
-      const outcome = thrownBy(() => step.readSchemaVersion('/nonexistent-5002/cm.db'));
+      const outcome = thrownBy(() => startup.readSchemaVersion('/nonexistent-5002/cm.db'));
       return {
         refused: outcome.threw && /Refusing to open database/.test(String(outcome.error)),
         opened: used.size,

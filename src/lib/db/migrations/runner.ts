@@ -33,20 +33,30 @@ export interface Migration {
  */
 export const CURRENT_SCHEMA_VERSION = 75;
 
+/** `code` of the error for a database written by a newer build (Issue #5002). */
+export const NEWER_SCHEMA_CODE = 'CM_DB_NEWER_SCHEMA';
+
+/** `code` of the error for a migration that failed; its `cause` is the original error (Issue #5002). */
+export const MIGRATION_FAILED_CODE = 'CM_DB_MIGRATION_FAILED';
+
 /**
  * Get current schema version from database
+ *
+ * @returns The version, or 0 when the `schema_version` table does not exist yet
+ * @throws The SQLite error when the database cannot be read (Issue #5002): a
+ *   locked or damaged database is not one at version 0
  */
 export function getCurrentVersion(db: Database.Database): number {
-  try {
-    const result = db.prepare(
-      'SELECT MAX(version) as version FROM schema_version'
-    ).get() as { version: number | null } | undefined;
+  const table = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+  ).get();
+  if (!table) return 0;
 
-    return result?.version ?? 0;
-  } catch {
-    // Table doesn't exist yet
-    return 0;
-  }
+  const result = db.prepare(
+    'SELECT MAX(version) as version FROM schema_version'
+  ).get() as { version: number | null } | undefined;
+
+  return result?.version ?? 0;
 }
 
 /**
@@ -84,10 +94,13 @@ export function runMigrations(db: Database.Database, migrations: Migration[]): v
   // columns would fail at runtime, long after startup reported success.
   // The check sits after the version read but before any migration writes.
   if (currentVersion > CURRENT_SCHEMA_VERSION) {
-    throw new Error(
-      `This database (schema v${currentVersion}) was created by a newer version of CommandMate ` +
-      `(this build supports up to v${CURRENT_SCHEMA_VERSION}). ` +
-      `Please update: commandmate update`
+    throw Object.assign(
+      new Error(
+        `This database (schema v${currentVersion}) was created by a newer version of CommandMate ` +
+        `(this build supports up to v${CURRENT_SCHEMA_VERSION}). ` +
+        `Please update: commandmate update`
+      ),
+      { code: NEWER_SCHEMA_CODE }
     );
   }
 
@@ -155,8 +168,12 @@ export function runMigrations(db: Database.Database, migrations: Migration[]): v
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       console.error(`Migration ${migration.version} failed:`, errorMessage);
-      throw new Error(
-        `Migration ${migration.version} (${migration.name}) failed: ${errorMessage}`
+      throw Object.assign(
+        new Error(
+          `Migration ${migration.version} (${migration.name}) failed: ${errorMessage}`,
+          { cause: error }
+        ),
+        { code: MIGRATION_FAILED_CODE }
       );
     }
   }
