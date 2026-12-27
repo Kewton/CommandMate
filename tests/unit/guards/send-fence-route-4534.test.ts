@@ -400,7 +400,10 @@ describe('T17: 409 SEND_TARGET_CHANGED, entry × reason × state', () => {
     const instanceId = 'codex-te';
     addRoster(instanceId, 'codex');
     addPane(nameOf('codex', instanceId), 'codex');
-    onFirst(isKeys(/-l -- echo typed/), () => perturb('tool-changed', instanceId, 'codex'));
+    // Issue #4759: the command goes in as keys or as a paste into this session.
+    const S = nameOf('codex', instanceId);
+    const wentIn = (o: Out): boolean => isKeys(/-l -- echo typed/)(o) || (o.line.startsWith('paste-buffer') && o.session === S);
+    onFirst(wentIn, () => perturb('tool-changed', instanceId, 'codex'));
     const answer = await post('terminal', { cliToolId: 'codex', command: 'echo typed', instanceId });
     expectTargetChanged(answer, { reason: 'tool-changed', outcome: 'unknown', tool: 'codex', instanceId });
   }, 60_000);

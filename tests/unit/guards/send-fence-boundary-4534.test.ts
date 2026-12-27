@@ -226,6 +226,17 @@ async function fireTimer(tool: CLIToolType, instanceId: string, message: string)
   return getTimerById(db, timer.id)?.status ?? 'gone';
 }
 
+/** What the only paste put in, once it is seen to target `session` behind the open ticket's gate (Issue #4759). */
+function pastedOnceInto(session: string): string {
+  const pastes = world.out.filter((o) => o.cls === 'change' && o.line.startsWith('paste-buffer'));
+  expect(pastes).toHaveLength(1);
+  expect(pastes[0].permit).toBe('ticketed');
+  expect(pastes[0].permitNames).toContain(session);
+  expect(pastes[0].session).toBe(session);
+  const buffer = / -b (\S+)/.exec(pastes[0].line)?.[1] ?? '';
+  return world.buffers.get(buffer) ?? `no buffer ${buffer}`;
+}
+
 /** The changes, one per line, with the gate that let each through. */
 const permitted = (): string[] =>
   world.out.filter((o) => o.cls === 'change').map((o) => `${o.permit ?? 'none'}:${o.line.replace(/^tmux\s+/, '').split(' ')[0]}`);
@@ -253,7 +264,8 @@ describe('T7 G-境: entries × tools, every change behind a gate of the open tic
     const { status } = await postSend({ content: 'hello codex', cliToolId: 'codex' });
     expect(status).toBe(201);
     expect(changeCommands().slice(0, 5)).toEqual(['new-session', 'set-option', 'new-window', 'set-window-option', 'resize-window']);
-    expect(changes().filter((l) => l.includes('-l -- hello codex'))).toHaveLength(1);
+    expect(pastedOnceInto(S)).toBe('hello codex');
+    expect(changes().filter((l) => l.includes('-l -- hello codex'))).toEqual([]);
     expect(ungated()).toEqual([]);
     expect(openSendCount(S)).toBe(0);
   }, 60_000);
@@ -264,7 +276,8 @@ describe('T7 G-境: entries × tools, every change behind a gate of the open tic
     addPane(S, 'codex');
     const { status } = await postTerminal({ cliToolId: 'codex', command: 'echo terminal', instanceId: 'codex-2' });
     expect(status).toBe(200);
-    expect(changes().filter((l) => l.startsWith(`send-keys -t =${S}: -l -- echo terminal`))).toHaveLength(1);
+    expect(pastedOnceInto(S)).toBe('echo terminal');
+    expect(changes().filter((l) => l.startsWith(`send-keys -t =${S}: -l -- echo terminal`))).toEqual([]);
     expect(ungated()).toEqual([]);
     expect(openSendCount(S)).toBe(0);
   }, 60_000);
@@ -275,7 +288,8 @@ describe('T7 G-境: entries × tools, every change behind a gate of the open tic
     addPane(S, 'codex');
     openRelayWithReply('codex-r');
     await pumpRelayDeliveries();
-    expect(changes().filter((l) => l.includes('relay reply body'))).toHaveLength(1);
+    expect(pastedOnceInto(S)).toContain('relay reply body');
+    expect(changes().filter((l) => l.includes('relay reply body'))).toEqual([]);
     expect(ungated()).toEqual([]);
     expect(openSendCount(S)).toBe(0);
   }, 60_000);
@@ -717,15 +731,17 @@ describe('T8 (I4, R5): a matching ticket changes no argv', () => {
       codex.startSession(WT, wtPath, 'codex-t8').then(() =>
         sendUserMessage(db, { worktreeId: WT, content: 'same argv', cliToolId: 'codex', instanceId: 'codex-t8' }),
       );
+    // Issue #4759: a pasted body's buffer is numbered per process, so the second send's number differs.
+    const calls = (): string[] => world.out.map((o) => `${o.via} ${o.line}`.replace(/\b(cm-send-\d+)-\d+\b/g, '$1-N'));
     const init = routeSendTicketInit(db, { worktreeId: WT, instanceId: 'codex-t8', cliToolId: 'codex', resolvedBy: 'roster' });
     await runWithSendTicket(init, () => sendOnce() as Promise<unknown>);
-    const ticketed = world.out.map((o) => `${o.via} ${o.line}`);
+    const ticketed = calls();
 
     world.out.length = 0;
     world.panes.clear();
     resetInstanceInputLocks();
     await sendOnce();
-    expect(world.out.map((o) => `${o.via} ${o.line}`)).toEqual(ticketed);
+    expect(calls()).toEqual(ticketed);
     expect(ticketed.some((l) => l.includes(`new-session -d -s ${S}`))).toBe(true);
   }, 60_000);
 });

@@ -95,6 +95,9 @@
  * (rule F). On that first prompt a B or F verdict now waits for claude's own
  * `UserPromptSubmit` ({@link awaitPromptReport}), and a later send that clears
  * a body this one called sent says so ({@link reportSubmittedBodyInComposer}).
+ *
+ * Issue #4759: a short body to codex is pasted as well ({@link pastesBody}), and
+ * keeps the check of a typed one ({@link confirmPastedBodyLanded}).
  */
 
 import { readRoleLaunchRefusal } from '@/lib/agent-roles/launch-errors';
@@ -146,6 +149,7 @@ import {
   RECHECK_CAPTURE_LINES,
   TYPED_BODY_POLL_MS,
   logger,
+  pastesBody,
   type SubmitVerifiedSendParams,
 } from './submit-verified-sender-shared';
 import { assertInputOwner, assertStillOwnedAfterEnter, awaitReadyUnderLock } from './submit-verified-sender-lock';
@@ -534,6 +538,9 @@ async function confirmPasteLanded(params: {
  * the body's first paragraph at most, so on its own it would let Enter go on a
  * body whose later paragraphs had not been drawn.
  *
+ * Issue #4759: a short body that was pasted is checked here too, with the same
+ * wait and the same outcomes; `via` only names the route in the log.
+ *
  * A body that never appears is taken back out and the send THROWS without
  * Enter — nothing was submitted, so the caller must not print `Message sent.`.
  *
@@ -546,8 +553,9 @@ async function confirmTypedBodyLanded(params: {
   composer: ComposerSpec;
   attempts: number;
   ticket: InstanceInputTicket;
+  via: 'paste' | 'keys';
 }): Promise<void> {
-  const { sessionName, message, cliToolId, composer, attempts, ticket } = params;
+  const { sessionName, message, cliToolId, composer, attempts, ticket, via } = params;
   const expected = compactText(visibleTypedBody(message));
   if (expected === '') return;
 
@@ -582,12 +590,34 @@ async function confirmTypedBodyLanded(params: {
   invalidateCache(sessionName);
   const mayStillArrive = !seen || !withdrawn;
   if (mayStillArrive) leaveCarriedPasteMark(ticket);
-  logger.error('typed-body-not-landed', { sessionName, cliToolId, bytes, attempts, shown, readError, carried: mayStillArrive });
+  logger.error('typed-body-not-landed', { sessionName, cliToolId, via, bytes, attempts, shown, readError, carried: mayStillArrive });
   throw new Error(
     `Message body did not appear in the composer for session ${sessionName} within ` +
       `${attempts * TYPED_BODY_POLL_MS}ms (it shows ${shown}); the message is ${bytes} bytes. ` +
       'Enter was not pressed, so nothing was submitted (Issue #3366).'
   );
+}
+
+/**
+ * The check a pasted body gets before Enter (Issue #4759): a long one
+ * {@link confirmPasteLanded}, which takes a placeholder of the right count for
+ * the body; a short one {@link confirmTypedBodyLanded}, which takes only the
+ * whole body.
+ */
+function confirmPastedBodyLanded(params: {
+  sessionName: string;
+  message: string;
+  cliToolId: CLIToolType;
+  composer: ComposerSpec;
+  pasteLandedAttempts: number;
+  typedBodyAttempts: number;
+  ticket: InstanceInputTicket;
+}): Promise<void> {
+  const { pasteLandedAttempts, typedBodyAttempts, ...body } = params;
+  if (Buffer.byteLength(body.message, 'utf8') > LITERAL_SEND_MAX_BYTES) {
+    return confirmPasteLanded({ ...body, attempts: pasteLandedAttempts });
+  }
+  return confirmTypedBodyLanded({ ...body, attempts: typedBodyAttempts, via: 'paste' });
 }
 
 /**
@@ -698,7 +728,9 @@ export async function clearComposerBeforeSend(
  *
  * A body longer than {@link LITERAL_SEND_MAX_BYTES} is pasted instead of typed,
  * and Enter waits until the composer shows all of it (Issue #2464); a body that
- * does not arrive intact THROWS before Enter, with nothing submitted.
+ * does not arrive intact THROWS before Enter, with nothing submitted. With
+ * `pasteShortBody` most shorter bodies are pasted too (Issue #4759,
+ * {@link pastesBody}).
  *
  * Issue #3945: the whole of it — clear, body, Enter, read-back, withdrawal —
  * runs as the session's only writer ({@link withInstanceInputLock}); before
@@ -770,10 +802,11 @@ async function sendUnderInputLock(params: SubmitVerifiedSendParams, ticket: Inst
     ...(target !== undefined ? { target } : {}),
   });
 
-  if (Buffer.byteLength(message, 'utf8') > LITERAL_SEND_MAX_BYTES) {
+  if (pastesBody(message, params.pasteShortBody)) {
     // 1'. A body that would reach the TUI as more than one pty read is pasted
     //     as ONE bracketed paste, and Enter waits until the composer shows all
     //     of it (Issue #2464). Typed, Claude Code would keep only its last read.
+    //     Issue #4759: so is a shorter one, for a tool that asks for it.
     const pastedAt = Date.now();
     assertInputOwner(ticket, cliToolId, 'the paste', false);
     try {
@@ -783,7 +816,7 @@ async function sendUnderInputLock(params: SubmitVerifiedSendParams, ticket: Inst
       if (pasteMayHaveTyped(error)) leaveCarriedPasteMark(ticket);
       throw error;
     }
-    await confirmPasteLanded({ sessionName, message, cliToolId, composer, attempts: pasteLandedAttempts, ticket });
+    await confirmPastedBodyLanded({ sessionName, message, cliToolId, composer, pasteLandedAttempts, typedBodyAttempts, ticket });
     // 2'. Keep the tool's own registration delay as a floor.
     const remaining = textInputWaitMs - (Date.now() - pastedAt);
     if (remaining > 0) {
@@ -823,7 +856,7 @@ async function sendUnderInputLock(params: SubmitVerifiedSendParams, ticket: Inst
     //    while codex still holds the keystrokes as a paste burst becomes a
     //    newline, and the body stays unsent. The fixed wait stays as a floor.
     if (shouldAwaitTypedBody(awaitTypedBody, cliToolId)) {
-      await confirmTypedBodyLanded({ sessionName, message, cliToolId, composer, attempts: typedBodyAttempts, ticket });
+      await confirmTypedBodyLanded({ sessionName, message, cliToolId, composer, attempts: typedBodyAttempts, ticket, via: 'keys' });
     }
     const remaining = textInputWaitMs - (Date.now() - typedAt);
     if (remaining > 0) {
