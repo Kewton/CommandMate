@@ -5,8 +5,8 @@
  * `deps.spawnSync` of this bench. `git` is the real one, on repositories under os.tmpdir() that are
  * made once and never written to by a row; a row may put one false answer in the place of one git call.
  * `commandmate` is always a fake that answers with raw text. Any other command fails the test. Nothing
- * reaches the real origin, a server, the network or a person's settings. Only B1, B21 and
- * B40 start the product as a child.
+ * reaches the real origin, a server, the network or a person's settings. Only B1, B21,
+ * B40 and B55 start the product as a child.
  *
  * Each row up to B35 carries one mark: `[先に赤]` calls the product and was red until it existed, by the
  * value it observed and not by a failed import; `[対照]` checks the test's own tools and was green from the
@@ -15,7 +15,8 @@
  * What the product is held to here, beside the exits:
  *   - the line for people of a row starts with `<name>:`, and when the row disagrees it holds `given` and `found`
  *     as they are in the JSON;
- *   - `base` is given the HEAD of the worktree and finds the develop of the remote;
+ *   - in the JSON, `given` of `base` is the HEAD of the worktree and `found` the develop of the remote; the line
+ *     for people calls them that;
  *   - a place is given and found as an absolute path; a thing that is not there is found as `missing`;
  *   - an Issue outside the range is given as the Issue and finds the range.
  *
@@ -81,7 +82,17 @@ type Place =
   /** One commit deep, and the remote has moved on. */
   | 'shallowStale'
   /** As `shallowStale`, with the new commit fetched one deep. */
-  | 'shallowFetched';
+  | 'shallowFetched'
+  /** Contains develop, and has the two worktrees below. */
+  | 'hub'
+  /** A worktree of `hub` with a commit of its own: contains develop. */
+  | 'linked'
+  /** A worktree of `hub` that is one behind develop. */
+  | 'linkedBehind'
+  /** As `broken`, with a commit-graph written while the commit was there. */
+  | 'graphBroken'
+  /** As `diverged`, with HEAD replaced by a commit on top of develop. */
+  | 'replaced';
 
 let root: string;
 let elsewhere: string;
@@ -196,8 +207,26 @@ beforeAll(() => {
   git(at('shallowFetched'), 'remote', 'set-url', 'origin', pathToFileURL(path.join(root, 'ahead.git')).href);
   git(at('shallowFetched'), 'fetch', '-q', '--depth', '1', 'origin', 'develop');
 
+  commit(clone('hub'), 'own');
+  git(at('hub'), 'worktree', 'add', '-q', '-b', 'linked', at('linked'), 'HEAD');
+  commit(at('linked'), 'own in the worktree');
+  git(at('hub'), 'worktree', 'add', '-q', '-b', 'linked-behind', at('linkedBehind'), commits[1]);
+
+  commit(clone('graphBroken'), 'own');
+  pointAt('graphBroken', 'ahead.git');
+  git(at('graphBroken'), 'commit-graph', 'write', '--reachable');
+  fs.rmSync(path.join(at('graphBroken'), '.git/objects', commits[1].slice(0, 2), commits[1].slice(2)));
+
+  git(clone('replaced'), 'reset', '-q', '--hard', commits[1]);
+  commit(at('replaced'), 'own');
+  git(at('replaced'), 'replace', 'HEAD', git(at('replaced'), 'commit-tree', 'HEAD^{tree}', '-p', commits[2], '-m', 'own'));
+  git(root, 'init', '-q', '--bare', '-b', 'develop', 'old.git');
+  git(seed, 'push', '-q', path.join(root, 'old.git'), `${commits[1]}:refs/heads/develop`);
+  fs.writeFileSync(path.join(root, 'grafts'), `${headOf('diverged')} ${commits[2]}\n`);
+
   const places: Place[] = [
     'contains', 'behind', 'diverged', 'unreadable', 'stale', 'broken', 'noref', 'shallow', 'shallowStale', 'shallowFetched',
+    'linked', 'linkedBehind', 'graphBroken', 'replaced',
   ];
   for (const place of places) writeContracts(at(place));
   fs.symlinkSync(at('contains'), path.join(root, 'link-to-contains'));
@@ -249,7 +278,7 @@ interface World {
   cwd?: string;
   ls?: Answer;
   task?: Answer;
-  /** Takes one git call, without its `-C <place>`, before the real git does. */
+  /** Takes one git call, without its `-C <place>` and its `-c <setting>`, before the real git does. */
   git?: (args: string[]) => Answer | undefined;
   /** Everything at and below this place answers EACCES. */
   blocked?: string;
@@ -282,7 +311,7 @@ function answerCommandmate(world: World, args: string[]): Answer | undefined {
   return undefined;
 }
 
-const withoutPlace = (args: string[]): string[] => (args[0] === '-C' ? args.slice(2) : args);
+const withoutPlace = (args: string[]): string[] => (args[0] === '-C' || args[0] === '-c' ? withoutPlace(args.slice(2)) : args);
 
 function benchSpawn(world: World, calls: Call[], unexpected: string[]) {
   return (command: string, args: string[], options: SpawnOptions = {}): unknown => {
@@ -579,6 +608,11 @@ describe('in front of a heavy run (#5001)', () => {
     expect(chain({ place: 'contains' }, request({ place: 'contains' }))).toEqual({ marks: 1, code: 20 });
   });
 
+  it('B55 a name disagrees, the contract is not there: the run does not start, and the line ends 63', () => {
+    const world: World = { place: 'contains', task: taskAnswer({ contractPath: ABSENT_CONTRACT }) };
+    expect(chain(world, request(world, { contract: ABSENT_CONTRACT }))).toEqual({ marks: 0, code: 63 });
+  });
+
   it('[先に赤] B21 as a real child without arguments it exits 2 and prints no report', () => {
     const child = spawnSync(process.execPath, [PRODUCT], {
       cwd: elsewhere,
@@ -614,7 +648,7 @@ const isLsRemote = (args: string[]): boolean => args[0] === 'ls-remote';
 const isCatFile = (args: string[]): boolean => args[0] === 'cat-file';
 const isReadHead = (args: string[]): boolean => args[0] === 'rev-parse' && args[args.length - 1].startsWith('HEAD');
 /** The question whether HEAD holds the remote's develop; not the one the other way round. */
-const isContains = (args: string[]): boolean => args[0] === 'merge-base' && args[args.length - 1] === 'HEAD';
+const isContains = (args: string[]): boolean => args[0] === 'merge-base' && commits.slice(2).includes(args[2]);
 
 const instead =
   (matches: (args: string[]) => boolean, answer: Answer): World['git'] =>
@@ -763,6 +797,110 @@ describe('the branch and the develop of the remote (#5001)', () => {
     const handedOn = result.calls.flatMap((call) => GIT_PLACE_VARIABLES.filter((name) => call.env[name] !== undefined));
     expect(handedOn).toEqual([]);
   });
+
+  it('B54 a worktree of `git worktree add` that holds develop: 0, read at its own HEAD', async () => {
+    expect(fs.statSync(path.join(at('linked'), '.git')).isFile()).toBe(true);
+    expect(headOf('linked')).not.toBe(headOf('hub'));
+    const result = await run({ place: 'linked' });
+    expect(seen(result, 'base', 'path', 'head', 'run-dir', 'record', 'contract', 'task')).toEqual({
+      exit: 0,
+      base: 'ok',
+      path: 'ok',
+      head: 'ok',
+      'run-dir': 'ok',
+      record: 'ok',
+      contract: 'ok',
+      task: 'ok',
+    });
+    expect(result.json.head).toBe(headOf('linked'));
+  });
+
+  it('B54 a worktree of `git worktree add` that is behind, of a clone that is not: 63, read at its own HEAD', async () => {
+    expect(rawGit(at('hub'), ['merge-base', '--is-ancestor', commits[2], 'HEAD']).status).toBe(0);
+    const result = await run({ place: 'linkedBehind' });
+    expect({ ...seen(result, 'base', 'path', 'head'), kind: rowOf(result, 'base').kind, reported: result.json.head }).toEqual({
+      exit: 63,
+      base: 'mismatch',
+      path: 'ok',
+      head: 'ok',
+      kind: 'behind',
+      reported: commits[1],
+    });
+  });
+
+  it.each([
+    { title: 'without an override', overrides: [] },
+    { title: 'with the override', overrides: BASE_OVERRIDE },
+  ])('B62 a commit-graph hides that a commit of the history is gone, $title: 61', async ({ overrides }) => {
+    expect(rawGit(at('graphBroken'), ['rev-list', '--count', 'HEAD']).status).toBe(0);
+    expect(rawGit(at('graphBroken'), ['cat-file', '-e', commits[1]]).status).not.toBe(0);
+    const result = await run({ place: 'graphBroken' }, {}, overrides);
+    expect({ ...seen(result, 'base'), used: rowOf(result, 'base').used }).toEqual({ exit: 61, base: 'unreadable', used: false });
+  });
+
+  it('B63 the worktree takes develop in while the remote is asked: the commit that is shown is the one that is judged, 63', async () => {
+    const dir = path.join(mkTemp(), 'moving');
+    git(root, 'clone', '-q', '-b', 'develop', path.join(root, 'origin.git'), dir);
+    git(dir, 'reset', '-q', '--hard', commits[1]);
+    writeContracts(dir);
+    let moved = false;
+    const world: World = {
+      place: 'behind',
+      worktree: dir,
+      git: (args) => {
+        if (isLsRemote(args) && !moved) {
+          moved = true;
+          git(dir, 'merge', '-q', '--ff-only', commits[2]);
+        }
+        return undefined;
+      },
+    };
+    const result = await run(world, { head: commits[1] });
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(commits[2]);
+    expect({ ...seen(result, 'base'), given: rowOf(result, 'base').given }).toEqual({ exit: 63, base: 'mismatch', given: commits[1] });
+  });
+
+  it.each([
+    {
+      title: 'GIT_CONFIG_COUNT points origin at an old one',
+      place: 'diverged',
+      env: () => ({
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: `url.${path.join(root, 'old.git')}.insteadOf`,
+        GIT_CONFIG_VALUE_0: path.join(root, 'origin.git'),
+      }),
+    },
+    {
+      title: 'GIT_CONFIG_PARAMETERS points origin at an old one',
+      place: 'diverged',
+      env: () => ({ GIT_CONFIG_PARAMETERS: `'url.${path.join(root, 'old.git')}.insteadOf'='${path.join(root, 'origin.git')}'` }),
+    },
+    { title: 'GIT_GRAFT_FILE puts HEAD on top of develop', place: 'diverged', env: () => ({ GIT_GRAFT_FILE: path.join(root, 'grafts') }) },
+    { title: 'refs/replace puts HEAD on top of develop', place: 'replaced', env: () => ({}) },
+  ] satisfies { title: string; place: Place; env: () => Record<string, string> }[])(
+    'B64 the branch has diverged and $title: still 63',
+    async ({ place, env }) => {
+      // Asked without any care, git says that the branch holds what the remote has.
+      const remote = rawGit(at(place), ['ls-remote', 'origin', 'refs/heads/develop'], env()).stdout.slice(0, 40);
+      expect(remote).toMatch(/^[0-9a-f]{40}$/);
+      expect(rawGit(at(place), ['merge-base', '--is-ancestor', remote, 'HEAD'], env()).status).toBe(0);
+      const result = await run({ place, env: env() });
+      expect({ ...seen(result, 'base'), kind: rowOf(result, 'base').kind }).toEqual({ exit: 63, base: 'mismatch', kind: 'diverged' });
+    }
+  );
+
+  it('B65 no child is given another setting, graft or shallow file, and every one reads the commits as they are', async () => {
+    const env = {
+      GIT_CONFIG_PARAMETERS: "'core.abbrev'='12'",
+      GIT_CONFIG_COUNT: '0',
+      GIT_GRAFT_FILE: path.join(root, 'grafts'),
+      GIT_SHALLOW_FILE: path.join(root, 'no-such-shallow'),
+    };
+    const result = await run({ place: 'contains', env });
+    expect(result.code).toBe(0);
+    expect(result.calls.flatMap((call) => Object.keys(env).filter((name) => call.env[name] !== undefined))).toEqual([]);
+    expect(result.calls.filter((call) => call.env.GIT_NO_REPLACE_OBJECTS !== '1')).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -887,6 +1025,28 @@ describe('the run folder, the record and the log (#5001)', () => {
     const result = await run({ place: 'contains' }, { issues: '4368-4370', issue: '4371', log: 'none' });
     expect(seen(result, 'record')).toEqual({ exit: 63, record: 'mismatch' });
     expect(namedOf(result, 'record')).toEqual(names('4371', '4368-4370'));
+  });
+
+  it('B60 the record file may not be looked at, without a log: 61', async () => {
+    const result = await run({ place: 'contains', blocked: path.join(runDir, 'run-4368-4370,5001.jsonl') }, { log: 'none' });
+    expect(seen(result, 'record', 'run-dir')).toEqual({ exit: 61, record: 'unreadable', 'run-dir': 'ok' });
+  });
+
+  it('B60 the record file is a symlink to itself, without a log: 61', async () => {
+    const dir = mkTemp();
+    const file = path.join(dir, 'run-4368-4370,5001.jsonl');
+    fs.symlinkSync(file, file);
+    const result = await run({ place: 'contains' }, { 'run-dir': dir, log: 'none' });
+    expect(seen(result, 'record', 'run-dir')).toEqual({ exit: 61, record: 'unreadable', 'run-dir': 'ok' });
+  });
+
+  it('B61 a folder has the name of the record file, without a log: 63, and it is named', async () => {
+    const dir = mkTemp();
+    const file = path.join(dir, 'run-4368-4370,5001.jsonl');
+    fs.mkdirSync(file);
+    const result = await run({ place: 'contains' }, { 'run-dir': dir, log: 'none' });
+    expect(seen(result, 'record', 'run-dir')).toEqual({ exit: 63, record: 'mismatch', 'run-dir': 'ok' });
+    expect(namedOf(result, 'record')).toEqual(names(file, 'not a file'));
   });
 });
 
@@ -1141,6 +1301,70 @@ describe('the lines for people (#5001)', () => {
     expect(lineOf(result, 'record')).not.toContain('missing');
   });
 
+  it('B56 the line of base calls the two commits what they are, when they disagree', async () => {
+    const result = await run({ place: 'behind' });
+    const line = lineOf(result, 'base');
+    expect(line).toContain(`枝の HEAD ${commits[1]}`);
+    expect(line).toContain(`リモートの develop ${commits[2]}`);
+    expect(line).not.toMatch(/渡した値|在る値/);
+    const { given, found } = rowOf(result, 'base');
+    expect({ given, found }).toEqual({ given: commits[1], found: commits[2] });
+  });
+
+  it('B56 the line of base calls the two commits what they are, when they agree and --head is none', async () => {
+    const result = await run({ place: 'contains' }, { head: 'none' });
+    const line = lineOf(result, 'base');
+    expect(line).toContain(`枝の HEAD ${headOf('contains')}`);
+    expect(line).toContain(`リモートの develop ${commits[2]}`);
+    expect(line).not.toMatch(/渡した値|在る値/);
+    const { given, found } = rowOf(result, 'base');
+    expect({ given, found }).toEqual({ given: headOf('contains'), found: commits[2] });
+  });
+
+  it('B56 the line of base says that HEAD was not read', async () => {
+    const result = await run({ place: 'contains', git: instead(isReadHead, failed(128)) });
+    expect(lineOf(result, 'base')).toContain('読めていない');
+    expect(lineOf(result, 'base')).not.toContain('渡した値 HEAD');
+    const { given, found } = rowOf(result, 'base');
+    expect({ given, found }).toEqual({ given: 'HEAD', found: null });
+  });
+
+  it.each([
+    { title: 'agrees', worktreeId: WT, answer: 'ok' },
+    { title: 'is of another worktree', worktreeId: 'thing-issue-4999', answer: 'mismatch' },
+  ])('B57 the line of a task that $title has the id that was given', async ({ worktreeId, answer }) => {
+    const result = await run({ place: 'contains', task: taskAnswer({ worktreeId }) });
+    expect(rowOf(result, 'task').answer).toBe(answer);
+    expect(lineOf(result, 'task')).toContain('task task-5001');
+  });
+
+  it.each([
+    { command: 'commandmate ls', row: 'path', world: { ls: failed(1) } },
+    { command: 'commandmate task show', row: 'task', world: { task: failed(1) } },
+  ] satisfies { command: string; row: RowName; world: Partial<World> }[])(
+    'B58 when `$command` fails, the line has the command and how it ended',
+    async ({ command, row, world }) => {
+      const result = await run({ place: 'contains', ...world });
+      expect(seen(result, row)).toEqual({ exit: 61, [row]: 'unreadable' });
+      expect(lineOf(result, row)).toContain(command);
+      expect(lineOf(result, row)).toContain('exit 1');
+    }
+  );
+
+  it.each([
+    { place: 'behind', kind: 'behind' },
+    { place: 'diverged', kind: 'diverged' },
+    { place: 'stale', kind: 'not-contained' },
+  ] satisfies { place: Place; kind: string }[])(
+    'B59 $kind: the line says where to take develop in, and that --head is a new one after it',
+    async ({ place, kind }) => {
+      const result = await run({ place });
+      expect(rowOf(result, 'base').kind).toBe(kind);
+      expect(lineOf(result, 'base')).toContain('作業木で');
+      expect(lineOf(result, 'base')).toContain('--head');
+    }
+  );
+
   it('B46 an output that throws is unexpected: 1', () => {
     const world: World = { place: 'contains' };
     const err: string[] = [];
@@ -1201,6 +1425,12 @@ describe('the override (#5001)', () => {
     expect({ exit: result.code, answer, override, used }).toEqual({ exit: 0, answer: 'unreadable', override: OVERRIDE_REASON, used: true });
     expect(lineOf(result, 'base')).toContain(`overridden: ${OVERRIDE_REASON}`);
   });
+
+  it('B53 it passes a develop that is not here: 0, with the answer left as it is', async () => {
+    const result = await run({ place: 'stale' }, {}, BASE_OVERRIDE);
+    const { answer, kind, used } = rowOf(result, 'base');
+    expect({ exit: result.code, answer, kind, used }).toEqual({ exit: 0, answer: 'mismatch', kind: 'not-contained', used: true });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1242,6 +1472,15 @@ describe('the arguments (#5001)', () => {
     expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
   });
 
+  it.each([
+    { title: 'only a zero-width space', reason: '\u200b' },
+    { title: 'a character that turns the direction', reason: 'one\u202etwo' },
+    { title: 'only a filler that is not seen', reason: '\u3164' },
+  ])('B66 the reason of the override has $title: 2, and nothing is read', async ({ reason }) => {
+    const result = await runArgv(contains, [...request(contains, {}, [`base=${reason}`]), '--json']);
+    expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
+  });
+
   it('B47 a value that starts with - is not a value: 2, and nothing is read', async () => {
     const result = await runArgv(contains, [...request(contains, { task: '-h' }), '--json']);
     expect({ code: result.code, out: result.out, calls: result.calls.length }).toEqual({ code: 2, out: [], calls: 0 });
@@ -1259,29 +1498,32 @@ describe('it only reads (#5001)', () => {
   ];
 
   it.each([
-    { place: 'contains', exit: 0, develop: 2, more: ['git -C <worktree> merge-base --is-ancestor <develop> HEAD @10000'] },
+    { place: 'contains', exit: 0, develop: 2, more: ['git -C <worktree> -c core.commitGraph=false merge-base --is-ancestor <develop> <head> @10000'] },
     {
       place: 'behind',
       exit: 63,
       develop: 2,
       more: [
-        'git -C <worktree> merge-base --is-ancestor <develop> HEAD @10000',
+        'git -C <worktree> -c core.commitGraph=false merge-base --is-ancestor <develop> <head> @10000',
         'git -C <worktree> rev-parse --is-shallow-repository @10000',
-        'git -C <worktree> merge-base --is-ancestor HEAD <develop> @10000',
+        'git -C <worktree> -c core.commitGraph=false merge-base --is-ancestor <head> <develop> @10000',
       ],
     },
     {
       place: 'stale',
       exit: 63,
       develop: 3,
-      more: ['git -C <worktree> rev-parse --is-shallow-repository @10000', 'git -C <worktree> rev-list --count HEAD @10000'],
+      more: [
+        'git -C <worktree> rev-parse --is-shallow-repository @10000',
+        'git -C <worktree> -c core.commitGraph=false rev-list --count <head> @10000',
+      ],
     },
   ] satisfies { place: Place; exit: number; develop: number; more: string[] }[])(
     '[先に赤] B19 $place: the calls are these and no other, each with a time limit, and no file and no ref changes',
     async ({ place, exit, develop, more }) => {
       const before = snapshot(place);
       const result = await run({ place });
-      const marked = (value: string): string => value.replaceAll(at(place), '<worktree>').replaceAll(commits[develop], '<develop>');
+      const marked = (value: string): string => value.replaceAll(at(place), '<worktree>').replaceAll(commits[develop], '<develop>').replaceAll(headOf(place), '<head>');
       const calls = result.calls.map(
         ({ line, timeout, input }) => `${marked(line)} @${timeout}${input === null ? '' : ` < ${marked(input).trim()}`}`
       );

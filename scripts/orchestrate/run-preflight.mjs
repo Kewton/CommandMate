@@ -10,7 +10,7 @@
  *   path      `commandmate ls` has --worktree for --wt, and it is the top of a git worktree
  *   head      --head is HEAD of the worktree
  *   run-dir   the folder is there
- *   record    --issue is in --issues, and --log can still be made
+ *   record    --issue is in --issues, the record file can be looked at, and --log can still be made
  *   contract  the file is in the worktree, and is the one of the task
  *   task      the task is of --wt
  *
@@ -46,15 +46,26 @@ const COMMANDMATE_CAP_MS = 15_000;
 const MAX_BUFFER = 32 * 1024 * 1024;
 const DETAIL_CHARS = 300;
 
-/** With one of these git answers for another repository than the one `-C` names. */
-const GIT_PLACE_VARIABLES = [
+/**
+ * What a child is not given: with one of these git answers for another repository than the one `-C` names, or
+ * for another remote or another history than that repository has.
+ */
+const DROPPED_VARIABLES = [
   'GIT_DIR',
   'GIT_WORK_TREE',
   'GIT_COMMON_DIR',
   'GIT_INDEX_FILE',
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_GRAFT_FILE',
+  'GIT_SHALLOW_FILE',
 ];
+/** What a child is given: no question at the terminal, nothing fetched on the way, no replaced commit. */
+const GIVEN_VARIABLES = { GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' };
+/** For what is read off the history: with a commit-graph git answers without reading the commits, even for one that is gone. */
+const WHOLE_HISTORY = ['-c', 'core.commitGraph=false'];
 
 const NONE = 'none';
 const VALUE_KEYS = ['wt', 'worktree', 'run-dir', 'issues', 'issue', 'head', 'log', 'contract', 'task'];
@@ -64,13 +75,18 @@ const NONE_KEYS = ['head', 'log', 'contract', 'task'];
 const ABSENT = 'missing';
 const NOT_A_DIRECTORY = 'not a directory';
 const NOT_A_FILE = 'not a file';
+/** `given` of the `base` row while HEAD has not been read. */
+const UNREAD_HEAD = 'HEAD';
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const REMOTE_DEVELOP = /^([0-9a-f]{40})\trefs\/heads\/develop\n?$/;
 const ISSUE = /^[1-9]\d*$/;
 /** What could move the cursor or start a line of its own where the output is read. */
-const CONTROL = /[\p{Cc}\u2028\u2029]/u;
 const CONTROLS = /[\p{Cc}\u2028\u2029]/gu;
+/** What a reason must not hold: those, and what is not seen or turns the direction of the text. */
+const HIDDEN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+/** What a reason needs one of. */
+const VISIBLE = /[^\s\p{Default_Ignorable_Code_Point}]/u;
 const NEXT_STEP = '始めない。対応は docs/orchestrate/exit-codes.md の run-preflight の節';
 
 const USAGE = `usage: run-preflight.mjs --wt <worktree id> --worktree <path> --run-dir <dir> --issues <range> --issue <N>
@@ -126,8 +142,8 @@ export function parseArgs(argv) {
       const name = equals < 0 ? value : value.slice(0, equals);
       const reason = equals < 0 ? '' : value.slice(equals + 1);
       if (name !== 'base') return { error: `--override is for base alone (${name})` };
-      if (CONTROL.test(reason)) return { error: '--override base: the reason must be one line without control characters' };
-      if (reason.trim() === '') return { error: '--override base needs a reason' };
+      if (HIDDEN.test(reason)) return { error: '--override base: the reason must be one line without control or invisible characters' };
+      if (!VISIBLE.test(reason)) return { error: '--override base needs a reason that can be seen' };
       override = reason.trim();
       continue;
     }
@@ -183,8 +199,8 @@ function holdsIssue(issues, issue) {
 
 /** @param {Io} io */
 function childEnv(io) {
-  const env = { ...io.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
-  for (const name of GIT_PLACE_VARIABLES) delete env[name];
+  const env = { ...io.env, ...GIVEN_VARIABLES };
+  for (const name of DROPPED_VARIABLES) delete env[name];
   return env;
 }
 
@@ -223,10 +239,10 @@ function child(io, { cmd, args, shown, capMs, input }) {
 /**
  * @param {Io} io
  * @param {string[]} args
- * @param {{ capMs?: number, input?: string }} [options]
+ * @param {{ capMs?: number, input?: string, flags?: string[] }} [options]
  */
-const git = (io, args, { capMs = GIT_CAP_MS, input } = {}) =>
-  child(io, { cmd: 'git', args: ['-C', io.worktree, ...args], shown: `git ${args.slice(0, 2).join(' ')}`, capMs, input });
+const git = (io, args, { capMs = GIT_CAP_MS, input, flags = [] } = {}) =>
+  child(io, { cmd: 'git', args: ['-C', io.worktree, ...flags, ...args], shown: `git ${args.slice(0, 2).join(' ')}`, capMs, input });
 
 /**
  * The stdout of a child that ended 0.
@@ -400,19 +416,21 @@ function readRemote(io) {
  * @returns {{ held: boolean } | { failed: string }}
  */
 function isAncestor(io, ancestor, of) {
-  const result = git(io, ['merge-base', '--is-ancestor', ancestor, of]);
+  const result = git(io, ['merge-base', '--is-ancestor', ancestor, of], { flags: WHOLE_HISTORY });
   if ('failed' in result) return result;
   if (result.status !== 0 && result.status !== 1) return { failed: result.exit };
   return { held: result.status === 0 };
 }
 
 /**
- * How HEAD stands to the remote's develop.
+ * How the branch stands to the remote's develop. `head` is the commit that was read and is shown: HEAD may
+ * have moved since.
  * @param {Io} io
+ * @param {string} head
  * @param {string} develop
  * @returns {{ kind: 'contains' | 'behind' | 'diverged' | 'not-contained' } | { failed: string }}
  */
-function compareWithDevelop(io, develop) {
+function compareWithDevelop(io, head, develop) {
   const object = textOf(git(io, ['cat-file', '--batch-check'], { input: `${develop}\n` }));
   if ('failed' in object) return object;
   // By the words alone: the status is 0 for a commit that is not here too.
@@ -420,7 +438,7 @@ function compareWithDevelop(io, develop) {
   if (!here && object.text !== `${develop} missing\n`) return { failed: `git cat-file: 知らない答え（${brief(object.text) || '空'}）` };
 
   if (here) {
-    const contains = isAncestor(io, develop, 'HEAD');
+    const contains = isAncestor(io, develop, head);
     if ('failed' in contains) return contains;
     if (contains.held) return { kind: 'contains' };
   }
@@ -432,20 +450,21 @@ function compareWithDevelop(io, develop) {
   if (shallow.text.trim() !== 'false') return { failed: `git rev-parse --is-shallow-repository: 知らない答え（${brief(shallow.text) || '空'}）` };
 
   if (here) {
-    const behind = isAncestor(io, 'HEAD', develop);
+    const behind = isAncestor(io, head, develop);
     if ('failed' in behind) return behind;
     return { kind: behind.held ? 'behind' : 'diverged' };
   }
-  // The commit is not here. HEAD does not hold it only if the history can be read to its end.
-  const count = textOf(git(io, ['rev-list', '--count', 'HEAD']));
+  // The commit is not here. The branch does not hold it only if the history can be read to its end.
+  const count = textOf(git(io, ['rev-list', '--count', head], { flags: WHOLE_HISTORY }));
   if ('failed' in count) return count;
   return /^\d+\n?$/.test(count.text) ? { kind: 'not-contained' } : { failed: `git rev-list: 知らない答え（${brief(count.text) || '空'}）` };
 }
 
+const TAKE_IN = '作業木で `git fetch origin develop` をして取り込む。取り込むと HEAD が変わるので、次は `--head` も新しくする';
 const BASE_ADVICE = {
-  behind: 'develop が先に進んでいる（枝に自分のコミットは無い）。`git fetch origin develop` をして取り込む',
-  diverged: 'develop と枝が分かれている。`git fetch origin develop` をして取り込む',
-  'not-contained': '今の develop が手元に無い。先に `git fetch origin develop` をして取り込む。分かれているかはまだ言えない',
+  behind: `develop が先に進んでいる（枝に自分のコミットは無い）。${TAKE_IN}`,
+  diverged: `develop と枝が分かれている。${TAKE_IN}`,
+  'not-contained': `今の develop が手元に無い。先に${TAKE_IN}。分かれているかはまだ言えない`,
 };
 
 /**
@@ -458,7 +477,7 @@ const BASE_ADVICE = {
 function readBase(io, head) {
   const remote = readRemote(io);
   const develop = 'sha' in remote ? remote.sha : null;
-  const given = 'sha' in head ? head.sha : 'HEAD';
+  const given = 'sha' in head ? head.sha : UNREAD_HEAD;
   const unreadable = (unread, passable) => ({
     reading: settle(given, { unread, problems: [], agreed: null }),
     kind: null,
@@ -468,7 +487,7 @@ function readBase(io, head) {
   if ('failed' in head) return unreadable([head.failed, ...('failed' in remote ? [remote.failed] : [])], false);
   if ('failed' in remote) return unreadable([remote.failed], true);
 
-  const compared = compareWithDevelop(io, remote.sha);
+  const compared = compareWithDevelop(io, head.sha, remote.sha);
   if ('failed' in compared) return unreadable([compared.failed], false);
   const { kind } = compared;
   if (kind === 'contains') {
@@ -503,10 +522,13 @@ function readRunDir(io, runDir) {
 }
 
 /**
+ * The `record` row. `fresh` says that the record file is not there: before the first record that is usual, and
+ * is for people only.
  * @param {Io} io
- * @param {{ issues: string, issue: number, log: string | null }} asked
+ * @param {{ runDir: string, issues: string, issue: number, log: string | null }} asked
+ * @returns {{ reading: Reading, fresh: boolean }}
  */
-function readRecord(io, { issues, issue, log }) {
+function readRecord(io, { runDir, issues, issue, log }) {
   /** @type {string[]} */
   const unread = [];
   /** @type {Problem[]} */
@@ -514,6 +536,13 @@ function readRecord(io, { issues, issue, log }) {
   if (!holdsIssue(issues, issue)) {
     problems.push({ given: String(issue), found: issues, why: `範囲 ${issues} に #${issue} が無い。--issues か --issue を直す` });
   }
+  const file = runLogPath(runDir, issues);
+  const record = look(() => io.fs.statSync(file).isFile(), file);
+  if ('failed' in record) unread.push(record.failed);
+  else if ('value' in record && !record.value) {
+    problems.push({ given: file, found: NOT_A_FILE, why: `記録のファイル ${oneLine(path.basename(file))} の名の所に、ファイルでない物が在る` });
+  }
+  const fresh = 'absent' in record;
   if (log !== null) {
     // The link itself: one that leads nowhere is there too, and the log cannot be made over it.
     const there = look(() => io.fs.lstatSync(log), log);
@@ -525,16 +554,8 @@ function readRecord(io, { issues, issue, log }) {
       problems.push(...parent.problems.map((problem) => ({ given: log, ...problem })));
     }
   }
-  if (log === null && problems.length === 0) return givenNone();
-  return settle(log ?? NONE, { unread, problems, agreed: ABSENT });
-}
-
-/** What the record file will be, for people only: before the first record it is not there, and that is usual. */
-function recordNote(io, runDir, issues) {
-  const file = runLogPath(runDir, issues);
-  const there = look(() => io.fs.statSync(file), file);
-  if ('failed' in there) return `記録のファイル: ${there.failed}`;
-  return 'absent' in there ? `記録のファイル ${path.basename(file)} は新しく作られる` : null;
+  if (log === null && unread.length === 0 && problems.length === 0) return { reading: givenNone(), fresh };
+  return { reading: settle(log ?? NONE, { unread, problems, agreed: ABSENT }), fresh };
 }
 
 /** @typedef {{ id: string, worktreeId: string, contractPath: string | null }} Task */
@@ -636,10 +657,13 @@ function exitOf(rows) {
 
 /** The line of one row for people. */
 function lineOf({ name, answer, kind, given, found, reason, override, used }, note) {
-  const parts = [`${name}: ${answer}${kind === null ? '' : ` (${kind})`}`, `渡した値 ${oneLine(given)}`];
+  const parts = [`${name}: ${answer}${kind === null ? '' : ` (${kind})`}`];
+  // No argument gives `base` its value, so its two are called what they are.
+  if (name !== 'base') parts.push(`渡した値 ${oneLine(given)}`);
+  else parts.push(given === UNREAD_HEAD ? '枝の HEAD は読めていない' : `枝の HEAD ${oneLine(given)}`);
   // A log that is not there yet is what is wanted: "missing" would read as an error.
   if (name === 'record' && answer === 'ok') parts.push('まだ無い（これから書く）');
-  else if (found !== null) parts.push(`在る値 ${oneLine(found)}`);
+  else if (found !== null) parts.push(`${name === 'base' ? 'リモートの develop' : '在る値'} ${oneLine(found)}`);
   if (reason !== null) parts.push(oneLine(reason));
   if (note !== null) parts.push(oneLine(note));
   if (override !== null) {
@@ -686,14 +710,14 @@ function runMain(argv, deps, stdout, stderr) {
   const head = root === null ? null : readHead(io);
   const base = head === null ? null : readBase(io, head);
   const task = options.task === NONE ? null : readTask(io, options.task);
-  const record = readRecord(io, { issues: options.issues, issue: options.issue, log });
+  const { reading: record, fresh } = readRecord(io, { runDir, issues: options.issues, issue: options.issue, log });
   const runDirRead = readRunDir(io, runDir);
 
   const headRow = options.head === NONE ? givenNone() : head === null ? noPlace(options.head) : judgeHead(options.head, head);
   const contractRow = contract === null ? givenNone() : root === null ? noPlace(contract) : readContract(io, root, contract, task);
   const { override } = options;
   const rows = [
-    rowOf('base', base === null ? noPlace('HEAD') : base.reading, {
+    rowOf('base', base === null ? noPlace(UNREAD_HEAD) : base.reading, {
       kind: base?.kind ?? null,
       override,
       used: override !== null && base?.passable === true,
@@ -707,12 +731,17 @@ function runMain(argv, deps, stdout, stderr) {
   ];
   const exit = exitOf(rows);
 
-  const notes = [
-    runDirRead.answer === 'ok' ? recordNote(io, runDir, options.issues) : null,
-    log !== null && record.given !== log ? `ログ ${log}` : null,
-  ].filter((note) => note !== null);
+  const recordNotes = [
+    ...(runDirRead.answer === 'ok' && fresh ? [`記録のファイル ${path.basename(runLogPath(runDir, options.issues))} は新しく作られる`] : []),
+    ...(log !== null && record.given !== log ? [`ログ ${log}`] : []),
+  ];
+  /** @type {Record<string, string | null>} */
+  const notes = {
+    record: recordNotes.length > 0 ? recordNotes.join('、') : null,
+    task: options.task === NONE ? null : `task ${options.task}`,
+  };
   stderr('run-preflight: 走りの前の照らし。読むだけで、許可・予約ではない');
-  for (const row of rows) stderr(lineOf(row, row.name === 'record' && notes.length > 0 ? notes.join('、') : null));
+  for (const row of rows) stderr(lineOf(row, notes[row.name] ?? null));
   stderr(`run-preflight: exit ${exit}`);
   if (exit !== 0) stderr(NEXT_STEP);
   if (options.json) {

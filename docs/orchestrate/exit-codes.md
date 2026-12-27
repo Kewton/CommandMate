@@ -291,7 +291,7 @@ node scripts/orchestrate/flow-preflight.mjs \
 | `path` | `commandmate ls` の `--wt` の道と `--worktree` が同じ場所で、そこが git の作業木の一番上か |
 | `head` | `--head` が作業木の HEAD と同じか |
 | `run-dir` | `--run-dir` のフォルダーが在るか |
-| `record` | `--issue` が `--issues` の範囲に在るか。`--log` のファイルがまだ無く、置くフォルダーが在るか（`--log none` でも範囲は見る） |
+| `record` | `--issue` が `--issues` の範囲に在るか。`--log` のファイルがまだ無く、置くフォルダーが在るか。記録のファイル（`run-<範囲>.jsonl`）を調べられるか（まだ無いのは普通）。`--log none` でも、範囲と記録のファイルは見る |
 | `contract` | `--contract` が作業木の中のファイルか。`--task` も渡した時は、その task の契約と同じファイルか |
 | `task` | `--task` が `--wt` の作業木の物か |
 
@@ -302,7 +302,7 @@ node scripts/orchestrate/flow-preflight.mjs \
 node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
   --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
   --head none --log <自己確認のログ> --contract .commandmate/tasks/issue-<N>.yaml --task <task id> \
-  && <自己確認の走り> > <自己確認のログ> 2>&1
+  && { <自己確認の走り>; } > <自己確認のログ> 2>&1
 
 # 正式な検証: 全部を渡す。ログは wait-verify.mjs の --log と同じ物
 node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
@@ -318,6 +318,7 @@ node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
 ```
 
 - `&&` でつなぎ、間にパイプ（`| tee` など）を置かない。パイプの番号は最後の命令の物なので、0 以外が消えて走りが始まる
+- 走りが 2 つ以上の命令なら、`{ …; }` で囲むか 1 本の台本にする。囲まないと、`;` や改行の後の命令は 0 以外でも始まり、`> <ログ>` にも残らない。`{ …; }` の番号は最後の命令の物なので、中は `&&` でつなぐ。台本の中で呼ぶ時は `run-preflight.mjs … || exit $?`
 - `--log` のファイルを先に作らない（全体を `( … ) > <ログ>` で囲む形も、先に作る）。在れば 63
 - 古い枝の作業木にはこの台本が無いので、develop の checkout の道から呼ぶ
 - 相対の道は、`--contract` だけ作業木から、ほか（`--worktree`・`--run-dir`・`--log`）は流した場所から解く。解いた絶対の道が出る
@@ -330,8 +331,8 @@ node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
 | exit | 意味 | 対応 |
 |---|---|---|
 | 0 | 食い違いも読めない物も無い。または、残るのが `base` だけで、効く上書きが在る | 走りを始める。`not-checked` の行は照らしていない |
-| 63 | 食い違いが在る | 始めない。`mismatch` の行の「渡した値」と「在る値」を見る。`base` の `behind`（枝に自分のコミットが無い）・`diverged`（在る）は、develop を取り込んでから流し直す。`not-contained`（今の develop が手元に無い）は、先に `git fetch origin develop` をして取り込む（分かれているかは、まだ言えない）。ほかの行は、渡した名前・道を直す。`path` で一覧に id が無い時は、一覧の遅れ（`commandmate sync`）か、別のサーバーを読んでいる（`CM_PORT`） |
-| 61 | 読めない物が在る | 始めない。**「合っている」と読まない**。`unreadable` の行の理由を直して流し直す。例: `git ls-remote` の失敗・時間切れ、浅い clone で develop を含むと言えない（`git fetch --unshallow`）、`--worktree` が git のリポジトリでないフォルダー、`commandmate` が答えない、task に契約の道が無いのに `--contract` を渡した |
+| 63 | 食い違いが在る | 始めない。`mismatch` の行の「渡した値」と「在る値」（`base` の行は「枝の HEAD」と「リモートの develop」）を見る。`base` の `behind`（枝に自分のコミットが無い）・`diverged`（在る）・`not-contained`（今の develop が手元に無い。分かれているかは、まだ言えない）は、どれも作業木で `git fetch origin develop` をして取り込んでから流し直す。取り込むと HEAD が変わるので、`--head` も新しくする。ほかの行は、渡した名前・道を直す。記録のファイルの名の所にフォルダーが在る時も 63。`path` で一覧に id が無い時は、一覧の遅れ（`commandmate sync`）か、別のサーバーを読んでいる（`CM_PORT`） |
+| 61 | 読めない物が在る | 始めない。**「合っている」と読まない**。`unreadable` の行の理由を直して流し直す。例: `git ls-remote` の失敗・時間切れ、浅い clone で develop を含むと言えない（`git fetch --unshallow`）、`--worktree` が git のリポジトリでないフォルダー、`commandmate` が答えない、`--task` の id が違う・その task が無い、記録のファイルを調べられない、task に契約の道が無いのに `--contract` を渡した |
 | 2 | 使い方の誤り（旗の欠け・`--issues` の形・40 桁でない `--head`・理由の無い上書きなど）。何も読んでいない。上書きできない | stderr の 1 行目を読み、引数を直す |
 | 1 | 想定外 | stderr の最後の行 |
 
@@ -339,7 +340,7 @@ node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
 
 - 効くのは 2 つ: 枝が develop を含まない時（`behind`・`diverged`・`not-contained`）と、`git ls-remote` を読めない時
 - 効かない物: 浅い clone・壊れた履歴・知らない git の答え・HEAD を読めない時（61 のまま。「効かない」と出る）と、`base` のほかの行の全部
-- 理由は 1 行で（制御文字が在れば exit 2）、許しの出どころ（誰が・いつ）を書く。道具は中身を判定しない
+- 理由は 1 行で、見える字が要る（制御の字・見えない字が在れば exit 2）。許しの出どころ（誰が・いつ）を書く。道具は中身を判定しない
 - 前の命令から写さない。付けずに流し、出た答えを見てから足す
 - 正式な検証では、PM の可の後だけ
 - 答えは `mismatch`・`unreadable` のまま残り、`overridden: <理由>` が付く。合っている時は「使われなかった」と出る
@@ -353,6 +354,7 @@ node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
 - 範囲の外の Issue を途中で同じ記録に足す使い方は、63 になる
 - item の違いは見ない（precheck が先に止める。#4974）
 - 未コミットの変更は見ない（自己確認の一覧・precheck・`record-verify` が見る）
+- git の設定を環境の変数（`GIT_CONFIG_COUNT`・`GIT_CONFIG_PARAMETERS`）で渡している使い方（認証・`insteadOf`）では、それを git に渡さないので、`git ls-remote` が読めず 61 になる事がある。設定のファイルに書いた物は効く
 
 ## 1-5 record-verify の exit code
 
