@@ -2880,14 +2880,14 @@ describe('remote: Issue #5002', () => {
     });
   });
 
-  it('Provider を起こす時と終わった後に、足した SIGINT の受け手が残っていない（対照）', async () => {
+  it('足した SIGINT の受け手は、Provider を起こす時は 1 つ、終わった後は 0（対照）', async () => {
     const world = freshWorld('opens-now');
     const end = await observeRemote(world);
     expect({
       exitCode: end.exitCode,
       addedAtProviderStart: world.providerStarts.map((start) => start.sigintAdded),
       sigintLeft: end.sigintLeft,
-    }).toStrictEqual({ exitCode: 0, addedAtProviderStart: [0], sigintLeft: 0 });
+    }).toStrictEqual({ exitCode: 0, addedAtProviderStart: [1], sigintLeft: 0 });
   });
 
   it('Provider の起動が失敗した時は、サーバーを 1 回止めて 3（対照）', async () => {
