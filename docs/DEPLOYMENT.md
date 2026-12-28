@@ -311,6 +311,8 @@ sudo systemctl status commandmate
 
 サーバーは、起動し直しても直らない失敗（データベースを使えない、設定が誤っているなど）では、待ち受けを開かずに終了コード 78 で終わります（[ログの読み方](./user-guide/troubleshooting.md#データベースを使えずサーバーが終わる)）。このときに何度も起動し直さないようにする設定は、systemd では `[Service]` の `RestartPreventExitStatus=78`、PM2 では `pm2 start` の `--stop-exit-codes 78`（`--` より前に付けます）です。どちらも CommandMate では実機で確かめていません。証明書（`CM_HTTPS_CERT`・`CM_HTTPS_KEY`）のファイルが無い・読めない・大きすぎるときは終了コード 2 で終わり、この設定では止まりません。
 
+認証なしで起動し、`commandmate remote` の公開が同じポートを向いたまま残っている時と、その記録を読めない時も、待ち受けを開かずに 78 で終わります（Issue #5021）。サーバーは公開を閉じません。機械の起動時の自動の起動（systemd・PM2）も同じで、公開を片付けるまで開きません。HOME の下の `.commandmate` を読めない利用者で起動した時は、公開した事が無くても断ります。次にする事は [`commandmate remote`](./user-guide/cli-operations-guide.md#commandmate-remote) を参照してください。
+
 ## セキュリティ
 
 ### リバースプロキシ認証（推奨）

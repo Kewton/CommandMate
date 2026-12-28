@@ -4413,7 +4413,7 @@ Update available: yes
 | 0 | SUCCESS | 更新完了・スキップ・キャンセル・`--check`（応答確認が緩和された場合も含む） |
 | 2 | CONFIG_ERROR | 非対話環境で `--yes` が指定されていない |
 | 3 | START_FAILED | 更新は成功したが、再起動後のサーバーを確認できない（ロールバック不要） |
-| 4 | STOP_FAILED | サーバーを停止できず中止（**何も変更していない**） |
+| 4 | STOP_FAILED | サーバーを停止できず中止／`remote` の公開が残っていて進めないので、停止の前に中止。どちらも**新しい版は入れていない**（公開だけは、もう閉じている事がある） |
 | 5 | UPDATE_FAILED | npm registry照会・`npm install -g`・バージョン検証のいずれかに失敗 |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
@@ -4422,6 +4422,11 @@ Update available: yes
 - **起動オプションは復元されません**: 再起動後は `.env` の設定のみで起動します。`--auth` / `--auth-expire` / `--cert` / `--key` / `--allow-http` / `--allowed-ips` / `--trust-proxy` / `--port` / `--dev` を使っていた場合は、update 後に手動で起動し直してください（`--auth` は起動のたびに新しいトークンが生成されます）。
 - **worktree用サーバー（`--issue`）は対象外**: 停止も再起動もされません。`npm install -g` がパッケージディレクトリ（`dist/` / `.next/`）を置換するため、稼働中のworktreeサーバーは異常終了する可能性があります。update **前**に `commandmate stop --issue <number>`、update 後に `commandmate start --issue <number>` を実行してください（稼働中の場合は警告が表示されます）。
 - **メインサーバーが停止中の場合**: 更新のみを行い、サーバーは起動しません。
+- **`remote` の公開が残っている場合（Issue #5021）**: 起動し直すサーバーが認証なしで、公開が同じポートを向いていれば、サーバーを止める前に公開を閉じます。
+  - 進めない時は、サーバーを止めず、新しい版も入れずに exit 4 で終わります。`Update aborted (nothing was changed).` なら公開にも触っていません。`Update aborted (the server was not stopped and nothing was installed).` なら、公開を閉じるのを試みた後です。理由の行と次にする事は [commandmate remote](#commandmate-remote) を見てください。
+  - 公開を閉じた後にサーバーを停止できなければ、`Failed to stop the server. Update aborted (the remote session is already closed).` と出して exit 4 で終わります。
+  - 新しい版を入れた後の起動し直しで断られた時は、`Update failed:` の後に理由を出して exit 99 で終わります。サーバーは止まっていて、新しい版は入っています。公開を片付けてから起動してください。
+  - 公開を閉じた後に更新が失敗しても、公開は戻りません。
 - **認証・IP制限・自己署名証明書の環境**: 再起動後の応答確認が「サーバー応答の確認のみ」に緩和され、警告付きで成功（exit 0）します。厳密に確認するには `CM_AUTH_TOKEN` を設定して実行してください。
 - **EACCES（権限エラー）**: `sudo` で再実行しないでください。[CLIセットアップガイドの権限エラー（EACCES）](./cli-setup-guide.md#権限エラーeacces) の手順で npm のグローバルディレクトリ権限を修正します。
 - **失敗時のロールバック**: 更新前のバージョンに戻すコマンドが表示されます（`npm install -g commandmate@<更新前のバージョン>`）。
@@ -4470,8 +4475,34 @@ commandmate remote status --json                # 機械可読出力
   - `The CommandMate server that was running was stopped and has not been started again.` も出た時: 動いていた認証なしのサーバは止まったままです。要るなら、前の公開を閉じたと確かめてから起動し直してください
   - 前の公開を閉じた後に新しい公開が失敗しても、前の公開は戻りません。前の公開を閉じられずに終わった時も、前の公開のまだ使っていない QR は使えなくなります
   - 前の公開を閉じている間の Ctrl+C は、片付けをせずにすぐ終わります。閉じたと確かめる前なら記録は残るので、`commandmate remote stop` で閉じられます
+- **公開を残したまま、認証なしでサーバを起動する時（Issue #5021）**: `commandmate start`（`--daemon` を付けても付けなくても同じ。引数なしの `commandmate` も同じ）は、起動の前に、残った公開が同じポートを向いていないかを確かめます。向いていれば、公開を閉じてから起動します。閉じたと確かめられなければ、起動せず exit 3 で終わります。期限の切れた記録と、公開の途中の記録も、同じに扱います。`--auth` を付ければ起動できますが、残った公開は閉じません。断る時の行は `Refusing to start without authentication:` で始まり（`--daemon` と引数なしでは、その前に `Failed to start daemon:` が付きます）、その続きで、次にする事が決まります。この行が出た時、サーバは起動していません
+  - `The earlier <Provider> session is no longer open.` と出て、そのまま起動した時: 公開を閉じてから起動しています。する事はありません
+  - `the earlier <Provider> session on port <ポート> could not be confirmed closed; it may still be reachable.` と出た時: 閉じたと確かめられていません。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
+  - `another "commandmate remote" recorded a session on port <ポート> while the earlier one was being closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
+  - `the earlier <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してから、もう一度起動してください
+  - `port <ポート> may still be published by <Provider> (recorded in <記録の道>).` と出た時: 別の入れ方の CLI（グローバルに入れた物と、checkout の物）が公開した記録です。ここからは閉じません。次の行の `from the installation that opened it` の後のかっこの中が、その置き場です。`~/.commandmate` ならグローバルに入れた CLI で、ほかの場所ならそのディレクトリで、その checkout の CLI で `commandmate remote stop` を実行してください
+  - `port <ポート> may still be published by <Provider>, and something is already listening on 127.0.0.1:<ポート>, so the session was not closed.` と出た時: 公開の先で何かが動いているので、公開には触っていません。先にそのポートのサーバを止めるか、別のポートで起動してください
+  - `the remote session record cannot be read (<道>).` か `a marker of a remote session record cannot be read (<道>).` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。消すファイルは、かっこの中の物です
+  - `the list of remote session records cannot be read (<道>).` と出た時: かっこの中のディレクトリの権限を直してください
+  - `commandmate remote --auth remote-only` が起動するサーバも、この PC で使う側のポートは認証なしなので、同じに確かめます。断る時は、`Refusing to start without authentication:` の所だけが `Refusing to start: port <ポート> would accept requests without authentication, and` に替わります。その前の `Failed to start daemon:` は、`--daemon` の時と同じに付きます。公開せず exit 3 で終わります。片付けた後は、画面の案内のとおり `commandmate remote` をもう一度実行してください
+  - CLI を通さない起動（`npm start`・PM2・systemd）では、サーバが自分で確かめます。公開は閉じません。同じポートを向いた公開が残っているか、記録を読めなければ、待ち受けを開かずに終了コード 78 で終わります。行の読み方は上と同じです。確かめる事自体に失敗した時も、`The startup stopped before opening the port: could not check for an open remote session:` と出して 78 で終わります
+- **公開を残したまま、サーバを止める時（Issue #5021）**: `commandmate stop` は、先に公開を閉じ、次にサーバを止めます。公開を閉じたと確かめられなくても、サーバは止めにいきます。その時は exit 4 で終わります。サーバが動いていなかった時も、残った公開を閉じます。`commandmate stop --issue <番号>` が公開を閉じるのは、公開の向くポートがその worktree サーバのポートと同じで、メインサーバがそのポートで動いていない時だけです
+  - `The server was stopped, but the <Provider> session could not be confirmed closed; it may still be reachable.` と出た時（止めたサーバが無ければ `The <Provider> session could not be confirmed closed; it may still be reachable.`）: 認証なしで起動する前に、公開を片付けてください。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
+  - `Another "commandmate remote" recorded a session while the server was being stopped; it was not closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
+  - `The <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してください
+  - `The remote session record cannot be read (<道>), so it could not be confirmed that no session is open.` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。`--issue` を付けた時は、終わりが `so no session was closed.` の知らせだけで、終了コードは変わりません
+  - 公開を閉じる分だけ、終わるまでの時間が延びます。スマホの画面が開いたままだと、Tunnel が通信の終わりを待つので、30 秒ほどかかる事があります（待ちの上限から数えた値で、測っていません。上限は下の「remote stop は推測で片付けない」を見てください）。その間に Ctrl+C を押すと、サーバは止まらず、記録も残ります。もう一度 `commandmate stop` を実行してください
+- **公開を残したまま、端末で `commandmate update` を実行する時（Issue #5021）**: 起動し直すサーバが認証なしで、公開が同じポートを向いていれば、サーバを止める前に公開を閉じます。進めない時は、サーバを止めず、新しい版も入れずに exit 4 で終わります。行は `Cannot update: the restarted server would accept requests without authentication on port <ポート>, and` で始まり、続きの読み方は `commandmate start` の時と同じです
+- **上の確かめが届かない時・断り続ける時（Issue #5021）**
+  - **見つけられない公開**: 次の公開は見つけられないので、同じポートなら認証なしのまま起動します。先に自分で閉じてください
+    - この確かめが入る前の版の CLI で、checkout から公開した物（グローバルに入れた CLI からは見えません）
+    - 公開したまま、その checkout のディレクトリを消した物
+    - HOME が違う利用者で公開した物（`sudo` での起動や、別の利用者の PM2・systemd からは見えません）
+    - 記録が残っていない物（下の「片付かない場合」の手順 3）
+  - **断り続ける時**: HOME の下の `.commandmate` を読めない利用者で起動すると、公開した事が無くても、認証なしの起動は断られます。Tailscale で公開した記録は、Tailscale が切れている間や、公開した時と名前が違う間は閉じたと確かめられないので、期限が切れていても断り続けます（直し方は下の「Tailscale の警告に」で始まる項目）
+  - checkout から公開すると、`~/.commandmate/remote-records/` に小さなファイルが 1 つ残ります。ほかの入れ方の CLI が、記録の場所を見つけるための物です。消す必要はありません
 - **認証なしのサーバを止めて起動し直していた場合**: その後に取り消し・失敗しても、前のサーバは戻りません（何も動いていない状態で終わります）。要るなら起動し直してください
-- **片付かない場合**: `Could not confirm that` で始まる行が出た時、`remote` が `kill -9` や停電で止まった時、前の版の CLI を公開の途中で止めた時は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。`Cancelling: nothing will be published.` が出ていれば公開の前の取り消しで、片付けは `remote` がします。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
+- **片付かない場合**: `Could not confirm that` で始まる行が出た時、`remote` が `kill -9` や停電で止まった時、前の版の CLI を公開の途中で止めた時は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。`Cancelling: nothing will be published.` が出ていれば公開の前の取り消しで、片付けは `remote` がします。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（いまの CLI とサーバは、残った公開を見つければ、閉じるか、起動を断ります。前の版の CLI や、上の「見つけられない公開」では、同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
   1. `commandmate remote status` で、セッションの記録が在るかを見ます。`This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".` と出たら、公開の途中の記録です。ほかの端末で `commandmate remote` が動いていなければ、手順 2 で閉じます。記録のファイルが在っても読めない時は、記録が無い時と同じ表示になります
   2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください。exit 4 で終わったら、手順 4 の下の「`remote stop` が exit 4 のままの時」へ進んでください
   3. 記録が無ければ `commandmate remote stop` は何も片付けません。使った Provider ごとに確かめます
@@ -4493,8 +4524,8 @@ commandmate remote status --json                # 機械可読出力
     - `the serve configuration could not be read, so it was left alone (<理由>).`: 閉じる前に読めませんでした。設定には触っていないので、口は残っているおそれがあります
     - `could not check that it was removed: <理由>.`: 外すコマンドを打った後に読めませんでした。口が閉じたかは分かりません。外すコマンドも失敗していれば、`<理由>` の後に、その理由が `(<理由>)` の形で付きます
   - **画面に `It is not recorded` か `It is no longer recorded` と出た時**: `remote stop` では閉じられません。手がかりは、同じ行の `Check` の後（`process <番号>`、または Serve の `<キー> -> <向き先>`）にしかありません。控えておき、手順 3 の見方で自分の物と確かめてから閉じてください
-  - **記録を権限で読めない時**: `commandmate remote` は公開せず、`Failed to record the remote session:` の後に理由と記録の道を出して exit 3 で終わります。そのファイルの権限を直して手順 1 からやり直すか、手順 3 で口が閉じていると確かめてから、そのファイルを消してください
-  - **記録の字が壊れている・知らない版の時**: `commandmate remote` は記録を「前の公開」と数えず、そのまま新しい公開へ進みます。前の口が残っていると、`--auth remote-only` で公開した時に、**認証なしで外から届く事があります**（Issue #5021）。先に手順 3 で、口が残っていないかを確かめてください
+  - **記録を権限で読めない時**: `commandmate remote` は公開せず、`Failed to record the remote session:` の後に理由と記録の道を出して exit 3 で終わります（`--auth remote-only` では、その前に `the remote session record cannot be read` を含む行で断ります）。認証なしの `commandmate start` は起動せず exit 3、`commandmate stop` はサーバを止めたうえで exit 4、認証なしで起動し直す `commandmate update` は止めずに exit 4 で終わります。そのファイルの権限を直して手順 1 からやり直すか、手順 3 で口が閉じていると確かめてから、そのファイルを消してください
+  - **記録の字が壊れている・知らない版の時**: `commandmate remote`（既定の `--auth all`）は記録を「前の公開」と数えず、そのまま新しい公開へ進みます。記録は上書きされ、前の口の手がかりは無くなるので、先に手順 3 で、口が残っていないかを確かめてください。`--auth remote-only` では公開せず、exit 3 で断ります。認証なしの `commandmate start` は起動せず exit 3、認証なしで起動し直す `commandmate update` は止めずに exit 4 で終わります。`commandmate stop` は、サーバを止めたうえで exit 4 で終わります。`commandmate remote stop` は、読めない記録では何も片付けず exit 0 で終わるので、これでは直りません。**口が残っていないと手順 3 で確かめた後にだけ**、画面に出たファイルを消してください。消すまで、同じ結果が続きます
 
 - **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めないようにしています（起動し直した直後など、まれに止めてしまう事があります）
 
@@ -4519,7 +4550,7 @@ commandmate remote status --json                # 機械可読出力
 | 0 | SUCCESS | 公開・状態表示・停止に成功（`stop` で片付ける記録が無かった場合も含む） |
 | 1 | DEPENDENCY_ERROR | 使える Provider が1つも無い／`--provider` で指定した Provider がこのマシンで使えない |
 | 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった／`pair` で示せるペアリングが無い（公開の途中の記録しか無い時も含む） |
-| 3 | START_FAILED | サーバまたは Provider の起動に失敗／サーバを起動し始めてから公開が済むまでに取り消した（Ctrl+C・SIGTERM・端末を閉じた時）／前の公開を閉じられない、または閉じたと確かめられないので公開しなかった／セッションを記録できない。開きかけたものは閉じにいき、閉じたと確かめられない時は画面で知らせる |
+| 3 | START_FAILED | サーバまたは Provider の起動に失敗／サーバを起動し始めてから公開が済むまでに取り消した（Ctrl+C・SIGTERM・端末を閉じた時）／前の公開を閉じられない、または閉じたと確かめられないので公開しなかった／`--auth remote-only` で、前の記録を読めないか、別の入れ方の CLI の公開が同じポートを向いている／セッションを記録できない。開きかけたものは閉じにいき、閉じたと確かめられない時は画面で知らせる |
 | 4 | STOP_FAILED | Provider を閉じきれなかった、または閉じたと確かめられない（閉じている間に別の記録に替わっていなければ、状態ファイルは残るので再実行できる） |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
@@ -4639,7 +4670,7 @@ This session was still being opened when it was recorded. If no "commandmate rem
 - 閉じる前に、**いまも自分の物か**を確かめます。Tunnel は記録した番号のプロセスが自分の `--pidfile` を持つか、Serve は、向き先が記録と同じ事と、この PC が公開した時の名前で Tailscale につながっている事の両方を見て、合う時だけ閉じます。Serve の設定に自分の `/` が無い時も、その名前でつながっていると確かめるまでは閉じたと言わず、exit 4 で終わります。別の物になっていれば、触らずに閉じ済みとして exit 0 で終わります。見分けられない時は、触らずに exit 4 で終わります。同じポート（`http://127.0.0.1:<ポート>`）へあなたが自分で張り直した `/` は、記録した物と見分けられないので、外す事があります
 - Tunnel は、SIGTERM を送った後、プロセスが終わるのを待ちます。待ちの上限は約 35 秒です。`cloudflared` の公開の説明に、続いている通信を既定で 30 秒まで待つと在るのに合わせた上限で、実際に測った時間ではありません。3 秒たっても終わらない時は `Waiting for the cloudflare-quick session to close. This can take about half a minute.` と出るので、そのまま待ってください（`stop --json` と `status --json` では出ません）。期限切れの `status` が閉じる時も同じです
 - 閉じている間に別の `commandmate remote` が記録を替えた時は、その記録を消しません
-- 閉じきれなかった場合や、閉じたと確かめられない場合は exit 4（STOP_FAILED）で終了します。閉じている間に別の記録に替わっていなければ、状態ファイルは残るので `commandmate remote stop` を再実行できます。4 のまま変わらない時は、上の「片付かない場合」を見てください
+- 閉じきれなかった場合や、閉じたと確かめられない場合は exit 4（STOP_FAILED）で終了します。Provider を扱う部品の一覧を取れない時も、`Failed to close the <Provider> session: <理由>` と出して同じ扱いです（記録は残り、exit 99 ではなく exit 4）。閉じている間に別の記録に替わっていなければ、状態ファイルは残るので `commandmate remote stop` を再実行できます。4 のまま変わらない時は、上の「片付かない場合」を見てください
 - 成功した場合も **CommandMate サーバは止めません**。公開の途中の記録を閉じた時は、サーバが残っているとは限らないので、画面には `Closed the <Provider> session.` とだけ出ます。サーバは `commandmate status` で確かめてください
 
 > **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。記録が無くて `remote stop` が何もしない時は、上の「片付かない場合」の手順で消してください。
@@ -4967,9 +4998,9 @@ commandmate ls --token your-token
 | 0 | SUCCESS | 正常完了 |
 | 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない・agy の群れを止められない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 2 | CONFIG_ERROR | バリデーションエラー（不正なagent, duration等）／更新フローの無いツール（`agents update`） |
-| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`）／公開が済む前の取り消し・前の公開を閉じられない・セッションを記録できない（`remote`） |
+| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`）／`remote` の公開が残っているか、その記録を読めないので、認証なしのサーバーを起動しなかった（`start` / `remote --auth remote-only`）／公開が済む前の取り消し・前の公開を閉じられない・セッションを記録できない（`remote`） |
 | 3 | NOT_IN_SESSION | エージェントセッションの外から実行した（`whoami` / `peers`）。`start` 系の START_FAILED とは別の意味 |
-| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない、または閉じたと確かめられない（`remote stop`） |
+| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない、または閉じたと確かめられない（`remote stop`）／`remote` の公開を閉じたと確かめられない、またはその記録を読めない・消せない（`stop` はサーバーを止めにいったうえで 4、`update` は止めずに中止） |
 | 5 | UPDATE_FAILED | 更新に失敗（`update`: registry照会 / `npm install -g` / バージョン検証、`agents update`: エージェント CLI の更新コマンド） |
 | 10 | PROMPT_DETECTED | wait中にプロンプトを検出 |
 | 11 | UPSTREAM_FAULT | ターン終了時に画面に上流障害があった（`wait --fail-on-upstream-fault`。`ask` は常時）。stderr / `--json` に `id=...`。`id=context-limit` は `instances <wt> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別の instance・別のモデルへ送る（#3936） |
