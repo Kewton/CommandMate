@@ -153,7 +153,7 @@ CommandMate cannot use its database, so it stopped before opening the port.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
-| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on (a certificate file that is missing, unreadable or too large is `2`) | Read `Reason:` and `Next step:`, fix the cause, then start it again. If a line starts with `Refusing to start`, see [commandmate remote](./cli-operations-guide.md#commandmate-remote) in the CLI operations guide |
+| `78` | A failure that starting again does not fix: a wrong setting, a damaged database, a database of a newer version, missing permissions or disk space, a failed migration, and so on (a certificate file that is missing, unreadable or too large is `2`) | Read `Reason:` and `Next step:`, fix the cause, then start it again. If a line starts with `Refusing to start` or contains `could not check for an open remote session`, see [commandmate remote](./cli-operations-guide.md#commandmate-remote) in the CLI operations guide |
 | `1` | Another process is using the port or the database | Stop the server or tool that uses it, then start again. It may work once the port or database is free |
 
 - While another process is using the database, the server waits a second after each failed try and opens it again. A try may itself wait several seconds, so the tries are more than a second apart. Once 60 seconds have passed since the first failure, it makes no new try and ends
