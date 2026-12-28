@@ -2837,7 +2837,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     return { door, text };
   }
 
-  it('[先に赤] 期限切れの status で閉じられない時は、警告の後ろに、もう一度閉じる手を知らせる', async () => {
+  it('期限切れの status で閉じられない時は、警告の後ろに、もう一度閉じる手を知らせる', async () => {
     const world = freshWorld();
     const { text } = openExpiredStuck(world);
     const exit = await settle(() => runRemoteStatus({}));
@@ -2856,7 +2856,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     });
   });
 
-  it('[先に赤] 期限切れの status で閉じられず、その間に別の記録に替わった時は、remote stop を勧めず、調べる物を知らせる', async () => {
+  it('期限切れの status で閉じられず、その間に別の記録に替わった時は、remote stop を勧めず、調べる物を知らせる', async () => {
     const world = freshWorld();
     const { door } = openExpiredStuck(world);
     let otherText = '替わらなかった';

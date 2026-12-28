@@ -740,8 +740,10 @@ export function createTailscaleProvider(
     return found === null ? { state: 'not-served' } : { state: 'served', proxy: found.proxy };
   }
 
+  const CHECK_AND_RETRY = 'Make sure Tailscale is running and connected, then try once more';
+
   const describeUnread = (reason: string): string =>
-    `the serve configuration could not be read, so it was left alone (${reason})`;
+    `the serve configuration could not be read, so it was left alone (${reason}). ${CHECK_AND_RETRY}`;
 
   /**
    * Removes one handler if it is still the one CommandMate installed, and reads
@@ -786,7 +788,7 @@ export function createTailscaleProvider(
     if (after.config === null) {
       return {
         outcome: 'unconfirmed',
-        detail: `could not check that it was removed: ${after.reason}${offProblem}`,
+        detail: `could not check that it was removed: ${after.reason}${offProblem}. ${CHECK_AND_RETRY}`,
       };
     }
     const left = lookUpHandler(after.config, target, key, askNodeStatusWhileClosing);

@@ -1358,7 +1358,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
   const UNREADABLE_REASON = 'tailscale serve exited with 1: tailscaled did not answer';
   const CHECK_AND_RETRY = 'Make sure Tailscale is running and connected, then try once more';
 
-  it('[先に赤] stop: 閉じる前に設定を読めない時は、off を打たず、理由と次の一手を知らせる', async () => {
+  it('stop: 閉じる前に設定を読めない時は、off を打たず、理由と次の一手を知らせる', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onRead = unreadable;
     const outcome = await node.provider.stop(ownHandle());
@@ -1378,7 +1378,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: off の後に設定を読めない時は、消えたと言わず、理由と次の一手を知らせる', async () => {
+  it('stop: off の後に設定を読めない時は、消えたと言わず、理由と次の一手を知らせる', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onRead = () => (node.count(OFF) > 0 ? unreadable() : null);
     const outcome = await node.provider.stop(ownHandle());

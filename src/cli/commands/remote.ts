@@ -1825,6 +1825,12 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
     } else {
       logger.warn(`The remote session expired but could not be closed: ${closed.error ?? 'see below'}`);
       reportStopOutcome(closed.outcome);
+      // With another session's record in its place, a retry would close that one.
+      if (isRemoteStateOnDisk(state)) {
+        logger.info('Run "commandmate remote stop" to try closing it again.');
+      } else {
+        logger.warn(describeUnrecordedSession(state.handle));
+      }
     }
   }
 
