@@ -51,6 +51,7 @@
  * places other installations on this machine record their sessions in.
  */
 
+import { createHash } from 'crypto';
 import {
   chmodSync,
   existsSync,
@@ -241,6 +242,22 @@ export function getRemoteStatePath(): string {
 }
 
 /**
+ * Inside a Vitest worker, refuse to close a session whose record or pairing
+ * file is outside the temporary directory. Does nothing anywhere else.
+ *
+ * The pairing file is looked at by itself: closing removes it first, and its
+ * path comes from the record.
+ *
+ * @param state - The session about to be closed
+ * @throws {RemoteTestPathError} Before anything was touched
+ */
+export function assertTestSessionPaths(state: RemoteState): void {
+  if (!isInsideVitestWorker()) return;
+  assertTestRecordPath(getRemoteStatePath());
+  assertTestRecordPath(state.pairing.filePath);
+}
+
+/**
  * Put `content` at `target` in one step, with mode 0600.
  *
  * Written beside the target and renamed over it, so a failure or a kill at any
@@ -274,13 +291,45 @@ function replaceRecordFile(target: string, content: string | Buffer): void {
 }
 
 /**
+ * Leave a marker in the shared place, so that other installations on this
+ * machine find the record written at `recordPath` (Issue #5021).
+ *
+ * It says only that a session was once recorded there, so it is never removed
+ * and is right whether or not the record still exists. One that already says so
+ * is not written again: finishing a session must not fail for its marker.
+ *
+ * @param recordPath - Absolute path of the record about to be written
+ * @throws When it could not be written
+ */
+function leaveMarker(recordPath: string): void {
+  const sharedDir = getSharedRemoteDir();
+  if (sharedDir === null) return;
+  const place = physicalPath(dirname(recordPath));
+  // Every installation looks there anyway.
+  if (place === physicalPath(sharedDir)) return;
+
+  const name = `${createHash('sha256').update(place).digest('hex').slice(0, 16)}.json`;
+  const markerPath = join(sharedDir, MARKERS_DIR_NAME, name);
+  const present = readMarker(markerPath);
+  if (present !== null && present !== 'none' && present.recordPath === recordPath) return;
+  replaceRecordFile(
+    markerPath,
+    JSON.stringify({ schemaVersion: MARKER_SCHEMA_VERSION, recordPath }, null, 2)
+  );
+}
+
+/**
  * Write the state file with mode 0600, whatever was there before.
  *
  * @param state - The session record to persist
  * @param filePath - Override for the destination, for tests
+ * @throws When it, or the marker that leads to it, could not be written
  */
 export function writeRemoteState(state: RemoteState, filePath?: string): void {
   const target = filePath ?? join(ensureConfigDir(), REMOTE_STATE_FILE_NAME);
+  // The marker first: a session that other installations cannot find must not
+  // be recorded, and so not opened either.
+  if (filePath === undefined) leaveMarker(target);
   replaceRecordFile(target, JSON.stringify(state, null, 2));
 }
 

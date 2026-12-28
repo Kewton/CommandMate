@@ -531,6 +531,10 @@ interface ServerCleared {
   stoppedRunning: boolean;
 }
 
+/** Shown when `up` gives up after it stopped the server that was running. */
+const SERVER_NOT_RESTARTED =
+  'The CommandMate server that was running was stopped and has not been started again.';
+
 /**
  * Make sure the server this session starts is one `remote` can pair with.
  *
@@ -635,9 +639,7 @@ async function closeEarlierSession(stoppedRunning: boolean): Promise<boolean> {
 
   reportEarlierSessionInTheWay(earlier, closed);
   if (stoppedRunning) {
-    logger.warn(
-      'The CommandMate server that was running was stopped and has not been started again.'
-    );
+    logger.warn(SERVER_NOT_RESTARTED);
   }
   return false;
 }
@@ -765,6 +767,8 @@ async function untilCancelled<T>(
 /** What this invocation has put in place, and so what a rollback has to undo. */
 interface RemoteLaunch {
   daemonManager: DaemonManager;
+  /** Whether a running server was stopped to get here. It is not brought back. */
+  stoppedRunning: boolean;
   /** Where the handoff file goes; the server was given this same path. */
   pairingFilePath: string;
   /** Undo for {@link applyRemoteLaunchEnv}. */
@@ -962,7 +966,14 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
     );
     session = await openSessionOrRollback(
       { provider, authScope, sessionToken, remoteIngressPort, port: options.port, pairingTtlMs, expiresMs },
-      { daemonManager, pairingFilePath, restoreEnv, started: null, owned },
+      {
+        daemonManager,
+        stoppedRunning: cleared.stoppedRunning,
+        pairingFilePath,
+        restoreEnv,
+        started: null,
+        owned,
+      },
       cancel.signal
     );
   } finally {
@@ -1425,6 +1436,11 @@ async function rollback(launch: RemoteLaunch, signal: AbortSignal): Promise<void
   launch.restoreEnv();
   await stopStartedServer(launch);
   tellSafely(() => reportOwnSession(launch.owned, signal));
+  // Only for this refusal (Issue #5021): the user has something to clear away
+  // first, and has no server until then.
+  if (launch.stoppedRunning && launch.started?.exposureRefused) {
+    tellSafely(() => logger.warn(SERVER_NOT_RESTARTED));
+  }
 }
 
 /**

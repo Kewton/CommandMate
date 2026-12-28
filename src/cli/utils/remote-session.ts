@@ -5,13 +5,18 @@
  * Design: `docs/design/remote-qr-pairing-1937.md` §6.3, §7.4.
  *
  * Apart from the `remote` command because it is not the only one that has to
- * close a session. The Providers are passed in, and only their types are
- * imported: loading them is left to the commands that close something.
+ * close a session: a server that asks for no token must not be started behind
+ * one, which {@link clearExposure} sees to. The Providers are passed in, and
+ * only their types are imported, so that a command that closes nothing does not
+ * load them.
  *
  * @module remote-session
  */
 
+import { dirname } from 'path';
+
 import { getErrorMessage } from '../types';
+import { isValidTokenHash } from '../../config/auth-config';
 import type {
   RemoteHandle,
   RemoteProvider,
@@ -19,13 +24,39 @@ import type {
   StopOutcome,
 } from '../../lib/remote';
 import { consumePairingHandoff } from '../../lib/security/pairing-code';
+import {
+  isMainPortProtected,
+  judgeExposure,
+  type ExposureVerdict,
+  type UnreadableKind,
+} from '../../lib/server/remote-exposure';
 import { CLILogger } from './logger';
-import { getRemoteStatePath, removeOwnRemoteState, type RemoteState } from './remote-state';
+import {
+  RemoteTestPathError,
+  assertTestSessionPaths,
+  getRemoteStatePath,
+  inspectRemoteRecords,
+  inspectRemoteState,
+  isRemoteStateOnDisk,
+  removeOwnRemoteState,
+  type RemoteState,
+} from './remote-state';
+import { logSecurityEvent } from './security-logger';
+import { isPortInUse } from './server-ready';
 
 const logger = new CLILogger();
 
 /** Lists the Providers, right away or once they are loaded. */
 export type ListProviders = () => readonly RemoteProvider[] | Promise<readonly RemoteProvider[]>;
+
+/**
+ * Load the Providers now. For the commands that seldom close anything: a start
+ * that has no session in its way must not pay for them.
+ */
+export const loadRemoteProviders: ListProviders = async () => {
+  const { createRemoteProviders } = await import('../../lib/remote');
+  return createRemoteProviders();
+};
 
 /** What closing one session came to. */
 export interface CloseResult {
@@ -109,6 +140,8 @@ export async function closeRemoteSession(
   listProviders: ListProviders,
   jsonOnly = false
 ): Promise<CloseResult> {
+  assertTestSessionPaths(state);
+
   // The plaintext token goes first, whatever happens to the Provider (§7.4).
   consumePairingHandoff(state.pairing.filePath);
 
@@ -166,6 +199,7 @@ export async function stopThroughProvider(
     const outcome = await provider.stop(handle);
     return { ok: outcome.reverted, outcome };
   } catch (error) {
+    if (error instanceof RemoteTestPathError) throw error;
     return { ok: false, error: getErrorMessage(error) };
   } finally {
     clearTimeout(notice);
@@ -184,4 +218,284 @@ export function reportStopOutcome(outcome: StopOutcome | undefined): void {
   for (const warning of outcome?.warnings ?? []) {
     logger.warn(`  ${warning}`);
   }
+}
+
+/** The commands that check before they start, or restart, a server. */
+export type GatedCommand = 'start' | 'update';
+
+/** Why a server may not be started, and what is left to do about it. */
+interface Refusal {
+  /** The rest of the sentence that begins with what is being refused. */
+  reason: string;
+  nextSteps: string[];
+  /** For the security log: no path, address, URL or clue. */
+  summary: string;
+  /** Whether everything is as it was before the command. */
+  nothingChanged: boolean;
+}
+
+/**
+ * A server was not started, or not stopped for an update, because it would
+ * answer outsiders without asking for a token (Issue #5021).
+ *
+ * `message` can hold what identifies a session, which belongs on the screen
+ * only. {@link summary} is what may be logged.
+ */
+export class ExposureRefusedError extends Error {
+  readonly nextSteps: readonly string[];
+  readonly summary: string;
+  /** False when a session may have been closed or replaced on the way here. */
+  readonly nothingChanged: boolean;
+
+  constructor(head: string, refusal: Refusal) {
+    super(head + refusal.reason);
+    this.name = 'ExposureRefusedError';
+    this.nextSteps = refusal.nextSteps;
+    this.summary = refusal.summary;
+    this.nothingChanged = refusal.nothingChanged;
+  }
+}
+
+/** What {@link clearExposure} has to know. */
+export interface ExposureCheck {
+  command: GatedCommand;
+  /** The environment the server will really be given, not one worked out again. */
+  env: Readonly<Record<string, string | undefined>>;
+  /** Called only when there is something to close. */
+  listProviders: ListProviders;
+  /**
+   * The port of a running server that the caller stops next. Something listening
+   * there is no reason to leave the session open. Asked only before closing.
+   */
+  portBeingStopped?: () => Promise<number | undefined>;
+}
+
+/** Both Providers forward to the IPv4 loopback address, whatever `CM_BIND` is. */
+const PUBLISHED_HOST = '127.0.0.1';
+
+const UNREADABLE: Readonly<Record<UnreadableKind, string>> = {
+  record: 'the remote session record cannot be read',
+  marker: 'a marker of a remote session record cannot be read',
+  'marker-list': 'the list of remote session records cannot be read',
+};
+
+const GUIDE = 'See "remote" in the CLI operations guide.';
+
+/**
+ * Port the server will listen on, by the rule the server itself uses. A
+ * `CM_PORT` that is set but empty counts as set.
+ */
+function resolveMainPort(env: ExposureCheck['env']): number {
+  const raw = env.CM_PORT === undefined ? env.MCBD_PORT : env.CM_PORT;
+  return parseInt(raw || '3000', 10);
+}
+
+/**
+ * Say why a finding that is not this installation's to close is in the way.
+ *
+ * @param verdict - What was found
+ * @param viaRemote - Whether the way on is `commandmate remote`, not `--auth`
+ * @param nothingChanged - Whether everything is as it was before the command
+ */
+function describeFinding(
+  verdict: Exclude<ExposureVerdict, { kind: 'safe' }>,
+  viaRemote: boolean,
+  nothingChanged: boolean
+): Refusal {
+  if (verdict.kind === 'exposed') {
+    return {
+      reason:
+        `port ${verdict.port} may still be published by ${verdict.provider} ` +
+        `(recorded in ${verdict.path}).`,
+      nextSteps: [
+        `Run "commandmate remote stop" from the installation that opened it (${dirname(verdict.path)}), ` +
+          (viaRemote ? 'then run "commandmate remote" again.' : 'or start with --auth.'),
+      ],
+      summary: `session of another installation in the way, provider=${verdict.provider}`,
+      nothingChanged,
+    };
+  }
+
+  const next =
+    verdict.what === 'marker-list'
+      ? 'Check the permissions of that directory' +
+        (viaRemote ? ', then run "commandmate remote" again.' : ', or start with --auth.')
+      : 'Check that no session is open, then delete that file' +
+        (viaRemote ? ' and run "commandmate remote" again.' : ', or start with --auth.');
+  return {
+    reason: `${UNREADABLE[verdict.what]} (${verdict.path}).`,
+    nextSteps: [`${next} ${GUIDE}`],
+    summary: `remote session ${verdict.what} not readable`,
+    nothingChanged,
+  };
+}
+
+/**
+ * Say why this installation's own session is still in the way after closing it
+ * was tried.
+ *
+ * `remote stop` is suggested only while the record is still that session's: with
+ * another one in its place it would close what another terminal just opened.
+ *
+ * @param session - The session, as it was recorded
+ * @param port - The port it was published on
+ * @param closed - Whether closing it was confirmed
+ * @param stillRecorded - Whether its record is still the one on disk
+ * @param viaRemote - Whether the way on is `commandmate remote`, not `--auth`
+ */
+function describeOwnSession(
+  { provider, handle }: RemoteState,
+  port: number,
+  closed: boolean,
+  stillRecorded: boolean,
+  viaRemote: boolean
+): Refusal {
+  const summary = `earlier session provider=${provider} reverted=${closed} recorded=${stillRecorded}`;
+
+  if (closed && stillRecorded) {
+    return {
+      reason:
+        `the earlier ${provider} session is no longer open, ` +
+        'but its record could not be removed.',
+      nextSteps: [
+        `Delete ${getRemoteStatePath()} and ` +
+          (viaRemote ? 'run "commandmate remote" again.' : 'start again.'),
+      ],
+      summary,
+      nothingChanged: false,
+    };
+  }
+  if (closed) {
+    return {
+      reason:
+        `another "commandmate remote" recorded a session on port ${port} ` +
+        'while the earlier one was being closed.',
+      nextSteps: [
+        'Check it with "commandmate remote status"' +
+          (viaRemote ? ' before you run "commandmate remote" again.' : ', or start with --auth.'),
+      ],
+      summary,
+      nothingChanged: false,
+    };
+  }
+
+  const unconfirmed =
+    `the earlier ${provider} session on port ${port} could not be confirmed closed; ` +
+    'it may still be reachable.';
+  if (!stillRecorded) {
+    return {
+      reason: `${unconfirmed} ${describeUnrecordedSession(handle)}`,
+      nextSteps: [viaRemote ? 'Then run "commandmate remote" again.' : 'Or start with --auth.'],
+      summary,
+      nothingChanged: false,
+    };
+  }
+  return {
+    reason: unconfirmed,
+    nextSteps: [
+      'Run "commandmate remote stop", ' +
+        (viaRemote ? 'then run "commandmate remote" again.' : 'or start with --auth.'),
+      describeWayOut(handle),
+    ],
+    summary,
+    nothingChanged: true,
+  };
+}
+
+/**
+ * Make sure that a server about to be started is not published without a token,
+ * closing this installation's own leftover session when that is what is in the
+ * way (Issue #5021).
+ *
+ * Goes on only when closing was confirmed AND a second look at every record
+ * finds nothing. Either alone is not enough: another terminal can record a
+ * session meanwhile, and a record can vanish while its session stays open.
+ * Nothing is awaited after that second look, so the caller must not wait for
+ * anything else either before it acts on the answer.
+ *
+ * Says nothing, and loads nothing, when nothing is in the way.
+ *
+ * @param check - The server and who asks
+ * @returns Whether a session was closed
+ * @throws {ExposureRefusedError} When the server must not be started
+ */
+export async function clearExposure(check: ExposureCheck): Promise<boolean> {
+  const { command, env } = check;
+  const auth = {
+    tokenValid: isValidTokenHash(env.CM_AUTH_TOKEN_HASH),
+    scope: env.CM_AUTH_SCOPE,
+  };
+  if (isMainPortProtected(auth)) return false;
+
+  const mainPort = resolveMainPort(env);
+  const judge = (): ExposureVerdict =>
+    judgeExposure({ mainPort, ...auth, records: inspectRemoteRecords() });
+  const first = judge();
+  if (first.kind === 'safe') return false;
+
+  // With a usable token and still unprotected, this is `remote --auth
+  // remote-only`: the port made for the phone does ask for the token.
+  const viaRemote = command === 'start' && auth.tokenValid;
+  let head = 'Refusing to start without authentication: ';
+  if (command === 'update') {
+    head =
+      'Cannot update: the restarted server would accept requests without authentication ' +
+      `on port ${mainPort}, and `;
+  } else if (viaRemote) {
+    head = `Refusing to start: port ${mainPort} would accept requests without authentication, and `;
+  }
+
+  if (first.kind === 'unknown' || first.place === 'other') {
+    throw new ExposureRefusedError(head, describeFinding(first, viaRemote, true));
+  }
+
+  const { path, port, provider } = first;
+  const found = inspectRemoteState(path);
+  if (found.kind !== 'record') {
+    // Changed since it was judged a moment ago, so there is no handle to close.
+    const unreadable = { kind: 'unknown', place: 'own', what: 'record', path } as const;
+    throw new ExposureRefusedError(head, describeFinding(unreadable, viaRemote, true));
+  }
+  const session = found.state;
+
+  // A server that answers on the published port may be the one the session was
+  // opened for, and somebody may be using it right now.
+  const stopping = await check.portBeingStopped?.();
+  if (stopping !== port && (await isPortInUse(PUBLISHED_HOST, port))) {
+    throw new ExposureRefusedError(head, {
+      reason:
+        `port ${port} may still be published by ${provider}, and something is already ` +
+        `listening on ${PUBLISHED_HOST}:${port}, so the session was not closed.`,
+      nextSteps: ['Stop the server on that port first, or choose another port.'],
+      summary: `published port in use, session left open, provider=${provider}`,
+      nothingChanged: true,
+    });
+  }
+
+  const closed = await closeRemoteSession(session, check.listProviders);
+  reportStopOutcome(closed.outcome);
+  if (closed.error !== undefined) {
+    logger.error(`Failed to close the ${provider} session: ${closed.error}`);
+  }
+  logSecurityEvent({
+    timestamp: new Date().toISOString(),
+    command,
+    action: closed.ok ? 'success' : 'failure',
+    details: `${command}: earlier session provider=${provider} reverted=${closed.ok}`,
+  });
+
+  const stillRecorded = isRemoteStateOnDisk(session);
+  const second = judge();
+  if (closed.ok && !stillRecorded) {
+    const replaced = second.kind === 'exposed' && second.place === 'own';
+    if (!replaced) logger.success(`The earlier ${provider} session is no longer open.`);
+    if (second.kind === 'safe') return true;
+    if (!replaced) {
+      throw new ExposureRefusedError(head, describeFinding(second, viaRemote, false));
+    }
+  }
+  throw new ExposureRefusedError(
+    head,
+    describeOwnSession(session, port, closed.ok, stillRecorded, viaRemote)
+  );
 }

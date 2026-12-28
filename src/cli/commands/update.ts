@@ -6,7 +6,9 @@
  * Design constraints (see Issue #1194 決定事項):
  * - All dependencies are imported statically at the top level (S3-011). After
  *   step 7 npm replaces the package directory, so a dynamic import()/require()
- *   at that point would fail with MODULE_NOT_FOUND.
+ *   at that point would fail with MODULE_NOT_FOUND. The one exception is the
+ *   remote Providers, loaded only to close a session: when that fails, the
+ *   session counts as not closed and the server is not started (Issue #5021).
  * - isGlobalInstall / npm execution / daemon operations are reached through
  *   separate modules so tests can seam them with vi.mock (D-9).
  * - startCommand()/stopCommand() are never called: they process.exit() on every
@@ -25,7 +27,10 @@ import { CLILogger } from '../utils/logger';
 import { getPackageJsonPath, getServerLogPath } from '../utils/paths';
 import { ensureConfigDir, isGlobalInstall, isNpxExecution } from '../utils/install-context';
 import { getEnvPath } from '../utils/env-setup';
+import { buildDaemonEnv } from '../utils/daemon';
 import { getDaemonManagerFactory } from '../utils/daemon-factory';
+import { ExposureRefusedError, clearExposure, loadRemoteProviders } from '../utils/remote-session';
+import { RemoteTestPathError } from '../utils/remote-state';
 import {
   viewLatestVersion,
   installGlobalLatest,
@@ -192,16 +197,31 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
     // --- Step 6: record state and stop the main server ----------------------
     // .env must be loaded before getStatus() so protocol/bind/port resolve
     // correctly (D-13, mirroring status.ts:24-30).
-    dotenvConfig({ path: getEnvPath() });
+    const envResult = dotenvConfig({ path: getEnvPath() });
 
     const daemonManager = getDaemonManagerFactory().create();
     const wasRunning = await daemonManager.isRunning();
 
     if (wasRunning) {
+      // Issue #5021: before the stop, so that a refusal leaves the server running.
+      const cleared = await settleRefusal(
+        clearExposure({
+          command: 'update',
+          env: buildDaemonEnv(process.env, envResult.parsed, {}),
+          listProviders: loadRemoteProviders,
+          portBeingStopped: async () => (await daemonManager.getStatus())?.port,
+        })
+      );
+      if (cleared instanceof ExposureRefusedError) {
+        reportUpdateRefused(cleared);
+        process.exit(ExitCode.STOP_FAILED);
+        return;
+      }
+
       logger.info('Stopping the main server...');
       const stopped = await daemonManager.stop();
       if (!stopped) {
-        logger.error('Failed to stop the server. Update aborted (nothing was changed).');
+        logger.error(describeFailedStop(cleared));
         logger.info(`Run "${PACKAGE_NAME} stop --force" and try again.`);
         process.exit(ExitCode.STOP_FAILED);
         return;
@@ -338,10 +358,59 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
     printManualRestartGuidance();
     process.exit(ExitCode.START_FAILED);
   } catch (error) {
+    if (error instanceof RemoteTestPathError) throw error;
+
     const message = getErrorMessage(error);
     logger.error(`Update failed: ${message}`);
+    if (error instanceof ExposureRefusedError) {
+      // Only the restart gets here: the server is down and the new version is in.
+      printNextSteps(error);
+      printManualRestartGuidance();
+    }
     process.exit(ExitCode.UNEXPECTED_ERROR);
   }
+}
+
+/**
+ * Turn a refusal into an answer, so that the caller can end its own way.
+ *
+ * @param clearing - The check that was started
+ * @returns Whether a session was closed, or why the update must not go on
+ */
+async function settleRefusal(clearing: Promise<boolean>): Promise<boolean | ExposureRefusedError> {
+  try {
+    return await clearing;
+  } catch (error) {
+    if (error instanceof ExposureRefusedError) return error;
+    throw error;
+  }
+}
+
+/** Show what the user can do about a refusal (Issue #5021). */
+function printNextSteps(refusal: ExposureRefusedError): void {
+  for (const step of refusal.nextSteps) {
+    logger.info(step);
+  }
+}
+
+/** Report an update that was refused before the server was stopped (Issue #5021). */
+function reportUpdateRefused(refusal: ExposureRefusedError): void {
+  logger.error(refusal.message);
+  logger.error(
+    refusal.nothingChanged
+      ? 'Update aborted (nothing was changed).'
+      : 'Update aborted (the server was not stopped and nothing was installed).'
+  );
+  printNextSteps(refusal);
+}
+
+/**
+ * @param sessionClosed - Whether a remote session was closed before the stop
+ * @returns What to say when the server could not be stopped
+ */
+function describeFailedStop(sessionClosed: boolean): string {
+  const state = sessionClosed ? 'the remote session is already closed' : 'nothing was changed';
+  return `Failed to stop the server. Update aborted (${state}).`;
 }
 
 /**
@@ -372,7 +441,7 @@ async function runNpxSelfUpdate(): Promise<void> {
     process.exit(ExitCode.CONFIG_ERROR);
     return;
   }
-  dotenvConfig({ path: envPath });
+  const envResult = dotenvConfig({ path: envPath });
 
   // Expected version = the registry's latest (honours the user's .npmrc).
   const view = viewLatestVersion(PACKAGE_NAME);
@@ -409,10 +478,27 @@ async function runNpxSelfUpdate(): Promise<void> {
   const daemonManager = getDaemonManagerFactory().create();
   const wasRunning = await daemonManager.isRunning();
   if (wasRunning) {
+    // Issue #5021: as in the global flow. The relaunch goes through `start
+    // --daemon`, which builds its environment the same way.
+    const cleared = await settleRefusal(
+      clearExposure({
+        command: 'update',
+        env: buildDaemonEnv(process.env, envResult.parsed, {}),
+        listProviders: loadRemoteProviders,
+        portBeingStopped: async () => (await daemonManager.getStatus())?.port,
+      })
+    );
+    if (cleared instanceof ExposureRefusedError) {
+      reportUpdateRefused(cleared);
+      releaseUpdateLock();
+      process.exit(ExitCode.STOP_FAILED);
+      return;
+    }
+
     logger.info('Stopping the current server...');
     const stopped = await daemonManager.stop();
     if (!stopped) {
-      logger.error('Failed to stop the server. Update aborted (nothing was changed).');
+      logger.error(describeFailedStop(cleared));
       logger.info(`Run "${PACKAGE_NAME} stop --force" and try again.`);
       releaseUpdateLock();
       process.exit(ExitCode.STOP_FAILED);
