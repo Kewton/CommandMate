@@ -558,6 +558,13 @@ vi.mock('../../../src/cli/commands/start', async (importOriginal) => {
   };
 });
 
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here; the rest of
+// the module is real, because `remote` keeps its own record through it.
+vi.mock('../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
+
 import { runRemoteUp } from '../../../src/cli/commands/remote';
 import { quickstartCommand } from '../../../src/cli/commands/quickstart';
 import { updateCommand } from '../../../src/cli/commands/update';

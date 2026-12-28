@@ -61,6 +61,13 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
   ),
 }));
 
+// Issue #5021: a stop closes the session `commandmate remote` left open. None here: these paths
+// are the real `~/.commandmate`, and reading is not mocked.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
+
 import { stopCommand } from '../../../../src/cli/commands/stop';
 import { ExitCode } from '../../../../src/cli/types';
 import { logSecurityEvent } from '../../../../src/cli/utils/security-logger';

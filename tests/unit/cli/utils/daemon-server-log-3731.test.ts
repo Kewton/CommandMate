@@ -73,6 +73,11 @@ vi.mock('../../../../src/cli/utils/logger', () => ({
     success(): void {}
   },
 }));
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 import { DaemonManager, openServerLog, rotateServerLog } from '../../../../src/cli/utils/daemon';
 import { getServerLogPath } from '../../../../src/cli/utils/paths';

@@ -95,6 +95,13 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
   ),
 }));
 
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here: these paths
+// are the real `~/.commandmate`, and reading is not mocked.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
+
 import { runStart } from '../../../../src/cli/commands/start';
 import { ExitCode } from '../../../../src/cli/types';
 
