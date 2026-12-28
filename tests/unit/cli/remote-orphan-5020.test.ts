@@ -2817,6 +2817,97 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     });
   });
 
+  // --- an expired session that `status` could not close ------------------------------
+
+  const TRY_AGAIN_LINE = 'Run "commandmate remote stop" to try closing it again.';
+  const NO_LONGER_RECORDED = 'It is no longer recorded';
+  const EXPIRED_NOT_CLOSED = [
+    '[WARN] The remote session expired but could not be closed: see below',
+    `[WARN]   cloudflare-quick: pid ${TUNNEL_PID} was sent SIGTERM but is not known to have exited`,
+  ];
+
+  /** An expired session whose tunnel does not end. */
+  function openExpiredStuck(world: World): { door: CloudflareDoor; text: string } {
+    const door = openCloudflare(world, { exits: false });
+    door.alive = true;
+    const text = putRecord(
+      world,
+      tunnelRecord(world, TUNNEL_PID, { expiresAt: Date.now() - 1_000 })
+    );
+    return { door, text };
+  }
+
+  it('[先に赤] 期限切れの status で閉じられない時は、警告の後ろに、もう一度閉じる手を知らせる', async () => {
+    const world = freshWorld();
+    const { text } = openExpiredStuck(world);
+    const exit = await settle(() => runRemoteStatus({}));
+    expect({
+      exit,
+      textKept: world.recordText() === text,
+      lastLines: world.lines.slice(-3),
+      tryAgain: world.countLine(TRY_AGAIN_LINE),
+      noLongerRecorded: world.countContaining(NO_LONGER_RECORDED),
+    }).toStrictEqual({
+      exit: 0,
+      textKept: true,
+      lastLines: [...EXPIRED_NOT_CLOSED, `[INFO] ${TRY_AGAIN_LINE}`],
+      tryAgain: 1,
+      noLongerRecorded: 0,
+    });
+  });
+
+  it('[先に赤] 期限切れの status で閉じられず、その間に別の記録に替わった時は、remote stop を勧めず、調べる物を知らせる', async () => {
+    const world = freshWorld();
+    const { door } = openExpiredStuck(world);
+    let otherText = '替わらなかった';
+    door.onSignal = () => {
+      otherText = putRecord(world, tunnelRecord(world, OTHER_PID));
+    };
+    const exit = await settle(() => runRemoteStatus({}));
+    expect({
+      exit,
+      text: world.recordText(),
+      lastLines: world.lines.slice(-3),
+      tryAgain: world.countLine(TRY_AGAIN_LINE),
+      noLongerRecorded: world.countContaining(NO_LONGER_RECORDED),
+    }).toStrictEqual({
+      exit: 0,
+      text: otherText,
+      lastLines: [
+        ...EXPIRED_NOT_CLOSED,
+        '[WARN] It is no longer recorded, so "commandmate remote stop" cannot close it. ' +
+          `Check process ${TUNNEL_PID} before starting a server without authentication.`,
+      ],
+      tryAgain: 0,
+      noLongerRecorded: 1,
+    });
+  });
+
+  it('[対照] 期限切れの status --json で閉じられない時は、出力の全部が JSON 1 つのまま', async () => {
+    const world = freshWorld();
+    const { text } = openExpiredStuck(world);
+    const exit = await settle(() => runRemoteStatus({ json: true }));
+    // stdout and stderr both land in `prints`, so one print is all there was.
+    const answer = JSON.parse(world.prints[0] ?? 'null') as {
+      remote?: { closed?: unknown } | null;
+    } | null;
+    expect({
+      exit,
+      textKept: world.recordText() === text,
+      prints: world.prints.length,
+      closed: answer?.remote?.closed,
+      tryAgain: world.countContaining(TRY_AGAIN_LINE),
+      noLongerRecorded: world.countContaining(NO_LONGER_RECORDED),
+    }).toStrictEqual({
+      exit: 0,
+      textKept: true,
+      prints: 1,
+      closed: false,
+      tryAgain: 0,
+      noLongerRecorded: 0,
+    });
+  });
+
   // --- `remote` that could not close its own session ----------------------------------
 
   /** A Provider that says what it opened, then answers or fails as told. */

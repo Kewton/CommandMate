@@ -782,7 +782,10 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
   const killedBySignal = (): Reply => reply({ status: null, signal: 'SIGINT' });
 
   /** Keeps the configuration. As measured, an `off` that names no path removes everything. */
-  function serveNode(handlers: Record<string, string | null> = {}): ServeNode {
+  function serveNode(
+    handlers: Record<string, string | null> = {},
+    { timeoutRecheckMs = 5 }: { timeoutRecheckMs?: number } = {},
+  ): ServeNode {
     let reads = 0;
     let offs = 0;
 
@@ -837,7 +840,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
       return reply({ stdout: 'Serve started and running in the background.' });
     };
 
-    const deps = { spawnSync, timeoutRecheckMs: 5 };
+    const deps = { spawnSync, timeoutRecheckMs };
     const node: ServeNode = {
       handlers: { ...handlers },
       commands: [],
@@ -1351,6 +1354,48 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     }).toStrictEqual({ offs: 0, reverted: false, warnings: 1, handlers: { '/': UPSTREAM } });
   });
 
+  const unreadable = (): Reply => reply({ status: 1, stderr: 'tailscaled did not answer' });
+  const UNREADABLE_REASON = 'tailscale serve exited with 1: tailscaled did not answer';
+  const CHECK_AND_RETRY = 'Make sure Tailscale is running and connected, then try once more';
+
+  it('[先に赤] stop: 閉じる前に設定を読めない時は、off を打たず、理由と次の一手を知らせる', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = unreadable;
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings,
+      offs: node.count(OFF),
+      handlers: node.handlers,
+    }).toStrictEqual({
+      reverted: false,
+      warnings: [
+        `tailscale-serve: ${KEY}: the serve configuration could not be read, ` +
+          `so it was left alone (${UNREADABLE_REASON}). ${CHECK_AND_RETRY}`,
+      ],
+      offs: 0,
+      handlers: { '/': UPSTREAM },
+    });
+  });
+
+  it('[先に赤] stop: off の後に設定を読めない時は、消えたと言わず、理由と次の一手を知らせる', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = () => (node.count(OFF) > 0 ? unreadable() : null);
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings,
+      offs: node.count(OFF),
+    }).toStrictEqual({
+      reverted: false,
+      warnings: [
+        `tailscale-serve: ${KEY}: could not check that it was removed: ` +
+          `${UNREADABLE_REASON}. ${CHECK_AND_RETRY}`,
+      ],
+      offs: 1,
+    });
+  });
+
   it('stop: 確かめの status が 1 回目だけ信号で終わった時は、読み直して済みとする', async () => {
     const node = serveNode(KEEP);
     node.onStatus = (status) => (status === 1 ? killedBySignal() : null);
@@ -1441,7 +1486,8 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
   });
 
   it('[対照] start: 時間切れの後、待つ間に入った設定も消す', async () => {
-    const node = serveNode(KEEP);
+    // Long enough that the later turn below comes first on a busy machine too.
+    const node = serveNode(KEEP, { timeoutRecheckMs: 100 });
     let applyLate = (): void => undefined;
     let booked = false;
     node.onServe = (apply) => {
