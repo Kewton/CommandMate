@@ -728,3 +728,489 @@ describe('the shipped Provider', () => {
     if (!detection.available) expect(detection.ready).toBe(false);
   });
 });
+
+describe('Serve の手がかり・後始末・向き先の確かめ（Issue #5020）', () => {
+  const HOST = 'fake-node.example-tailnet.ts.net';
+  const KEY = `${HOST}:443/`;
+  const URL_TEXT = `https://${HOST}`;
+  const UPSTREAM = 'http://127.0.0.1:3000';
+  const KEEP = { '/keep': 'http://127.0.0.1:39001' };
+  const READ = 'serve status --json';
+  const OFF = 'serve --https=443 --set-path / --yes off';
+  const SERVE = 'serve --bg --yes --https=443 --set-path / http://127.0.0.1:3000';
+  const CAP_MS = 3_000;
+  const NO_MARK = '印なし';
+
+  type Reply = SpawnSyncReturns<string>;
+
+  interface ServeNode {
+    /** Path to upstream; null is a handler that names no upstream. */
+    handlers: Record<string, string | null>;
+    /** Every configuration command, in order. */
+    commands: string[];
+    count: (command: string) => number;
+    onServe: ((apply: (upstream?: string | null) => void) => Reply) | null;
+    /** Called for each read with its number, counted from 1; null lets it through. */
+    onRead: ((read: number) => Reply | null) | null;
+    /** Called for each `off` with its number; null lets it through. */
+    onOff: ((off: number) => Reply | null) | null;
+    provider: ReturnType<typeof createTailscaleProvider>;
+  }
+
+  const timedOut = (): Reply =>
+    reply({
+      error: Object.assign(new Error('spawnSync tailscale ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+      status: null,
+      signal: 'SIGTERM',
+    });
+  const killedBySignal = (): Reply => reply({ status: null, signal: 'SIGINT' });
+
+  /** Keeps the configuration. As measured, an `off` that names no path removes everything. */
+  function serveNode(handlers: Record<string, string | null> = {}): ServeNode {
+    let reads = 0;
+    let offs = 0;
+
+    const read = (): Reply => {
+      reads += 1;
+      const replaced = node.onRead?.(reads) ?? null;
+      if (replaced !== null) return replaced;
+      const entries = Object.entries(node.handlers);
+      if (entries.length === 0) return reply({ stdout: '{}\n' });
+      return reply({
+        stdout: JSON.stringify({
+          TCP: { '443': { HTTPS: true } },
+          Web: {
+            [`${HOST}:443`]: {
+              Handlers: Object.fromEntries(
+                entries.map(([path, upstream]) => [
+                  path,
+                  upstream === null ? {} : { Proxy: upstream },
+                ]),
+              ),
+            },
+          },
+        }),
+      });
+    };
+
+    const off = (args: readonly string[]): Reply => {
+      offs += 1;
+      const replaced = node.onOff?.(offs) ?? null;
+      if (replaced !== null) return replaced;
+      const at = args.indexOf('--set-path');
+      if (at === -1) node.handlers = {};
+      else delete node.handlers[args[at + 1]];
+      return reply({});
+    };
+
+    const spawnSync = (_command: string, args: readonly string[]): Reply => {
+      if (args[0] === 'status') {
+        return reply({
+          stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: `${HOST}.` } }),
+        });
+      }
+      if (args[0] !== 'serve') return reply({ status: 1, stderr: 'unknown command' });
+      node.commands.push(args.join(' '));
+      if (args[1] === 'status') return read();
+      if (args.includes('off')) return off(args);
+      const path = args[args.indexOf('--set-path') + 1];
+      const apply = (upstream: string | null = args[args.length - 1]): void => {
+        node.handlers[path] = upstream;
+      };
+      if (node.onServe !== null) return node.onServe(apply);
+      apply();
+      return reply({ stdout: 'Serve started and running in the background.' });
+    };
+
+    const deps = { spawnSync, timeoutRecheckMs: 5 };
+    const node: ServeNode = {
+      handlers: { ...handlers },
+      commands: [],
+      count: (command) => node.commands.filter((ran) => ran === command).length,
+      onServe: null,
+      onRead: null,
+      onOff: null,
+      provider: createTailscaleProvider(deps),
+    };
+    return node;
+  }
+
+  type StartEnd = { value: RemoteHandle } | { message: string; closed: unknown };
+
+  async function startOn(
+    node: ServeNode,
+    options: { signal?: AbortSignal; onOwned?: (handle: RemoteHandle) => void } = {},
+  ): Promise<StartEnd> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<StartEnd>((resolve) => {
+      timer = setTimeout(() => resolve({ message: '終わらなかった', closed: NO_MARK }), CAP_MS);
+    });
+    const startOptions = {
+      port: 3000,
+      signal: options.signal ?? liveSignal(),
+      onOwned: options.onOwned ?? ((): void => undefined),
+    };
+    const ended = node.provider.start(startOptions).then(
+      (value): StartEnd => ({ value }),
+      (error: unknown): StartEnd => ({
+        message: error instanceof Error ? error.message : String(error),
+        closed: (error as { closed?: unknown }).closed ?? NO_MARK,
+      }),
+    );
+    try {
+      return await Promise.race([ended, cap]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const ownHandle = (preexisting: unknown = { keys: [], raw: {} }): RemoteHandle => ({
+    provider: 'tailscale-serve',
+    url: URL_TEXT,
+    owned: { pid: null, revert: { [KEY]: UPSTREAM } },
+    preexisting,
+  });
+
+  /** A press that lands while `serve` holds the event loop: heard only on a later turn. */
+  function abortedDuringServe(node: ServeNode): AbortSignal {
+    const controller = new AbortController();
+    node.onServe = (apply) => {
+      apply();
+      setImmediate(() => controller.abort());
+      return reply({});
+    };
+    return controller.signal;
+  }
+
+  // --- start(): the handle comes first ------------------------------------------
+
+  it('[先に赤] start: serve を打つ前に、URL とキーの入った手がかりを 1 回だけ渡す', async () => {
+    const node = serveNode();
+    const owned: Array<{ handle: RemoteHandle; served: number }> = [];
+    const end = await startOn(node, {
+      onOwned: (handle) => {
+        owned.push({ handle, served: node.count(SERVE) });
+      },
+    });
+    expect({ end, owned, served: node.count(SERVE) }).toStrictEqual({
+      end: { value: ownHandle() },
+      owned: [{ handle: ownHandle(), served: 0 }],
+      served: 1,
+    });
+  });
+
+  it('[先に赤] start: 手がかりを受ける側が投げた時は、serve を打たずに、その文で投げる', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node, {
+      onOwned: () => {
+        throw new Error('fake record failure');
+      },
+    });
+    expect({ end, commands: node.commands, handlers: node.handlers }).toStrictEqual({
+      end: { message: 'fake record failure', closed: true },
+      commands: [READ],
+      handlers: KEEP,
+    });
+  });
+
+  it('[先に赤] start: 設定を読む間に押された時は、手がかりを渡さず、serve を打たない', async () => {
+    const node = serveNode(KEEP);
+    const controller = new AbortController();
+    node.onRead = (read) => {
+      if (read === 1) setImmediate(() => controller.abort());
+      return null;
+    };
+    let ownedCalls = 0;
+    const end = await startOn(node, {
+      signal: controller.signal,
+      onOwned: () => {
+        ownedCalls += 1;
+      },
+    });
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      ownedCalls,
+      commands: node.commands,
+      handlers: node.handlers,
+    }).toStrictEqual({
+      threw: true,
+      closed: NO_MARK,
+      ownedCalls: 0,
+      commands: [READ],
+      handlers: KEEP,
+    });
+  });
+
+  // --- start(): closing what it may have created --------------------------------
+
+  for (const row of [
+    {
+      label: '時間切れになった',
+      answer: timedOut,
+      message: 'tailscale-serve: tailscale serve failed: spawnSync tailscale ETIMEDOUT',
+    },
+    {
+      label: '失敗した',
+      answer: () => reply({ status: 1, stderr: 'serve refused' }),
+      message: 'tailscale-serve: tailscale serve exited with 1: serve refused',
+    },
+  ]) {
+    it(`[先に赤] start: serve が${row.label}のに設定が入っていれば、自分の / だけを消し、元の文で投げる`, async () => {
+      const node = serveNode(KEEP);
+      node.onServe = (apply) => {
+        apply();
+        return row.answer();
+      };
+      const end = await startOn(node);
+      expect({ end, handlers: node.handlers, offs: node.count(OFF) }).toStrictEqual({
+        end: { message: row.message, closed: true },
+        handlers: KEEP,
+        offs: 1,
+      });
+    });
+  }
+
+  it('[先に赤] start: 時間切れの後、2 回目の読みで現れた設定も消す', async () => {
+    const node = serveNode(KEEP);
+    let applyLate = (): void => undefined;
+    let readsAfterServe = 0;
+    node.onServe = (apply) => {
+      applyLate = () => apply();
+      return timedOut();
+    };
+    node.onRead = () => {
+      if (node.count(SERVE) === 0) return null;
+      readsAfterServe += 1;
+      if (readsAfterServe === 2) applyLate();
+      return null;
+    };
+    const end = await startOn(node);
+    expect({
+      end,
+      handlers: node.handlers,
+      offs: node.count(OFF),
+      lookedAgain: readsAfterServe >= 2,
+    }).toStrictEqual({
+      end: {
+        message: 'tailscale-serve: tailscale serve failed: spawnSync tailscale ETIMEDOUT',
+        closed: true,
+      },
+      handlers: KEEP,
+      offs: 1,
+      lookedAgain: true,
+    });
+  });
+
+  it('[先に赤] start: serve の後に設定を読めない時は、作られなかったと言わず、閉じていないと言う', async () => {
+    const node = serveNode();
+    node.onRead = () =>
+      node.count(SERVE) > 0 ? reply({ status: 1, stderr: 'tailscaled did not answer' }) : null;
+    const end = await startOn(node);
+    expect({
+      threw: 'message' in end,
+      saysNotCreated: 'message' in end && end.message.includes('was not created'),
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      offs: node.count(OFF),
+    }).toStrictEqual({ threw: true, saysNotCreated: false, closed: false, offs: 0 });
+  });
+
+  it('[先に赤] start: serve の間に押された時は、返さずに、自分の / だけを消して投げる', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node, { signal: abortedDuringServe(node) });
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      handlers: node.handlers,
+      offs: node.count(OFF),
+    }).toStrictEqual({ threw: true, closed: true, handlers: KEEP, offs: 1 });
+  });
+
+  for (const row of [
+    {
+      label: '1 回目の off だけが信号で終わった時は、もう 1 回で消す',
+      onOff: (off: number) => (off === 1 ? killedBySignal() : null),
+      expected: { closed: true, handlers: {}, offs: 2 },
+    },
+    {
+      label: 'off が 3 回とも失敗した時は、4 回目を打たず、閉じていないと言う',
+      onOff: () => reply({ status: 1, stderr: 'off refused' }),
+      expected: { closed: false, handlers: { '/': UPSTREAM }, offs: 3 },
+    },
+    {
+      label: 'off が時間切れの時は、打ち直さず、閉じていないと言う',
+      onOff: () => timedOut(),
+      expected: { closed: false, handlers: { '/': UPSTREAM }, offs: 1 },
+    },
+  ]) {
+    it(`[先に赤] start の後始末: ${row.label}`, async () => {
+      const node = serveNode();
+      node.onOff = row.onOff;
+      const end = await startOn(node, { signal: abortedDuringServe(node) });
+      expect({
+        closed: 'closed' in end ? end.closed : NO_MARK,
+        handlers: node.handlers,
+        offs: node.count(OFF),
+      }).toStrictEqual(row.expected);
+    });
+  }
+
+  // --- start(): the handler must be the one that was asked for ------------------
+
+  for (const [label, target] of [
+    ['ポートが違う', 'http://127.0.0.1:3001'],
+    ['URL として読めない', '127.0.0.1:3000'],
+    ['字が無い', null],
+  ] as const) {
+    it(`[先に赤] start: 入った / の向き先の${label}時は、公開とせず、触らずに、閉じていないと言う`, async () => {
+      const node = serveNode();
+      node.onServe = (apply) => {
+        apply(target);
+        return reply({});
+      };
+      const end = await startOn(node);
+      expect({
+        threw: 'message' in end,
+        closed: 'closed' in end ? end.closed : NO_MARK,
+        handlers: node.handlers,
+        offs: node.count(OFF),
+      }).toStrictEqual({ threw: true, closed: false, handlers: { '/': target }, offs: 0 });
+    });
+  }
+
+  for (const target of ['http://127.0.0.1:3000/', 'http://localhost:3000']) {
+    it(`[対照] start: 向き先が ${target} と書かれていても公開できる`, async () => {
+      const node = serveNode();
+      node.onServe = (apply) => {
+        apply(target);
+        return reply({});
+      };
+      expect({ end: await startOn(node), offs: node.count(OFF) }).toStrictEqual({
+        end: { value: ownHandle() },
+        offs: 0,
+      });
+    });
+  }
+
+  // --- stop() -------------------------------------------------------------------
+
+  async function stopOn(node: ServeNode): Promise<Record<string, unknown>> {
+    const outcome = await node.provider.stop(ownHandle());
+    return {
+      commands: node.commands,
+      reverted: outcome.reverted,
+      warnings: outcome.warnings.length,
+      handlers: node.handlers,
+    };
+  }
+
+  for (const target of [UPSTREAM, 'http://127.0.0.1:3000/', 'http://localhost:3000']) {
+    it(`[先に赤] stop: 向き先が ${target} なら、読んでから 1 回で消し、消えた事を読み直す`, async () => {
+      expect(await stopOn(serveNode({ ...KEEP, '/': target }))).toStrictEqual({
+        commands: [READ, OFF, READ],
+        reverted: true,
+        warnings: 0,
+        handlers: KEEP,
+      });
+    });
+  }
+
+  it('[先に赤] stop: 向き先のポートが違う / には触らず、警告 1 つで済みとする', async () => {
+    const handlers = { '/': 'http://127.0.0.1:3001' };
+    const seen = await stopOn(serveNode(handlers));
+    expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
+      commands: false,
+      reverted: true,
+      warnings: 1,
+      handlers,
+    });
+  });
+
+  for (const [label, target] of [
+    ['127.0.0.1:3000', '127.0.0.1:3000'],
+    ['字なし', null],
+    ['http://127.0.0.1:3000/api', 'http://127.0.0.1:3000/api'],
+    ['https+insecure://127.0.0.1:3000', 'https+insecure://127.0.0.1:3000'],
+  ] as const) {
+    it(`[先に赤] stop: 自分の物と読めない向き先（${label}）には触らず、警告 1 つで済みにしない`, async () => {
+      const handlers = { '/': target };
+      const seen = await stopOn(serveNode(handlers));
+      expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
+        commands: false,
+        reverted: false,
+        warnings: 1,
+        handlers,
+      });
+    });
+  }
+
+  it('[先に赤] stop: 設定を読めない時は、off を打たず、済みにしない', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = () => reply({ status: 1, stderr: 'tailscaled did not answer' });
+    const seen = await stopOn(node);
+    expect({
+      offs: node.count(OFF),
+      reverted: seen.reverted,
+      handlers: seen.handlers,
+    }).toStrictEqual({ offs: 0, reverted: false, handlers: { '/': UPSTREAM } });
+  });
+
+  it('[先に赤] stop: 自分のキーがもう無い時は、読むだけで済みとする', async () => {
+    expect(await stopOn(serveNode(KEEP))).toStrictEqual({
+      commands: [READ],
+      reverted: true,
+      warnings: 0,
+      handlers: KEEP,
+    });
+  });
+
+  it('[先に赤] stop: 1 回目の読みだけが信号で終わった時は、読み直して消す', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = (read) => (read === 1 ? killedBySignal() : null);
+    expect(await stopOn(node)).toStrictEqual({
+      commands: [READ, READ, OFF, READ],
+      reverted: true,
+      warnings: 0,
+      handlers: {},
+    });
+  });
+
+  it('[先に赤] stop: off が失敗と返っても、キーが消えていれば済みとする', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onOff = () => {
+      delete node.handlers['/'];
+      return reply({ status: 1, stderr: 'off refused' });
+    };
+    const seen = await stopOn(node);
+    expect({ reverted: seen.reverted, handlers: seen.handlers }).toStrictEqual({
+      reverted: true,
+      handlers: {},
+    });
+  });
+
+  // --- what must stay as it is ----------------------------------------------------
+
+  it('[対照] 前から在ったキーは、公開しても、閉じても、そのまま残る', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node);
+    const published = { ...node.handlers };
+    const stopped = 'value' in end ? await node.provider.stop(end.value) : null;
+    expect({ published, stopped, handlers: node.handlers }).toStrictEqual({
+      published: { ...KEEP, '/': UPSTREAM },
+      stopped: { reverted: true, skipped: [], warnings: [] },
+      handlers: KEEP,
+    });
+  });
+
+  it('[対照] 目当てのキーが前から在る時は、起こさず、その向き先に触らない', async () => {
+    const handlers = { '/': 'http://127.0.0.1:39001' };
+    const node = serveNode(handlers);
+    const end = await startOn(node);
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      commands: node.commands,
+      handlers: node.handlers,
+    }).toStrictEqual({ threw: true, closed: NO_MARK, commands: [READ], handlers });
+  });
+});
