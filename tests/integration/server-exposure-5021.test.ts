@@ -274,7 +274,7 @@ function keepText(file: string, text: string): () => string {
 }
 
 /** Leave the record of an earlier session; the answer says what became of it. */
-function leaveSession(port: number, tunnelPid?: number): () => string {
+function leaveSession(port: number, tunnelPid?: number, file = recordPath()): () => string {
   const provider = tunnelPid === undefined ? 'tailscale-serve' : 'cloudflare-quick';
   const url = 'https://fake-session.example.invalid';
   const owned =
@@ -292,7 +292,7 @@ function leaveSession(port: number, tunnelPid?: number): () => string {
     server: { pid: null, port, remoteIngressPort: null },
     authScope: 'all',
   };
-  return keepText(recordPath(), `${JSON.stringify(record)}\n\n`);
+  return keepText(file, `${JSON.stringify(record)}\n\n`);
 }
 
 function leaveAutoYesRecord(): () => string {
@@ -462,6 +462,29 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
       providerCalls: 0,
       session: '元の字のまま',
       autoYes: '元の字のまま',
+    });
+  });
+
+  it('他の置き場だけに記録が在る時は、開いた所で閉じる案内を出し、記録を消す案内は出さずに開かない', async () => {
+    const port = await freePort();
+    const shared = path.join(sharedDir(), 'remote.json');
+    const session = leaveSession(port, undefined, shared);
+    const seen = await boot(port, latestDatabase());
+    expect({
+      ...seen,
+      text: refusal(),
+      providerCalls: h.state.providerCalls,
+      session: session(),
+    }).toStrictEqual({
+      ...REFUSED,
+      text:
+        `Refusing to start without authentication: port ${port} may still be published by tailscale-serve ` +
+        `(recorded in ${shared}). ` +
+        `Run "commandmate remote stop" from the installation that opened it (${sharedDir()}), ` +
+        'or start it with "commandmate start --auth". ' +
+        'Exit code: 78',
+      providerCalls: 0,
+      session: '元の字のまま',
     });
   });
 

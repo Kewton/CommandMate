@@ -1283,6 +1283,20 @@ describe('起動の関門', () => {
     });
   });
 
+  it('閉じる間に他の置き場へ同じポートの公開が記録された時は、閉じた事を言ったうえで、それに触れずに断る', async () => {
+    const other = join(world.shared, 'remote.json');
+    world.put(world.recordPath, serveRecord());
+    world.onClose = () => void world.put(other, serveRecord());
+    expect({ ...(await see(() => startDaemon())), other: world.kept(other) }).toStrictEqual({
+      order: [LOOK, '閉じる'],
+      code: 3,
+      text: `${OLD_CLOSED} ${START_FAILED}${HEAD}${otherPlace()}`,
+      calls: 1,
+      record: '無し',
+      other: '元の字のまま',
+    });
+  });
+
   it('閉じる部品が投げた時は、訳を出して起動しない', async () => {
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
@@ -1719,6 +1733,19 @@ describe('更新の関門', () => {
     });
   });
 
+  it('閉じたと確かめられない時は、何も変えていないとは言わずに、止める前に更新を断る', async () => {
+    cannotClose();
+    world.serverRuns(PORT);
+    world.put(world.recordPath, serveRecord());
+    expect(await see(update)).toStrictEqual({
+      order: ['閉じる'],
+      code: 4,
+      text: `${UPDATE_HEAD}${unconfirmed} ${NOT_STOPPED} ${unconfirmedNext(world.recordPath)}`,
+      calls: 1,
+      record: '元の字のまま',
+    });
+  });
+
   it('動いているポートと違う公開ポートが使用中の時は、公開に触れずに更新を断る', async () => {
     world.serverRuns(ELSEWHERE_PORT);
     world.busy.add(`127.0.0.1:${PORT}`);
@@ -1863,6 +1890,20 @@ describe('stop が閉じる公開', () => {
     });
   });
 
+  it('閉じたと確かめられないまま記録が消えた時は、もう開いていないとは言わず、手がかりを出して 4 で終わる', async () => {
+    cannotClose();
+    world.serverRuns(PORT);
+    world.put(world.recordPath, serveRecord());
+    world.onClose = () => rmSync(world.recordPath);
+    expect(await see(stop)).toStrictEqual({
+      order: ['閉じる', '停止', LOOK],
+      code: 4,
+      text: `${mayBeOpen} ${unrecorded}`,
+      calls: 1,
+      record: '無し',
+    });
+  });
+
   it('サーバーを止める間に別の端末が記録を書いた時は、それを閉じずに知らせて 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.onStop = () => void world.put(world.recordPath, serveRecord());
@@ -1973,6 +2014,25 @@ describe('stop が閉じる公開', () => {
         `Port ${PORT} on 127.0.0.1 is still in use after the server stopped; another process is listening on it.`,
         `Failed to stop Issue #${ISSUE} server`,
       ],
+    });
+  });
+
+  it('--issue のポートが前の公開の元のポートと同じでも、公開用のポートと違う時は、触れず、何も言わない', async () => {
+    world.serverRuns(PORT, ISSUE_PID, ISSUE);
+    world.put(
+      world.recordPath,
+      serveRecord({
+        server: { pid: MAIN_PID, port: PORT, remoteIngressPort: INGRESS_PORT },
+        authScope: 'remote-only',
+      })
+    );
+    const { order, code, calls, record } = await see(stopIssue);
+    expect({ order, code, calls, record, lines: world.prints }).toStrictEqual({
+      order: ['停止', LOOK],
+      code: 0,
+      calls: 0,
+      record: '元の字のまま',
+      lines: ISSUE_LINES,
     });
   });
 
