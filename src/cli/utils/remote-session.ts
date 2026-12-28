@@ -244,7 +244,7 @@ interface Refusal {
 export class ExposureRefusedError extends Error {
   readonly nextSteps: readonly string[];
   readonly summary: string;
-  /** False when a session may have been closed or replaced on the way here. */
+  /** False once closing a session was tried: even a failed try can undo a part of it. */
   readonly nothingChanged: boolean;
 
   constructor(head: string, refusal: Refusal) {
@@ -398,7 +398,7 @@ function describeOwnSession(
       describeWayOut(handle),
     ],
     summary,
-    nothingChanged: true,
+    nothingChanged: false,
   };
 }
 
