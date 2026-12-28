@@ -438,7 +438,7 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
   const REFUSED = { settled: true, listens: [], exits: [78], escaped: [] };
   const OPENED = { settled: true, listens: ['local'], exits: [], escaped: [] };
 
-  it('[先に赤] 自分の置き場に記録が在る時は、道と次の手を出し、開かず、閉じず、Auto-Yes の記録も使わない', async () => {
+  it('自分の置き場に記録が在る時は、道と次の手を出し、開かず、閉じず、Auto-Yes の記録も使わない', async () => {
     const port = await freePort();
     const session = leaveSession(port);
     const autoYes = leaveAutoYesRecord();
@@ -465,7 +465,7 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
     });
   });
 
-  it('[先に赤] remote-only で起動しても、前の公開が元のポートを向いている時は、どちらの口も開かない', async () => {
+  it('remote-only で起動しても、前の公開が元のポートを向いている時は、どちらの口も開かない', async () => {
     const port = await freePort();
     const session = leaveSession(port);
     const seen = await boot(port, latestDatabase(), REMOTE_ONLY);
@@ -490,7 +490,7 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
   ];
 
   for (const [name, factory] of failures) {
-    it(`[先に赤] 公開の確かめが${name}時は、訳を出して開かない`, async () => {
+    it(`公開の確かめが${name}時は、訳を出して開かない`, async () => {
       replaceCheck(factory);
       const seen = await boot(await freePort(), latestDatabase());
       const headlines = h.state.lines.filter((line) => line.startsWith(CHECK_FAILED)).length;
@@ -518,7 +518,7 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
     });
   });
 
-  it('[先に赤] 合言葉のハッシュが認証の部品の読み込みより後に入った時は、守られていないと数えて開かない', async () => {
+  it('合言葉のハッシュが認証の部品の読み込みより後に入った時は、守られていないと数えて開かない', async () => {
     const port = await freePort();
     leaveSession(port);
     h.state.onPrepare = async () => {
@@ -555,14 +555,14 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
     }).toStrictEqual({ ...REFUSED, headlines: 1, refusal: '' });
   });
 
-  it('[先に赤] CM_AUTH_SCOPE が起動の途中で remote-only に変わった時は、変わった後の値で判定して開かない', async () => {
+  it('CM_AUTH_SCOPE が起動の途中で remote-only に変わった時は、変わった後の値で判定して開かない', async () => {
     const port = await freePort();
     leaveSession(port);
     h.state.onPrepare = () => void vi.stubEnv('CM_AUTH_SCOPE', 'remote-only');
     expect(await boot(port, latestDatabase(), { CM_AUTH_TOKEN_HASH: HASH })).toStrictEqual(REFUSED);
   });
 
-  it('[先に赤] 一時の置き場の外を指した誤りは、断りや番号に変わらずに外へ出る', async () => {
+  it('一時の置き場の外を指した誤りは、断りや番号に変わらずに外へ出る', async () => {
     const seen = await boot(await freePort(), latestDatabase(), {
       CM_REMOTE_SHARED_DIR: '/nonexistent-5021/shared',
     });

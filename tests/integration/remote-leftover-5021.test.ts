@@ -358,7 +358,7 @@ describe('残った公開と、本物の start・stop (Issue #5021)', () => {
   });
 
   it(
-    '[先に赤] 認証なしの start --daemon は、残った Tunnel を終わらせてからサーバーを開く',
+    '認証なしの start --daemon は、残った Tunnel を終わらせてからサーバーを開く',
     async () => {
       const seen = await inScene(async (scene) => {
         const tunnel = await scene.openTunnel();
@@ -386,7 +386,7 @@ describe('残った公開と、本物の start・stop (Issue #5021)', () => {
   );
 
   it(
-    '[先に赤] stop で公開を閉じ、認証なしで start しても、前から在った Serve の設定は残る',
+    'stop で公開を閉じ、認証なしで start しても、前から在った Serve の設定は残る',
     async () => {
       const seen = await inScene(async (scene) => {
         const first = await scene.run('start', '--daemon');
@@ -418,7 +418,7 @@ describe('残った公開と、本物の start・stop (Issue #5021)', () => {
   );
 
   it(
-    '[先に赤] Tailscale が切れていて閉じたと確かめられない時、認証なしの start --daemon は開かずに 3 で終わる',
+    'Tailscale が切れていて閉じたと確かめられない時、認証なしの start --daemon は開かずに 3 で終わる',
     async () => {
       const seen = await inScene(async (scene) => {
         scene.tailscale('Stopped', {});
@@ -445,7 +445,7 @@ describe('残った公開と、本物の start・stop (Issue #5021)', () => {
   );
 
   it(
-    '[先に赤] Tailscale が切れていて閉じたと確かめられない時も、stop はサーバーを止めて 4 で終わる',
+    'Tailscale が切れていて閉じたと確かめられない時も、stop はサーバーを止めて 4 で終わる',
     async () => {
       const seen = await inScene(async (scene) => {
         const first = await scene.run('start', '--daemon');

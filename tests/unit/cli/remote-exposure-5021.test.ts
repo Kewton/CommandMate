@@ -1037,7 +1037,7 @@ describe('記録の読み', () => {
   ];
 
   for (const [name, arrange] of unreadable) {
-    it(`[先に赤] 記録が、始めは無く、${name}時は「読めない」と答える`, () => {
+    it(`記録が、始めは無く、${name}時は「読めない」と答える`, () => {
       const before = inspect(world.recordPath);
       arrange();
       expect({ before, after: inspect(world.recordPath) }).toStrictEqual({
@@ -1047,7 +1047,7 @@ describe('記録の読み', () => {
     });
   }
 
-  it('[先に赤] 記録が、始めは無く、道の途中がファイルの時も「無い」と答える', () => {
+  it('記録が、始めは無く、道の途中がファイルの時も「無い」と答える', () => {
     const file = world.put(join(world.root, 'a-file'), 'text');
     const before = inspect(world.recordPath);
     expect({ before, after: inspect(join(file, 'remote.json')) }).toStrictEqual({
@@ -1072,7 +1072,7 @@ describe('記録の読み', () => {
   ];
 
   for (const [name, record, gone] of liveness) {
-    it(`[先に赤] ${name}`, () => {
+    it(`${name}`, () => {
       world.put(world.recordPath, record());
       expect(
         ask(stateParts.inspectRemoteState, (part) => {
@@ -1083,7 +1083,7 @@ describe('記録の読み', () => {
     });
   }
 
-  it('[先に赤] checkout で記録を書くと、道だけの印が利用者だけの権限で残り、グローバルの読みで見つかる', () => {
+  it('checkout で記録を書くと、道だけの印が利用者だけの権限で残り、グローバルの読みで見つかる', () => {
     remoteState.writeRemoteState(asState(serveRecord()));
     const names = existsSync(world.markersDir) ? readdirSync(world.markersDir) : [];
     const markers = names.map((name) => {
@@ -1109,7 +1109,7 @@ describe('記録の読み', () => {
     });
   });
 
-  it('[先に赤] グローバルで記録を書くと印は残らず、checkout の読みで見つかる', () => {
+  it('グローバルで記録を書くと印は残らず、checkout の読みで見つかる', () => {
     world.config = world.shared;
     remoteState.writeRemoteState(asState(serveRecord()));
     const marked = existsSync(world.markersDir);
@@ -1120,7 +1120,7 @@ describe('記録の読み', () => {
     });
   });
 
-  it('[先に赤] 印の先に記録が無い時は、何も無いと答える', async () => {
+  it('印の先に記録が無い時は、何も無いと答える', async () => {
     const recordPath = join(world.root, 'gone-checkout', 'remote.json');
     world.put(join(world.markersDir, BROKEN_MARKER), { schemaVersion: 1, recordPath });
     expect({ found: readings(), verdict: await verdictOf() }).toStrictEqual({
@@ -1129,7 +1129,7 @@ describe('記録の読み', () => {
     });
   });
 
-  it('[先に赤] 印の字が壊れている時は、印の道を添えて「分からない」と答える', async () => {
+  it('印の字が壊れている時は、印の道を添えて「分からない」と答える', async () => {
     const path = world.breakMarker();
     expect({ found: readings(), verdict: await verdictOf() }).toStrictEqual({
       found: [{ kind: 'unreadable', place: 'other', path, what: 'marker' }],
@@ -1137,7 +1137,7 @@ describe('記録の読み', () => {
     });
   });
 
-  it('[先に赤] 印の置き場に残った、印の名の形でないファイルは見ない', async () => {
+  it('印の置き場に残った、印の名の形でないファイルは見ない', async () => {
     world.put(join(world.markersDir, '.DS_Store'), 'not a marker');
     world.put(join(world.markersDir, `${BROKEN_MARKER}.4242.tmp`), 'half a mark');
     expect({ found: readings(), verdict: await verdictOf() }).toStrictEqual({
@@ -1163,7 +1163,7 @@ describe('記録の読み', () => {
     }
   }
 
-  it('[先に赤] 印を書けない時は、記録も書かずに投げる', () => {
+  it('印を書けない時は、記録も書かずに投げる', () => {
     refuseMarkers();
     const result = write(serveRecord());
     expect({ result, record: existsSync(world.recordPath) }).toStrictEqual({
@@ -1172,7 +1172,7 @@ describe('記録の読み', () => {
     });
   });
 
-  it('[先に赤] 途中の記録と完成の記録を続けて書くと、印は 1 回だけ書かれ、2 回目は印を書けなくても記録が残る', () => {
+  it('途中の記録と完成の記録を続けて書くと、印は 1 回だけ書かれ、2 回目は印を書けなくても記録が残る', () => {
     const first = write(serveRecord({ opening: true }));
     refuseMarkers();
     const second = write(serveRecord());
@@ -1189,7 +1189,7 @@ describe('記録の読み', () => {
     ['差し替えだけが在る時', undefined],
     ['VITEST と差し替えの両方が在る時', 'true'],
   ] as const) {
-    it(`[先に赤] 働き手の外では、${name}も差し替えを見ずに HOME の置き場を読む`, () => {
+    it(`働き手の外では、${name}も差し替えを見ずに HOME の置き場を読む`, () => {
       if (vitest === undefined) delete process.env.VITEST;
       else process.env.VITEST = vitest;
       const dir = join(world.home, '.commandmate');
@@ -1201,7 +1201,7 @@ describe('記録の読み', () => {
     });
   }
 
-  it('[先に赤] HOME がディレクトリでない時は、共有の置き場に何も無いと数えて「安全」と答える', async () => {
+  it('HOME がディレクトリでない時は、共有の置き場に何も無いと数えて「安全」と答える', async () => {
     const file = world.put(join(world.root, 'home-file'), 'text');
     world.homeAnswer = () => file;
     expect({
@@ -1211,7 +1211,7 @@ describe('記録の読み', () => {
     }).toStrictEqual({ shared: join(file, '.commandmate'), found: [], verdict: { kind: 'safe' } });
   });
 
-  it('[先に赤] HOME が決まらない時は、共有の置き場が無いと数えて「安全」と答える', async () => {
+  it('HOME が決まらない時は、共有の置き場が無いと数えて「安全」と答える', async () => {
     world.homeAnswer = () => {
       throw failure('ENOENT', 'uv_os_homedir');
     };
@@ -1241,7 +1241,7 @@ describe('起動の関門', () => {
     );
   }
 
-  it('[先に赤] 自分の記録が閉じられても、他の置き場の公開が残る時は、どちらも閉じずに断る', async () => {
+  it('自分の記録が閉じられても、他の置き場の公開が残る時は、どちらも閉じずに断る', async () => {
     world.put(world.recordPath, serveRecord());
     const other = world.put(join(world.shared, 'remote.json'), serveRecord());
     expect({ ...(await see(() => startDaemon())), other: world.kept(other) }).toStrictEqual({
@@ -1254,7 +1254,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 自分の記録が閉じられても、読めない印が在る時は、閉じずに断る', async () => {
+  it('自分の記録が閉じられても、読めない印が在る時は、閉じずに断る', async () => {
     world.put(world.recordPath, serveRecord());
     const marker = world.breakMarker();
     expect(await see(() => startDaemon())).toStrictEqual({
@@ -1266,7 +1266,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 閉じる間に別の記録へ替わった時は、閉じられても起動しない', async () => {
+  it('閉じる間に別の記録へ替わった時は、閉じられても起動しない', async () => {
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
       world.put(world.recordPath, serveRecord({ startedAt: '2026-12-28T01:00:00.000Z' }));
@@ -1283,7 +1283,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 閉じる部品が投げた時は、訳を出して起動しない', async () => {
+  it('閉じる部品が投げた時は、訳を出して起動しない', async () => {
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
       throw new Error('fake provider failure');
@@ -1299,7 +1299,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] remote-only で記録を読めない時は、remote へ戻す案内で断る', async () => {
+  it('remote-only で記録を読めない時は、remote へ戻す案内で断る', async () => {
     process.env.CM_AUTH_TOKEN_HASH = HASH;
     process.env.CM_AUTH_SCOPE = 'remote-only';
     world.put(world.recordPath, '{ not a record');
@@ -1314,7 +1314,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] ポートが MCBD_PORT だけで決まる時も、そのポートの公開を閉じてから起動する', async () => {
+  it('ポートが MCBD_PORT だけで決まる時も、そのポートの公開を閉じてから起動する', async () => {
     world.envFile(`MCBD_PORT=${PORT}\n`);
     world.put(world.recordPath, serveRecord());
     expect(await see(() => startDaemon())).toStrictEqual({
@@ -1405,7 +1405,7 @@ describe('起動の関門', () => {
   ];
 
   for (const { name, arrange, order, text, calls } of refusals) {
-    it(`[先に赤] ${name}時は、訳と次の手を出して起動しない`, async () => {
+    it(`${name}時は、訳と次の手を出して起動しない`, async () => {
       const path = arrange();
       expect(await see(() => startDaemon(), path)).toStrictEqual({
         order,
@@ -1458,7 +1458,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 前面の起動は、公開ポートが使用中なら、公開に触れず子も起こさない', async () => {
+  it('前面の起動は、公開ポートが使用中なら、公開に触れず子も起こさない', async () => {
     world.put(world.recordPath, serveRecord());
     world.busy.add(`127.0.0.1:${PORT}`);
     expect(await see(startForeground)).toStrictEqual({
@@ -1470,7 +1470,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 閉じたと確かめられないまま記録が消えた時は、読み直しが安全でも起動しない', async () => {
+  it('閉じたと確かめられないまま記録が消えた時は、読み直しが安全でも起動しない', async () => {
     cannotClose();
     world.put(world.recordPath, serveRecord());
     world.onClose = () => rmSync(world.recordPath);
@@ -1483,7 +1483,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] MCBD_PORT だけで --issue を起動する時、公開ポートが使用中なら、公開に触れず起動しない', async () => {
+  it('MCBD_PORT だけで --issue を起動する時、公開ポートが使用中なら、公開に触れず起動しない', async () => {
     world.envFile(`MCBD_PORT=${PORT}\n`);
     world.put(world.recordPath, serveRecord());
     world.busy.add(`127.0.0.1:${PORT}`);
@@ -1496,7 +1496,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 別の番地で --issue を起動する時、127.0.0.1 の公開ポートが使用中なら、公開に触れず起動しない', async () => {
+  it('別の番地で --issue を起動する時、127.0.0.1 の公開ポートが使用中なら、公開に触れず起動しない', async () => {
     world.envFile('CM_BIND=192.0.2.10\n', ISSUE);
     world.put(world.recordPath, serveRecord());
     world.busy.add(`127.0.0.1:${PORT}`);
@@ -1509,7 +1509,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] 画面には手がかりを出し、安全の記録には手がかり・URL・合言葉を書かない', async () => {
+  it('画面には手がかりを出し、安全の記録には手がかり・URL・合言葉を書かない', async () => {
     cannotClose();
     world.put(world.recordPath, serveRecord());
     world.onClose = () => rmSync(world.recordPath);
@@ -1535,7 +1535,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] remote が、サーバーを止めた後に読めない印で断られた時は、起こし直していない事を終わりに 1 回言う', async () => {
+  it('remote が、サーバーを止めた後に読めない印で断られた時は、起こし直していない事を終わりに 1 回言う', async () => {
     world.serverRuns(PORT);
     const marker = world.breakMarker();
     expect(
@@ -1552,7 +1552,7 @@ describe('起動の関門', () => {
     });
   });
 
-  it('[先に赤] Provider の一覧を読めない時は、訳を出して起動しない', async () => {
+  it('Provider の一覧を読めない時は、訳を出して起動しない', async () => {
     world.put(world.recordPath, serveRecord());
     world.listFails = true;
     expect(await see(() => startDaemon())).toStrictEqual({
@@ -1574,7 +1574,7 @@ describe('起動の関門', () => {
 describe('更新の関門', () => {
   const UPDATED = ['停止', LOOK, '導入', LOOK, '起動'];
 
-  it('[先に赤] .env の正しいハッシュをシェルの壊れたハッシュが隠す時は、閉じてから更新する', async () => {
+  it('.env の正しいハッシュをシェルの壊れたハッシュが隠す時は、閉じてから更新する', async () => {
     world.envFile(`CM_PORT=${PORT}\nCM_AUTH_TOKEN_HASH=${HASH}\n`);
     process.env.CM_AUTH_TOKEN_HASH = 'not-a-hash';
     world.serverRuns(PORT);
@@ -1613,7 +1613,7 @@ describe('更新の関門', () => {
     });
   }
 
-  it('[先に赤] npx の更新が進めない時は、止めも起こし直しもせず、錠を離して 4 で終わる', async () => {
+  it('npx の更新が進めない時は、止めも起こし直しもせず、錠を離して 4 で終わる', async () => {
     world.npx = true;
     world.serverRuns(PORT);
     world.put(world.recordPath, '{ not a record');
@@ -1628,7 +1628,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 閉じた後にサーバーを止められない時は、公開を閉じた事を言って 4 で終わる', async () => {
+  it('閉じた後にサーバーを止められない時は、公開を閉じた事を言って 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.stopFails = true;
     world.put(world.recordPath, serveRecord());
@@ -1686,7 +1686,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 画面から更新する時も、remote-only で記録を読めないなら、止める前に断る', async () => {
+  it('画面から更新する時も、remote-only で記録を読めないなら、止める前に断る', async () => {
     process.env.CM_AUTH_TOKEN_HASH = HASH;
     process.env.CM_AUTH_SCOPE = 'remote-only';
     world.serverRuns(PORT);
@@ -1702,7 +1702,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 閉じる間に別の記録へ替わった時は、何も変えていないとは言わずに更新を断る', async () => {
+  it('閉じる間に別の記録へ替わった時は、何も変えていないとは言わずに更新を断る', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
@@ -1719,7 +1719,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 動いているポートと違う公開ポートが使用中の時は、公開に触れずに更新を断る', async () => {
+  it('動いているポートと違う公開ポートが使用中の時は、公開に触れずに更新を断る', async () => {
     world.serverRuns(ELSEWHERE_PORT);
     world.busy.add(`127.0.0.1:${PORT}`);
     world.put(world.recordPath, serveRecord());
@@ -1732,7 +1732,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 公開ポートを使っているのが止めるサーバー自身の時は、閉じて更新する', async () => {
+  it('公開ポートを使っているのが止めるサーバー自身の時は、閉じて更新する', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     expect(await see(update)).toStrictEqual({
@@ -1744,7 +1744,7 @@ describe('更新の関門', () => {
     });
   });
 
-  it('[先に赤] 導入の後に起動を断られた時は、訳・次の手・手で起こす案内の順に出す', async () => {
+  it('導入の後に起動を断られた時は、訳・次の手・手で起こす案内の順に出す', async () => {
     cannotClose();
     world.serverRuns(PORT);
     world.onInstall = () => void world.put(world.recordPath, serveRecord());
@@ -1778,7 +1778,7 @@ describe('stop が閉じる公開', () => {
     'Another "commandmate remote" recorded a session while the server was being stopped; it was not closed. ' +
     'Check it with "commandmate remote status".';
 
-  it('[先に赤] 閉じる部品が投げても、サーバーは 1 回止め、4 で終わる', async () => {
+  it('閉じる部品が投げても、サーバーは 1 回止め、4 で終わる', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
@@ -1799,7 +1799,7 @@ describe('stop が閉じる公開', () => {
     ['PID の記録が無い', () => undefined],
     ['PID の記録が古い', () => world.pidFile(PORT, DEAD_PID)],
   ] as const) {
-    it(`[先に赤] サーバーがもう居なくても（${name}）、公開を閉じて 0 で終わる`, async () => {
+    it(`サーバーがもう居なくても（${name}）、公開を閉じて 0 で終わる`, async () => {
       arrange();
       world.put(world.recordPath, serveRecord());
       expect(await see(stop)).toStrictEqual({
@@ -1812,7 +1812,7 @@ describe('stop が閉じる公開', () => {
     });
   }
 
-  it('[先に赤] --force の時も、公開を閉じてからサーバーを強く止める', async () => {
+  it('--force の時も、公開を閉じてからサーバーを強く止める', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     expect(await see(() => stopCommand({ force: true }))).toStrictEqual({
@@ -1824,7 +1824,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] 公開は閉じたがサーバーを止められない時は、両方を言って 4 で終わる', async () => {
+  it('公開は閉じたがサーバーを止められない時は、両方を言って 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.stopFails = true;
     world.put(world.recordPath, serveRecord());
@@ -1837,7 +1837,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] サーバーが居なくても、記録を読めない時は、確かめられない事を言って 4 で終わる', async () => {
+  it('サーバーが居なくても、記録を読めない時は、確かめられない事を言って 4 で終わる', async () => {
     world.put(world.recordPath, '{ not a record');
     expect(await see(stop)).toStrictEqual({
       order: [LOOK],
@@ -1848,7 +1848,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] 閉じる間に別の記録へ替わった時は、新しい公開を閉じずに知らせて 4 で終わる', async () => {
+  it('閉じる間に別の記録へ替わった時は、新しい公開を閉じずに知らせて 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     world.onClose = () => {
@@ -1863,7 +1863,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] サーバーを止める間に別の端末が記録を書いた時は、それを閉じずに知らせて 4 で終わる', async () => {
+  it('サーバーを止める間に別の端末が記録を書いた時は、それを閉じずに知らせて 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.onStop = () => void world.put(world.recordPath, serveRecord());
     expect(await see(stop)).toStrictEqual({
@@ -1875,7 +1875,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] 閉じたが記録を消せない時は、消す所を言って 4 で終わる', async () => {
+  it('閉じたが記録を消せない時は、消す所を言って 4 で終わる', async () => {
     world.serverRuns(PORT);
     world.put(world.recordPath, serveRecord());
     world.denied = {
@@ -1894,7 +1894,7 @@ describe('stop が閉じる公開', () => {
     });
   });
 
-  it('[先に赤] 閉じるのに 35 秒かかる時は、待つ事を 1 回言い、その後にサーバーを止めて 4 で終わる', async () => {
+  it('閉じるのに 35 秒かかる時は、待つ事を 1 回言い、その後にサーバーを止めて 4 で終わる', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     cannotClose();
     world.serverRuns(PORT);
@@ -2005,18 +2005,18 @@ describe('働き手の中では、一時の置き場の外に触る前に投げ�
     );
   }
 
-  it('[先に赤] 外の記録を読む前に投げる', () => {
+  it('外の記録を読む前に投げる', () => {
     const result = inspect(`${OUTSIDE}/remote.json`);
     expect({ result, touches: world.outsideTouches }).toStrictEqual({ result: CAUGHT, touches: 0 });
   });
 
-  it('[先に赤] 外の印を読む前に投げる', () => {
+  it('外の印を読む前に投げる', () => {
     process.env.CM_REMOTE_SHARED_DIR = `${OUTSIDE}/shared`;
     const result = readings();
     expect({ result, touches: world.outsideTouches }).toStrictEqual({ result: CAUGHT, touches: 0 });
   });
 
-  it('[先に赤] 外へ記録を書く前に投げる', () => {
+  it('外へ記録を書く前に投げる', () => {
     let result = '書けた';
     try {
       remoteState.writeRemoteState(asState(serveRecord()), `${OUTSIDE}/remote.json`);
@@ -2026,7 +2026,7 @@ describe('働き手の中では、一時の置き場の外に触る前に投げ�
     expect({ result, touches: world.outsideTouches }).toStrictEqual({ result: CAUGHT, touches: 0 });
   });
 
-  it('[先に赤] 自分の置き場が外の時は、公開を閉じる前に投げる', async () => {
+  it('自分の置き場が外の時は、公開を閉じる前に投げる', async () => {
     world.serverRuns(PORT);
     world.config = `${OUTSIDE}/own`;
     const result = await endOf(() => stopCommand({}));
@@ -2037,7 +2037,7 @@ describe('働き手の中では、一時の置き場の外に触る前に投げ�
     });
   });
 
-  it('[先に赤] 閉じる記録の鍵のファイルだけが外の時も、公開を閉じる前に投げる', async () => {
+  it('閉じる記録の鍵のファイルだけが外の時も、公開を閉じる前に投げる', async () => {
     world.serverRuns(PORT);
     recordWithKeyOutside();
     const result = await endOf(() => stopCommand({}));
@@ -2058,7 +2058,7 @@ describe('働き手の中では、一時の置き場の外に触る前に投げ�
   ];
 
   for (const [name, arrange, work, order] of passesOut) {
-    it(`[先に赤] その誤りは、${name} の断りや番号に変わらずに外へ出る`, async () => {
+    it(`その誤りは、${name} の断りや番号に変わらずに外へ出る`, async () => {
       arrange();
       recordWithKeyOutside();
       const result = await endOf(work);

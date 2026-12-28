@@ -343,7 +343,7 @@ function compare({ entries, calls }: Collected): Compared {
 }
 
 describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', () => {
-  it('[先に赤] 一覧はコードと同じで、関門・断る・閉じると書いた関数は、その呼び出しを持つ', () => {
+  it('一覧はコードと同じで、関門・断る・閉じると書いた関数は、その呼び出しを持つ', () => {
     expect(compare(collectRepository())).toStrictEqual({
       count: ENTRYPOINTS.length,
       unlisted: [],

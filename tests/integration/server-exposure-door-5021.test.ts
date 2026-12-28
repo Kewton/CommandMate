@@ -302,7 +302,7 @@ async function startAndComeIn(port: number, file: string): Promise<Reached> {
 }
 
 describe('残った公開の先に、認証の無いサーバーを開かない (Issue #5021)', () => {
-  it('[先に赤] 公開の向き先へ合言葉なしでつないでも届かず、サーバーは 78 で止まる', async () => {
+  it('公開の向き先へ合言葉なしでつないでも届かず、サーバーは 78 で止まる', async () => {
     const port = await freePort();
     leaveSession(port);
     expect(await startAndComeIn(port, latestDatabase())).toStrictEqual({
