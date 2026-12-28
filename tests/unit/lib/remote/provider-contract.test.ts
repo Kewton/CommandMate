@@ -239,12 +239,29 @@ describe('shipped Providers (both landed: cloudflare in R2, tailscale in R3)', (
   it('routes stop() through planStop, so preexisting entries land in skipped', async () => {
     // R1 could only assert the classification; R3 can assert the actuation.
     // The user was already serving `/grafana` before `remote up` ran, so the
-    // only command that may be issued is the one that removes `/`.
+    // only command that may change anything is the one that removes `/`.
     const calls: string[][] = [];
+    let handlers: Record<string, { Proxy: string }> = {
+      '/': { Proxy: 'http://127.0.0.1:3000' },
+      '/grafana': { Proxy: 'http://127.0.0.1:3001' },
+    };
     const provider = createTailscaleProvider({
       spawnSync: ((_command: string, args: readonly string[]) => {
         calls.push([...args]);
-        return { pid: 1, output: [], stdout: '', stderr: '', status: 0, signal: null };
+        if (args.includes('off')) handlers = { '/grafana': handlers['/grafana'] };
+        let stdout = '';
+        if (args[0] === 'status') {
+          stdout = JSON.stringify({
+            BackendState: 'Running',
+            Self: { DNSName: 'host.example.ts.net.' },
+          });
+        } else if (args[1] === 'status') {
+          stdout = JSON.stringify({
+            TCP: { '443': { HTTPS: true } },
+            Web: { 'host.example.ts.net:443': { Handlers: handlers } },
+          });
+        }
+        return { pid: 1, output: [], stdout, stderr: '', status: 0, signal: null };
       }) as unknown as TailscaleProviderDeps['spawnSync'],
     });
 
@@ -268,8 +285,14 @@ describe('shipped Providers (both landed: cloudflare in R2, tailscale in R3)', (
     expect(outcome.skipped).toEqual(['host.example.ts.net:443/grafana']);
     expect(outcome.reverted).toBe(true);
     expect(outcome.warnings).toEqual([]);
-    // Exactly one command, scoped to our path by `--set-path`.
-    expect(calls).toEqual([['serve', '--https=443', '--set-path', '/', '--yes', 'off']]);
+    // Everything that ran, in order. The one change is scoped by `--set-path`.
+    expect(calls).toEqual([
+      ['serve', 'status', '--json'],
+      ['status', '--json'],
+      ['serve', '--https=443', '--set-path', '/', '--yes', 'off'],
+      ['serve', 'status', '--json'],
+      ['status', '--json'],
+    ]);
     // The protected key must never appear in anything that was run.
     expect(calls.flat().join(' ')).not.toContain('grafana');
   });

@@ -33,10 +33,19 @@
  * pairing code and the session token are never in it — but it names a public
  * URL that reaches this machine, and that is not something to leave
  * world-readable.
+ *
+ * ## Whose record it is (Issue #5020)
+ *
+ * The path is shared by every `commandmate remote` on this machine, and closing
+ * a session takes long enough for another terminal to write its own record
+ * there. So a caller that already wrote one changes the file only through the
+ * functions below that read it back first. Each of them is synchronous: an
+ * `await` between the comparison and the change would make it worthless.
  */
 
-import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
+import { isDeepStrictEqual } from 'util';
 
 import { ensureConfigDir, getConfigDir } from './install-context';
 import type { RemoteHandle, RemoteProviderId } from '../../lib/remote';
@@ -67,9 +76,19 @@ export type RemoteAuthScope = 'all' | 'remote-only';
 /** What one remote session recorded for the commands that come after it. */
 export interface RemoteState {
   schemaVersion: number;
+  /**
+   * Issue #5020: the session was still being opened when this was written.
+   *
+   * Absent once it is published, and in every file written before #5020. It is
+   * what lets `remote stop` close a session whose `remote up` never finished.
+   */
+  opening?: true;
   /** Which Provider is holding the door open. */
   provider: RemoteProviderId;
-  /** Public URL the Provider published. Not a secret; the pairing code is. */
+  /**
+   * Public URL the Provider published. Not a secret; the pairing code is.
+   * Empty only while `opening`, when the Provider does not know it yet.
+   */
   url: string;
   /** ISO timestamp of when `remote up` finished. */
   startedAt: string;
@@ -131,28 +150,155 @@ export function getRemoteStatePath(): string {
 }
 
 /**
- * Write the state file with mode 0600.
+ * Put `content` at `target` in one step, with mode 0600.
  *
- * An existing file is unlinked first: `writeFileSync`'s `mode` is only honoured
- * on creation, so writing over a file left world-readable by something else
- * would silently keep those permissions. Mirrors `writePairingHandoff()`.
+ * Written beside the target and renamed over it, so a failure or a kill at any
+ * point leaves either the old record or the new one: the record may be the only
+ * way to find a session that is still reachable (Issue #5020). The new file is
+ * always a fresh one, because `writeFileSync`'s `mode` is only honoured on
+ * creation.
+ *
+ * @param target - Absolute path of the record
+ * @param content - Exact contents
+ * @throws When it could not be replaced; the previous record is untouched
+ */
+function replaceRecordFile(target: string, content: string | Buffer): void {
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const temporary = `${target}.${process.pid}.tmp`;
+  // Left by a killed process that had the same PID.
+  rmSync(temporary, { force: true });
+  try {
+    writeFileSync(temporary, content, { flag: 'wx', mode: REMOTE_STATE_FILE_MODE });
+    chmodSync(temporary, REMOTE_STATE_FILE_MODE);
+    renameSync(temporary, target);
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // The failure being thrown below is the one that explains what happened.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Write the state file with mode 0600, whatever was there before.
  *
  * @param state - The session record to persist
  * @param filePath - Override for the destination, for tests
  */
 export function writeRemoteState(state: RemoteState, filePath?: string): void {
   const target = filePath ?? join(ensureConfigDir(), REMOTE_STATE_FILE_NAME);
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  replaceRecordFile(target, JSON.stringify(state, null, 2));
+}
+
+/**
+ * @param target - Absolute path of the record
+ * @returns Its exact bytes, or null when there is no file
+ * @throws When there is something at the path that cannot be read; the message
+ *   names the path
+ */
+function readRecordBytes(target: string): Buffer | null {
   try {
-    unlinkSync(target);
-  } catch {
-    // Not there yet - the normal case.
+    return readFileSync(target);
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException;
+    if (failure.code === 'ENOENT') return null;
+    // Node leaves the path out once the file is open, as it is for a directory.
+    // The user has to know what to look at (Issue #5020).
+    if (!failure.message.includes(target)) failure.message += ` '${target}'`;
+    throw failure;
   }
-  writeFileSync(target, JSON.stringify(state, null, 2), {
-    encoding: 'utf8',
-    mode: REMOTE_STATE_FILE_MODE,
-  });
-  chmodSync(target, REMOTE_STATE_FILE_MODE);
+}
+
+/**
+ * Whether the record on disk is the given one, compared as a whole.
+ *
+ * @param own - The record the caller wrote or read earlier
+ * @returns `own`, `missing`, or `other` for anything not shown to be the same
+ */
+function matchRecordOnDisk(own: RemoteState): 'own' | 'missing' | 'other' {
+  let onDisk: unknown;
+  try {
+    const bytes = readRecordBytes(getRemoteStatePath());
+    if (bytes === null) return 'missing';
+    onDisk = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    // Unreadable or not JSON, so it cannot be the record that was written.
+    return 'other';
+  }
+  // Through JSON as well, so both sides have lost the same things.
+  return isDeepStrictEqual(onDisk, JSON.parse(JSON.stringify(own))) ? 'own' : 'other';
+}
+
+/**
+ * @param own - The record the caller wrote earlier
+ * @returns true when that record is still the one on disk
+ */
+export function isRemoteStateOnDisk(own: RemoteState): boolean {
+  return matchRecordOnDisk(own) === 'own';
+}
+
+/**
+ * Record a session that is about to be opened, keeping what it replaces.
+ *
+ * @param opening - The record, with `opening` set
+ * @returns The exact bytes that were there, readable as a record or not; null
+ *   when there was nothing
+ * @throws When it could not be written, or when what is there could not be kept;
+ *   the previous record is untouched
+ */
+export function openRemoteState(opening: RemoteState): Buffer | null {
+  const earlier = readRecordBytes(getRemoteStatePath());
+  writeRemoteState(opening);
+  return earlier;
+}
+
+/**
+ * Replace the caller's own opening record with the finished one.
+ *
+ * @param opening - The record {@link openRemoteState} wrote
+ * @param state - The finished record
+ * @returns false, having written nothing, when that record is no longer there
+ * @throws When it could not be written; the opening record is untouched
+ */
+export function completeRemoteState(opening: RemoteState, state: RemoteState): boolean {
+  if (matchRecordOnDisk(opening) !== 'own') return false;
+  writeRemoteState(state);
+  return true;
+}
+
+/**
+ * Put back what {@link openRemoteState} replaced, once the caller's own session
+ * is known to be closed.
+ *
+ * Also when there is no record at all: another command may have removed the
+ * caller's, and the earlier session still needs one. A record someone else wrote
+ * is left alone.
+ *
+ * @param own - The record being given up
+ * @param earlier - The bytes to put back
+ * @throws When they could not be written. The caller's own record is gone by
+ *   then: it names a session that no longer exists.
+ */
+export function restoreRemoteState(own: RemoteState, earlier: Buffer): void {
+  const match = matchRecordOnDisk(own);
+  if (match === 'other') return;
+  try {
+    replaceRecordFile(getRemoteStatePath(), earlier);
+  } catch (error) {
+    if (match === 'own') removeRemoteState();
+    throw error;
+  }
+}
+
+/**
+ * Delete the record if it is still the given one.
+ *
+ * @param own - The record the caller wrote or read earlier
+ */
+export function removeOwnRemoteState(own: RemoteState): void {
+  if (matchRecordOnDisk(own) === 'own') removeRemoteState();
 }
 
 /**
@@ -171,9 +317,17 @@ export function readRemoteState(filePath?: string): RemoteState | null {
     return null;
   }
 
+  return parseRemoteState(raw);
+}
+
+/**
+ * @param text - Contents of a state file
+ * @returns The state, or null when it is unparseable or not this schema
+ */
+export function parseRemoteState(text: string): RemoteState | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(text);
   } catch {
     return null;
   }
@@ -211,7 +365,9 @@ export function isRemoteState(value: unknown): value is RemoteState {
 
   if (record.schemaVersion !== REMOTE_STATE_SCHEMA_VERSION) return false;
   if (record.provider !== 'tailscale-serve' && record.provider !== 'cloudflare-quick') return false;
-  if (typeof record.url !== 'string' || record.url.length === 0) return false;
+  if (record.opening !== undefined && record.opening !== true) return false;
+  const opening = record.opening === true;
+  if (typeof record.url !== 'string' || (record.url.length === 0 && !opening)) return false;
   if (typeof record.startedAt !== 'string') return false;
   if (typeof record.expiresAt !== 'number' || !Number.isFinite(record.expiresAt)) return false;
 
@@ -241,7 +397,19 @@ export function isRemoteState(value: unknown): value is RemoteState {
     return false;
   }
 
-  return isRemoteHandle(record.handle);
+  const { handle } = record;
+  if (!isRemoteHandle(handle)) return false;
+  // Issue #5020: an opening record exists only so that the session can be
+  // closed. One that names nothing to close would be reported as closed.
+  return opening ? namesSomethingToClose(handle) : handle.url.length > 0;
+}
+
+/**
+ * @param handle - A structurally valid handle
+ * @returns true when it names a process or a configuration entry
+ */
+function namesSomethingToClose({ owned }: RemoteHandle): boolean {
+  return owned.pid !== null || Object.keys(owned.revert ?? {}).length > 0;
 }
 
 /**

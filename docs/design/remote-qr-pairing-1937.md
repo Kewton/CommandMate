@@ -415,11 +415,29 @@ export interface RemoteProvider {
   /** 実行ファイルの有無と「使える状態か」を判定。副作用を持たない */
   detect(): Promise<ProviderDetection>;   // { available, version?, ready, reason? }
   /** 127.0.0.1:port を外へ出す。必ず RemoteHandle を返す */
-  start(opts: { port: number; signal: AbortSignal }): Promise<RemoteHandle>;
+  start(opts: {
+    port: number;
+    signal: AbortSignal;
+    /** 閉じるのに要る情報を、口が呼び出し側より長く残りうる前に渡す（Issue #5020） */
+    onOwned?: (handle: RemoteHandle) => void;
+  }): Promise<RemoteHandle>;
   /** handle.owned だけを片付ける。preexisting に在ったものには触らない */
   stop(handle: RemoteHandle): Promise<StopOutcome>;  // { reverted, skipped[], warnings[] }
 }
+
+/** onOwned を呼んだ後の start() の失敗。文は元の失敗のまま */
+export class ProviderStartError extends Error {
+  readonly closed: boolean;             // 自分が開いた物が残っていないと確かめたか
+}
 ```
+
+`RemoteProvider` のメンバーは `id` / `detect` / `start` / `stop` の 4 つのまま増えない。
+`onOwned` と `ProviderStartError` の約束は次のとおり（Issue #5020）。
+
+- `onOwned` は 1 回の `start()` で最大 1 回、同期で呼ぶ。Cloudflare は子プロセスの番号を得た後、URL を待つ前（この時の `url` は空）。Tailscale は `serve` を打つ直前（`url` は決まっている）
+- `onOwned` を呼ぶ前の失敗は、ふつうの誤り。何も開いていない
+- `onOwned` を呼んだ後の失敗は、Provider が閉じにいった後に `ProviderStartError` で投げる。`closed: false` は「閉じるのに失敗した」ではなく「まだ届くかもしれない」の意味で、呼び出し側は `closed: true` の時だけ記録を手放してよい
+- `onOwned` が投げた時は、公開へ進まない。Cloudflare は起こした子プロセスを閉じにいき、Tailscale は `serve` を打たない。どちらも `ProviderStartError` で投げる
 
 `detect()` が `available`（実行ファイルがある）と `ready`（使える状態にある）を分けるのが要点。
 Tailscale はインストール済みでもログインしていなければ Serve は張れない。この 2 値があると、
@@ -435,8 +453,8 @@ Issue の Provider 選択ルール（Tailscale → cloudflared → 案内）が�
 | URL の取得 | Provider の `start()` の内側 | 取得手段が Provider ごとに全く違う（§6.4） |
 | **起動前スナップショット** | Provider の `start()` の内側（`RemoteHandle.preexisting` に載せて返す） | 撮り方が Provider 固有。ただし**返す義務は interface が課す** |
 | 状態の永続化 | オーケストレータ | Provider は状態ファイルの場所を知らない |
-| 期限監視・停止の駆動 | オーケストレータ | Provider は「止めろと言われたら止める」だけ |
-| 片付け | Provider の `stop()` | ただし**入力は必ず `RemoteHandle`**（§6.3） |
+| 期限監視・停止の駆動 | オーケストレータ | 公開した後の Provider は「止めろと言われたら止める」だけ |
+| 片付け | Provider の `stop()`。`start()` が `onOwned` の後に失敗・中断した時は `start()` の内側 | `stop()` の**入力は必ず `RemoteHandle`**（§6.3）。`start()` の内側で閉じるのも、その回に自分が開いた物だけ |
 
 ### 6.3 「CommandMate が作成していない設定を消さない」の機械的保証
 
@@ -446,6 +464,13 @@ Issue の Provider 選択ルール（Tailscale → cloudflared → 案内）が�
 2. **起動前スナップショットを必須にする**。`start()` は `preexisting` を埋めて返さねばならない。`stop()` は `owned` に在り、かつ `preexisting` に無いものだけを戻す。両方に在るなら **skip して `StopOutcome.skipped` に積む**（＝人間に見えるようにする）
 3. **全消しコマンドを lint で禁止する**。`tailscale serve reset` / `cloudflared tunnel cleanup` に相当する文字列を `src/lib/remote/**` で禁止する ESLint ルール（もしくはガードテスト）を置く。**陽性対照**（禁止語を 1 箇所に入れると赤くなること）を同じテストで確認する — メモリにある「grep の 0 件は存在しないことの証明にならない」の轍を踏まないため
 4. **状態ファイルが無ければ何もしない**。`remote stop` は状態ファイルが読めないとき、Provider を推測して片付けにいかない。「片付けるものが分からない」と言って `SUCCESS` で終わる（`stop.ts` が stale PID file を `SUCCESS` で返すのと同じ姿勢）
+
+口を開いてから記録を書くまでに止まると、残った口を閉じる手がかりが無くなる。それを防ぐため、次の 4 つも守る（Issue #5020）。
+
+- **途中の記録を先に書く**。`onOwned` の中で、`opening: true` の付いた記録を書く。書けなければ投げて、公開しない。公開が済んだら、印の無い記録に替える。`schemaVersion` は 1 のままで、印の無い記録は今までどおり読む
+- **自分の記録の時だけ触る**。記録の場所は、同じマシンのすべての `remote` が共有する。完成の記録に替える・消す・前の記録に戻す直前に読み直し、自分が書いた（`stop` では自分が読んだ）記録と中身の全体が同じ時だけ触る。記録がもう無い時に、前の記録を戻す事だけは許す
+- **触る前に本人かを確かめる**。Cloudflare は番号のプロセスを `ours` / `other` / `gone` / `unknown` に分け、`ours`（引数に自分の `--pidfile` を持つ）だけに信号を送る。`other` / `gone` はもう無い物と数え、`unknown` は触らずに記録を残す。Tailscale はキーの向き先を読み、記録の向き先と同じで、`tailscale status` の node 名がキーのホスト名と同じ時だけ外す（`off` はホスト名を取らず、今の名前の設定に効くため）。違えば触らず（`stop()` では済みとし、`start()` の失敗の後では「確かめられない」とする）、読めなければ触らずに記録を残す
+- **閉じたと確かめるまで記録を消さない**。Cloudflare はプロセスが終わった事、Tailscale は設定を読み直してキーが無い事（`stop()` では、別の向き先になった事も）を見る。切れている時や別のアカウントの時もキーは見えないので、「無い」は、node がキーのホスト名でつながっていると確かめた時だけ信じる。上限まで待っても確かめられなければ、記録を残して利用者に知らせる。`remote` をもう一度実行した時も、前の公開を閉じたと確かめるまで新しく公開しない（字が壊れた記録・知らない版の記録は、前の公開と数えない）
 
 状態ファイル: `~/.commandmate/remote.json`（`getEnvPath()` と同じ `~/.commandmate` 配下）。
 `PidManager` と同じハイブリッド形式にはせず（PID を主体としないため）、素の JSON に `schemaVersion` を持たせる。
@@ -481,7 +506,7 @@ Issue の Provider 選択ルール（Tailscale → cloudflared → 案内）が�
 | snapshot | **不要**（Quick Tunnel は永続設定を作らない。`preexisting: null`） |
 | start | `cloudflared tunnel --url http://127.0.0.1:<port> --no-autoupdate --metrics 127.0.0.1:<自前で選んだ空きポート> --pidfile <state dir>/cloudflared.pid` |
 | URL | **`--metrics` のローカル HTTP（`/quicktunnel`）から取るのを第 1 候補**、stderr バナーの scraping を第 2 候補（U-3）。バナー scraping は文言変更で腐るため主経路にしない |
-| stop | 自分が起動した子プロセスに SIGTERM（`owned.pid`）。プロセスが死ねば URL は失効する |
+| stop | 自分が起動した子プロセスと確かめてから SIGTERM（`owned.pid`）を送り、終わるのを待つ（§6.3）。プロセスが死ねば URL は失効する |
 | 承認 | **起動前に必ず明示承認**。非対話なら `--yes` が無い限り `CONFIG_ERROR`。承認文言は `security-messages.ts` に定数として置く（`REVERSE_PROXY_WARNING` と同じ場所・同じ形） |
 
 `--metrics` に **`127.0.0.1:` を明示する**のが重要。help の記述によれば、metrics のアドレスは仮想環境下で全インタフェースに bind することがあり得る。CommandMate 本体の `CM_BIND` を守っているのに Provider の metrics で穴を開けては本末転倒である。

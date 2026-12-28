@@ -4455,14 +4455,47 @@ commandmate remote status --json                # 機械可読出力
 - **公開する条件**: 待ち受けが開くまで最大 5 分待ちます。待ち受けが開き、サーバが生きていて、自分が起動したサーバだと確かめられた時だけ公開します
 - **開かなかった時**: 開く前にサーバが終わった時は、ログの理由を出して exit 3 で終わります。5 分たっても開かない時は、サーバを止めて exit 3 で終わります。どちらも公開しません
 - **公開を始める前の Ctrl+C**: 公開せず、起動したサーバを止めて exit 3 で終わります。片付けには最大で約 16 秒かかります。その間にもう一度押しても、片付けは最後まで進みます
+- **公開を始めた後の Ctrl+C**: 外への口（Cloudflare の Tunnel、Tailscale の Serve）を開き始めてから公開が済むまでに押すと、`Cancelling: closing the remote session.` と出ます。外への口を最初に閉じにいき、次に起動したサーバを止めて exit 3 で終わります。最後に出る行で、次にする事が決まります
+  - `The remote session was closed.` と出た時: 閉じたと確かめています。する事はありません
+  - `Could not confirm that the <Provider> session is closed; it may still be reachable.` で始まる行が出た時: 閉じたと確かめられていません。続きが `Run "commandmate remote stop" before starting a server without authentication.` なら、認証なしで `commandmate start` する前に `commandmate remote stop` で閉じてください。続きが `It is not recorded, so "commandmate remote stop" cannot close it.` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。この行は、取り消しでなく公開に失敗した時にも出ます。閉じられなかった理由が、その前の行に出る事もあります
+  - SIGTERM を受けた時・端末を閉じた時も、公開を始める前と後のどちらでも、Ctrl+C と同じに片付けます（端末を閉じた時は、これらの行を見られません。「片付かない場合」の手順 1 で確かめてください）
+  - 片付けの待ちは、サーバの約 16 秒に、外への口の分が加わります。Tunnel の待ちの上限は、公開の URL が決まる前なら約 10 秒、決まった後（`URL:` の行が出てから QR が出るまで）なら約 35 秒です。Tailscale は、コマンドごとの待ちの上限を足すと 1 分を越える事があります。どちらも上限から数えた値で、実際に測った時間ではありません
+  - QR（端末が狭い時はリンク）が出たら、公開は済んでいます。その後の Ctrl+C では閉じません。閉じるには `commandmate remote stop` を使います
+- **前の公開が在る時**: 前の公開の記録が残っている時に `commandmate remote` をもう一度実行すると、`Closing the earlier <Provider> session before opening a new one.` と出して、前の公開を閉じてから新しく公開します。認証付きのサーバが動いたままの時（前の `remote` が起動した物も同じ）は、その前に exit 2 で止まり、前の公開には触りません。`commandmate stop` してから実行してください
+  - `Waiting for the <Provider> session to close. This can take about half a minute.` と出た時: 前の Tunnel が終わるのを待っています。そのまま待ってください。待ちの上限は約 35 秒です（上限の値で、実際に測った時間ではありません）
+  - `The earlier <Provider> session is no longer open.` と出た時: 新しい公開へ進みます。Cloudflare では前の URL は使えなくなり、新しい URL に変わります。Tailscale では URL の名前は同じですが、前にペアリングした端末も、もう一度ペアリングが要ります
+  - `Could not confirm that the earlier <Provider> session is closed; it may still be reachable. Nothing new was published.` で始まる行が出た時: 前の公開を閉じたと確かめられないので、新しく公開せず exit 3 で終わりました。続きが `Run "commandmate remote stop"` なら `commandmate remote stop` を試し、閉じられなければ下の「片付かない場合」へ進んでください。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて「片付かない場合」へ進んでください
+  - `Another "commandmate remote" recorded a session while the earlier one was being closed` で始まる行が出た時: 別の端末の公開が記録されたので、新しく公開せず exit 3 で終わりました。`commandmate remote status` で確かめてください
+  - `its record could not be removed, so nothing new was published.` を含む行が出た時: 前の公開はもう開いていませんが、記録を消せないので exit 3 で終わりました。同じ行の `Delete` の後のファイルを消してから、もう一度実行してください
+  - `The CommandMate server that was running was stopped and has not been started again.` も出た時: 動いていた認証なしのサーバは止まったままです。要るなら、前の公開を閉じたと確かめてから起動し直してください
+  - 前の公開を閉じた後に新しい公開が失敗しても、前の公開は戻りません。前の公開を閉じられずに終わった時も、前の公開のまだ使っていない QR は使えなくなります
+  - 前の公開を閉じている間の Ctrl+C は、片付けをせずにすぐ終わります。閉じたと確かめる前なら記録は残るので、`commandmate remote stop` で閉じられます
 - **認証なしのサーバを止めて起動し直していた場合**: その後に取り消し・失敗しても、前のサーバは戻りません（何も動いていない状態で終わります）。要るなら起動し直してください
-- **片付かない場合**: 公開を始めた後の Ctrl+C では片付きません。`Cancelling: nothing will be published.` が出れば公開の前の取り消しで、片付けは `remote` がします。この行が出ずに終わったら、下の手順で確かめてください。公開を始めた後は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。端末を閉じた時や SIGTERM を受けた時は、待っている間でも起動したサーバが残ります。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
-  1. `commandmate remote status` で、セッションの記録が在るかを見ます
-  2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください
+- **片付かない場合**: `Could not confirm that` で始まる行が出た時、`remote` が `kill -9` や停電で止まった時、前の版の CLI を公開の途中で止めた時は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。`Cancelling: nothing will be published.` が出ていれば公開の前の取り消しで、片付けは `remote` がします。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
+  1. `commandmate remote status` で、セッションの記録が在るかを見ます。`This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".` と出たら、公開の途中の記録です。ほかの端末で `commandmate remote` が動いていなければ、手順 2 で閉じます。記録のファイルが在っても読めない時は、記録が無い時と同じ表示になります
+  2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください。exit 4 で終わったら、手順 4 の下の「`remote stop` が exit 4 のままの時」へ進んでください
   3. 記録が無ければ `commandmate remote stop` は何も片付けません。使った Provider ごとに確かめます
      - **Cloudflare**: `~/.commandmate/cloudflared.pid` の番号を `ps -ww -p <番号> -o command=` で調べ、いまも `cloudflared` で、`--pidfile` がこのファイルを指している時だけ、その番号のプロセスだけを止めます。違うプロセスなら古い番号なので、止めないでください。ファイルが無い・番号が古い時も Tunnel は残り得るので、同じ `--pidfile` を持つ `cloudflared` が動いていないかを `ps -axww -o pid=,command=` で確かめてください
-     - **Tailscale**: 先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。画面が残っていないなどで番号が分からない時は、推測で消さないでください。手順 4 でサーバを止めると、その番号で受ける物も止まります。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
+     - **Tailscale**: 公開した時と同じ名前で Tailscale につないでから見ます（切れている時や別のアカウントの時は、口が残っていても設定に出ない事があります）。先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。画面が残っていないなどで番号が分からない時は、推測で消さないでください。手順 4 でサーバを止めると、その番号で受ける物も止まります。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
   4. サーバは `commandmate status` で確かめ、`commandmate stop` で止めます。`~/.commandmate/remote-pairing.json` が残っていれば、サーバを止めた後に消してかまいません（次の `commandmate remote` でも消えます）
+
+  上の手順で片付かない時は、場面に合わせて次のようにします。
+
+  - **`remote stop` が exit 4 のままの時**: 画面には、閉じられなかった理由（警告の行、または `Failed to close the <Provider> session: <理由>`）と、次にする事の行が出ます。最後の行で分かれます
+    - `If that keeps failing, check <手がかり> yourself. Only after you know that the session is closed, delete <記録の道>.` と出た時: その前の行に `The state file was kept so "commandmate remote stop" can be retried.` と出ていて、記録は残っています。Tailscale の警告が出ていて、`could not confirm that it is closed:` か `Make sure Tailscale is running and connected, then try once more` を含むなら、先に下の「Tailscale の警告に」で始まる 2 つの項目を見てください。ほかの時は、`commandmate remote stop` をもう一度実行します。まだ 4 なら、`check` の後の手がかり（`process <番号>`、または Serve の `<キー> -> <向き先>`）を使い、手順 3 の見方で、口が残っているかを自分で調べます。残っていて自分の物なら、手順 3 の方法で閉じて、`commandmate remote stop` をもう一度実行します。それでも 4 の時は、**口が閉じたと分かった後にだけ**、`delete` の後に出たファイル（例: `~/.commandmate/remote.json`。置き場は入れ方で変わります）を消します
+    - `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。別の端末の公開の記録かもしれないので、**記録のファイルを消さず、`commandmate remote stop` ももう一度実行しないでください**。下の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
+  - **Tailscale の警告に `could not confirm that it is closed:` と出た時**: この PC が、公開した時の名前で Tailscale につながっていると確かめられていません。切れている時や別のアカウントの時は、口が残っていても設定に出ない事があるので、閉じたとは言わずに記録を残します。`remote stop` は exit 4、`remote` は exit 3 で終わります（期限切れの `remote status` が閉じる時は 0 のままです）。警告の続きで分かれます
+    - `Connect Tailscale as <ホスト名> again, then try once more` と出た時: Tailscale がつながっていないか、状態を読めないか、この PC に MagicDNS の名前がありません。警告に `this node has no MagicDNS name` と在れば、下の「MagicDNS を切った時」を見てください。ほかの時は、`<ホスト名>` の名前でつなぎ直してから、`commandmate remote stop` をもう一度実行してください
+    - `this node is now <今の名前>, not <ホスト名>. Switch Tailscale back to the account that has <ホスト名>, then try once more. If you renamed this node, check it yourself with "tailscale serve status"` と出た時: 別のアカウントに替わっているか、この PC の名前が変わっています。つなぎ直しでは直りません。元のアカウントへ戻してから、`commandmate remote stop` をもう一度実行してください。名前を変えたのなら、`tailscale serve status` で、口が残っていないかを自分で確かめてください。この時、**手順 3 の `off` は打たないでください**。元の名前ではなく、今の名前の `/` に効くためです。PC の名前を元へ戻してから、`commandmate remote stop` をもう一度実行してください
+    - MagicDNS を切った時: 元の名前が無くなるので、閉じたと確かめられません。MagicDNS を入れ直せば直る見込みです。まず入れ直して、`commandmate remote stop` をもう一度実行してください
+    - 元の名前へ戻せない時（tailnet から抜けた、Tailscale を消した、変えた名前を元に戻せない、切った MagicDNS を入れ直せないなど）: 何度実行しても閉じたとは出ません。口が閉じていると自分で確かめた後にだけ、`remote stop` の画面の `delete` の後に出たファイルを消してください
+  - **Tailscale の警告に `Make sure Tailscale is running and connected, then try once more` と出た時**: Serve の設定を読めなかったので、閉じたと確かめられていません。Tailscale のアプリが動いていて、つながっているかを見てから、`commandmate remote stop` をもう一度実行してください。記録は残っています（最後の行に `It is not recorded` か `It is no longer recorded` と出た時は別です。次の項目を見てください）。Tailscale を消したなどで直せない時は、上の「元の名前へ戻せない時」と同じです。警告の前半で、どこまで進んだかが分かります
+    - `the serve configuration could not be read, so it was left alone (<理由>).`: 閉じる前に読めませんでした。設定には触っていないので、口は残っているおそれがあります
+    - `could not check that it was removed: <理由>.`: 外すコマンドを打った後に読めませんでした。口が閉じたかは分かりません。外すコマンドも失敗していれば、`<理由>` の後に、その理由が `(<理由>)` の形で付きます
+  - **画面に `It is not recorded` か `It is no longer recorded` と出た時**: `remote stop` では閉じられません。手がかりは、同じ行の `Check` の後（`process <番号>`、または Serve の `<キー> -> <向き先>`）にしかありません。控えておき、手順 3 の見方で自分の物と確かめてから閉じてください
+  - **記録を権限で読めない時**: `commandmate remote` は公開せず、`Failed to record the remote session:` の後に理由と記録の道を出して exit 3 で終わります。そのファイルの権限を直して手順 1 からやり直すか、手順 3 で口が閉じていると確かめてから、そのファイルを消してください
+  - **記録の字が壊れている・知らない版の時**: `commandmate remote` は記録を「前の公開」と数えず、そのまま新しい公開へ進みます。前の口が残っていると、`--auth remote-only` で公開した時に、**認証なしで外から届く事があります**（Issue #5021）。先に手順 3 で、口が残っていないかを確かめてください
+
 - **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めないようにしています（起動し直した直後など、まれに止めてしまう事があります）
 
 #### オプション
@@ -4485,9 +4518,9 @@ commandmate remote status --json                # 機械可読出力
 |:------:|--------|------|
 | 0 | SUCCESS | 公開・状態表示・停止に成功（`stop` で片付ける記録が無かった場合も含む） |
 | 1 | DEPENDENCY_ERROR | 使える Provider が1つも無い／`--provider` で指定した Provider がこのマシンで使えない |
-| 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった |
-| 3 | START_FAILED | サーバまたは Provider の起動に失敗（開きかけたものはロールバックされる）／サーバを起動し始めてから公開を始める前に、Ctrl+C で取り消した |
-| 4 | STOP_FAILED | Provider を閉じきれなかった（状態ファイルは残るので再実行できる） |
+| 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった／`pair` で示せるペアリングが無い（公開の途中の記録しか無い時も含む） |
+| 3 | START_FAILED | サーバまたは Provider の起動に失敗／サーバを起動し始めてから公開が済むまでに取り消した（Ctrl+C・SIGTERM・端末を閉じた時）／前の公開を閉じられない、または閉じたと確かめられないので公開しなかった／セッションを記録できない。開きかけたものは閉じにいき、閉じたと確かめられない時は画面で知らせる |
+| 4 | STOP_FAILED | Provider を閉じきれなかった、または閉じたと確かめられない（閉じている間に別の記録に替わっていなければ、状態ファイルは残るので再実行できる） |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
 `remote` は新しい終了コードを追加していません。値の意味は[全終了コード一覧](#全終了コード一覧)と同じです。
@@ -4573,20 +4606,41 @@ Provider:        (none - no remote session recorded)
 Server:          stopped
 ```
 
+公開の途中の記録の時は、`URL:` の行と、最後の案内の行（期限が切れていない時）が次のようになります。閉じ方は上の「片付かない場合」を見てください。
+
+```
+URL:             (not published yet)
+This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".
+```
+
+この時だけ、`--json` の `.remote` に `opening: true` が加わります。`.remote.url` は、URL がまだ決まっていなければ `null` です（Tailscale では公開の前に決まるので、途中の記録にも URL が入ります）。公開が済んだセッションでは、欄は増えません。
+
 **ペアリングコードもセッショントークンも、この出力には現れません。** URL は公開情報なので表示されます。
+
+> 期限内の `status` は記録した内容を出すだけで、いまも生きているかを Provider に問い合わせません。`status` では有効なのに URL が応えなくなった時は、`commandmate remote stop` で閉じてください。閉じられなければ、上の「片付かない場合」を見てください。
 
 #### 期限切れで閉じるのは「外への口」だけ
 
-`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider が閉じられます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider を閉じにいきます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+
+閉じられなかった時は、`The remote session expired but could not be closed:` で始まる警告と、在ればその理由の行が出ます。**外への口は、まだ開いているおそれがあります**。終了コードは 0 のままなので、最後の行を見てください。
+
+- `Run "commandmate remote stop" to try closing it again.` と出た時: 記録は残っています。`commandmate remote stop` で、もう一度閉じてください。閉じられなければ、上の「片付かない場合」を見てください
+- `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。`commandmate remote stop` は実行せず、同じ行の `Check` の後の手がかりを控えて、上の「片付かない場合」の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
+
+`--json` では、これらの行は出ません。`.remote.closed` が `false` なら、閉じられていません。
 
 認証の期限はサーバの起動から数え、画面と `remote status` に出る期限は公開の後から数えます。サーバの起動に時間が掛かると、表示の期限より最大 5 分ほど早く認証が切れます。
 
 #### remote stop は推測で片付けない
 
-- 状態ファイル（`~/.commandmate/remote.json`、mode 0600）が読めない場合、`remote stop` は **Provider を推測して片付けにいきません**。「片付けるものが分からない」と表示して exit 0 で終了します。Tailscale Serve のように、利用者自身の設定を消すと復元手段が無い Provider があるためです
+- 状態ファイル（`~/.commandmate/remote.json`、mode 0600）が読めない場合、`remote stop` は **Provider を推測して片付けにいきません**。記録が無い時と同じく `No remote session is recorded, so there is nothing to clean up.` と表示して exit 0 で終了します。Tailscale Serve のように、利用者自身の設定を消すと復元手段が無い Provider があるためです
 - CommandMate は**自分が作ったものだけ**を取り消します。Provider が「このセッションより前から存在していた」と報告した設定は `Left alone (existed before this session):` として**報告されるだけで、削除されません**
-- 閉じきれなかった場合は exit 4（STOP_FAILED）で終了し、状態ファイルは残るので `commandmate remote stop` を再実行できます
-- 成功した場合も **CommandMate サーバは動いたまま**です
+- 閉じる前に、**いまも自分の物か**を確かめます。Tunnel は記録した番号のプロセスが自分の `--pidfile` を持つか、Serve は、向き先が記録と同じ事と、この PC が公開した時の名前で Tailscale につながっている事の両方を見て、合う時だけ閉じます。Serve の設定に自分の `/` が無い時も、その名前でつながっていると確かめるまでは閉じたと言わず、exit 4 で終わります。別の物になっていれば、触らずに閉じ済みとして exit 0 で終わります。見分けられない時は、触らずに exit 4 で終わります。同じポート（`http://127.0.0.1:<ポート>`）へあなたが自分で張り直した `/` は、記録した物と見分けられないので、外す事があります
+- Tunnel は、SIGTERM を送った後、プロセスが終わるのを待ちます。待ちの上限は約 35 秒です。`cloudflared` の公開の説明に、続いている通信を既定で 30 秒まで待つと在るのに合わせた上限で、実際に測った時間ではありません。3 秒たっても終わらない時は `Waiting for the cloudflare-quick session to close. This can take about half a minute.` と出るので、そのまま待ってください（`stop --json` と `status --json` では出ません）。期限切れの `status` が閉じる時も同じです
+- 閉じている間に別の `commandmate remote` が記録を替えた時は、その記録を消しません
+- 閉じきれなかった場合や、閉じたと確かめられない場合は exit 4（STOP_FAILED）で終了します。閉じている間に別の記録に替わっていなければ、状態ファイルは残るので `commandmate remote stop` を再実行できます。4 のまま変わらない時は、上の「片付かない場合」を見てください
+- 成功した場合も **CommandMate サーバは止めません**。公開の途中の記録を閉じた時は、サーバが残っているとは限らないので、画面には `Closed the <Provider> session.` とだけ出ます。サーバは `commandmate status` で確かめてください
 
 > **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。記録が無くて `remote stop` が何もしない時は、上の「片付かない場合」の手順で消してください。
 
@@ -4913,9 +4967,9 @@ commandmate ls --token your-token
 | 0 | SUCCESS | 正常完了 |
 | 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない・agy の群れを止められない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 2 | CONFIG_ERROR | バリデーションエラー（不正なagent, duration等）／更新フローの無いツール（`agents update`） |
-| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`） |
+| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`）／公開が済む前の取り消し・前の公開を閉じられない・セッションを記録できない（`remote`） |
 | 3 | NOT_IN_SESSION | エージェントセッションの外から実行した（`whoami` / `peers`）。`start` 系の START_FAILED とは別の意味 |
-| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない（`remote stop`） |
+| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない、または閉じたと確かめられない（`remote stop`） |
 | 5 | UPDATE_FAILED | 更新に失敗（`update`: registry照会 / `npm install -g` / バージョン検証、`agents update`: エージェント CLI の更新コマンド） |
 | 10 | PROMPT_DETECTED | wait中にプロンプトを検出 |
 | 11 | UPSTREAM_FAULT | ターン終了時に画面に上流障害があった（`wait --fail-on-upstream-fault`。`ask` は常時）。stderr / `--json` に `id=...`。`id=context-limit` は `instances <wt> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別の instance・別のモデルへ送る（#3936） |
