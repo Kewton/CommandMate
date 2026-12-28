@@ -169,6 +169,7 @@ describe('remote launch environment (Issue #1937 R10, §9.2)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    rmSync(join(configDir, 'remote.json'), { force: true });
     vi.mocked(detectRemoteProviders).mockResolvedValue([
       readyProvider(),
     ] as unknown as Awaited<ReturnType<typeof detectRemoteProviders>>);

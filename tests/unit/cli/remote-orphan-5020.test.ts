@@ -925,7 +925,7 @@ const taggedRegister: TableRegister = {
   },
   it: (name, body) => {
     const isControl = name.includes(`=${MOMENT_LABEL.none},`) || !name.startsWith('door=');
-    it(`${isControl ? '[対照]' : '[先に赤]'} ${name}`, async (ctx) => {
+    it(isControl ? `[対照] ${name}` : name, async (ctx) => {
       await body(ctx);
     });
   },
@@ -978,7 +978,7 @@ defineTableTest<RemoteEnd>(
 // ---------------------------------------------------------------------------
 
 describe('remote の中断の片付け（Issue #5020）', () => {
-  it('[先に赤] Tunnel: URL を待つ間の Ctrl+C は、途中の記録を残した所から、SIGTERM 1 回で閉じて片付ける', async () => {
+  it('Tunnel: URL を待つ間の Ctrl+C は、途中の記録を残した所から、SIGTERM 1 回で閉じて片付ける', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGINT' };
     const door = openCloudflare(world, { urlFromQuery: 8 });
@@ -995,7 +995,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
   });
 
   for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
-    it(`[先に赤] Tunnel: URL を待つ間の ${signal} は、閉じる間にもう 1 回来ても片付けを最後まで進める`, async () => {
+    it(`Tunnel: URL を待つ間の ${signal} は、閉じる間にもう 1 回来ても片付けを最後まで進める`, async () => {
       const world = freshWorld();
       world.plan = { at: '口を開いた後', signal, secondAt: '口を閉じる間' };
       openCloudflare(world, { urlFromQuery: 8 });
@@ -1003,7 +1003,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     });
   }
 
-  it('[先に赤] Tunnel: 子が終わらない時は途中の記録を残して知らせ、次の remote stop が閉じる', async () => {
+  it('Tunnel: 子が終わらない時は途中の記録を残して知らせ、次の remote stop が閉じる', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGINT' };
     const door = openCloudflare(world, { exits: false, urlFromQuery: 8 });
@@ -1029,7 +1029,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Tunnel: 空き口を探す間の中断は、cloudflared を起こさず、何も公開しないと言う', async () => {
+  it('Tunnel: 空き口を探す間の中断は、cloudflared を起こさず、何も公開しないと言う', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開く前', signal: 'SIGINT' };
     const door = openCloudflare(world);
@@ -1040,7 +1040,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Serve: serve の間に押された時は、公開で終わらず、自分の / だけを閉じる', async () => {
+  it('Serve: serve の間に押された時は、公開で終わらず、自分の / だけを閉じる', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGINT' };
     const door = openTailscale(world, NEIGHBOUR);
@@ -1051,7 +1051,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Serve: serve 自身も同じ Ctrl+C で終わった時は、失敗ではなく中断として閉じる', async () => {
+  it('Serve: serve 自身も同じ Ctrl+C で終わった時は、失敗ではなく中断として閉じる', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGINT' };
     const door = openTailscale(world, NEIGHBOUR);
@@ -1067,7 +1067,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
   });
 
   for (const door of DOORS) {
-    it(`[先に赤] ${DOOR_LABEL[door]}: 完成の記録と同じ手番で押された時は、その記録も消して閉じる`, async () => {
+    it(`${DOOR_LABEL[door]}: 完成の記録と同じ手番で押された時は、その記録も消して閉じる`, async () => {
       const world = freshWorld();
       world.plan = { at: 'URL の字', signal: 'SIGINT' };
       openDoor(world, door);
@@ -1079,7 +1079,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     });
   }
 
-  it('[先に赤] stdout と stderr が error を出しても、片付けを最後まで進める', async () => {
+  it('stdout と stderr が error を出しても、片付けを最後まで進める', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGHUP' };
     world.streamsFailAfterPress = true;
@@ -1087,7 +1087,7 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     expect(world.end(await runUp('cloudflare'))).toStrictEqual(cancelledAndClosed());
   });
 
-  it('[先に赤] 知らせの字と安全の記録が例外を投げても、片付けを最後まで進める', async () => {
+  it('知らせの字と安全の記録が例外を投げても、片付けを最後まで進める', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGHUP' };
     world.throwAfterPress = true;
@@ -1126,7 +1126,7 @@ describe('remote の公開の失敗（Issue #5020）', () => {
     },
   ];
   for (const failure of serveFailures) {
-    it(`[先に赤] Serve: serve が${failure.label}でも設定が入っていれば、自分の / だけを 1 回で消す`, async () => {
+    it(`Serve: serve が${failure.label}でも設定が入っていれば、自分の / だけを 1 回で消す`, async () => {
       const world = freshWorld();
       const door = openTailscale(world, NEIGHBOUR);
       door.onServe = (apply) => {
@@ -1143,7 +1143,7 @@ describe('remote の公開の失敗（Issue #5020）', () => {
     });
   }
 
-  it('[先に赤] Serve: serve の後に設定を読めない時は、作られなかったと言わず、途中の記録を残して知らせる', async () => {
+  it('Serve: serve の後に設定を読めない時は、作られなかったと言わず、途中の記録を残して知らせる', async () => {
     const world = freshWorld();
     const door = openTailscale(world);
     door.onRead = () =>
@@ -1162,7 +1162,7 @@ describe('remote の公開の失敗（Issue #5020）', () => {
     }).toStrictEqual({ end: expected, saidNotCreated: 0, saidUnconfirmed: 1 });
   });
 
-  it('[先に赤] Serve: 入った / のポートが違う時は、公開とせず、触らずに途中の記録を残す', async () => {
+  it('Serve: 入った / のポートが違う時は、公開とせず、触らずに途中の記録を残す', async () => {
     const world = freshWorld();
     const door = openTailscale(world);
     door.onServe = (apply) => {
@@ -1186,7 +1186,7 @@ describe('remote の公開の失敗（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Serve: 入った / の向き先を読めない時は、触らずに記録を残し、remote stop の後も残る', async () => {
+  it('Serve: 入った / の向き先を読めない時は、触らずに記録を残し、remote stop の後も残る', async () => {
     const world = freshWorld();
     const door = openTailscale(world);
     door.onServe = (apply) => {
@@ -1215,7 +1215,7 @@ describe('remote の公開の失敗（Issue #5020）', () => {
 // ---------------------------------------------------------------------------
 
 describe('remote の途中の記録（Issue #5020）', () => {
-  it('[先に赤] Tunnel: URL を問い合わせる前に、番号の入った途中の記録が在る', async () => {
+  it('Tunnel: URL を問い合わせる前に、番号の入った途中の記録が在る', async () => {
     const world = freshWorld();
     const door = openCloudflare(world);
     let during: RecordView | null = null;
@@ -1236,7 +1236,7 @@ describe('remote の途中の記録（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Serve: serve を打つ前に、キーの入った途中の記録が在る', async () => {
+  it('Serve: serve を打つ前に、キーの入った途中の記録が在る', async () => {
     const world = freshWorld();
     const door = openTailscale(world);
     let during: RecordView | null = null;
@@ -1259,7 +1259,7 @@ describe('remote の途中の記録（Issue #5020）', () => {
 
   const WRITE_FAILED_LINE = 'Failed to record the remote session: EIO: fake write failure';
 
-  it('[先に赤] Tunnel: 途中の記録を書けない時は、URL を問い合わせずに子を閉じる', async () => {
+  it('Tunnel: 途中の記録を書けない時は、URL を問い合わせずに子を閉じる', async () => {
     const world = freshWorld();
     const door = openCloudflare(world);
     h.recordWritesFail = true;
@@ -1270,7 +1270,7 @@ describe('remote の途中の記録（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Serve: 途中の記録を書けない時は、serve を打たない', async () => {
+  it('Serve: 途中の記録を書けない時は、serve を打たない', async () => {
     const world = freshWorld();
     const door = openTailscale(world);
     h.recordWritesFail = true;
@@ -1285,7 +1285,7 @@ describe('remote の途中の記録（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] Tunnel: 途中の記録を書けず子も終わらない時は、記録が無い事と番号を知らせる', async () => {
+  it('Tunnel: 途中の記録を書けず子も終わらない時は、記録が無い事と番号を知らせる', async () => {
     const world = freshWorld();
     openCloudflare(world, { exits: false });
     h.recordWritesFail = true;
@@ -1329,7 +1329,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
   ];
 
   for (const earlier of earlierTexts) {
-    it(`[先に赤] 新しい公開が失敗して閉じた時は、${earlier.label}前の記録を元の字のまま戻す`, async () => {
+    it(`新しい公開が失敗して閉じた時は、${earlier.label}前の記録を元の字のまま戻す`, async () => {
       const world = freshWorld();
       let text = '';
       const putEarlier = (): void => {
@@ -1353,7 +1353,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
     });
   }
 
-  it('[先に赤] 前の記録を戻せない時は、自分の記録を消し、前の口の手がかりを知らせて 3', async () => {
+  it('前の記録を戻せない時は、自分の記録を消し、前の口の手がかりを知らせて 3', async () => {
     const world = freshWorld();
     world.onServerStart = () => {
       putRecord(world, tunnelRecord(world, EARLIER_PID));
@@ -1380,7 +1380,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
     });
   });
 
-  it('[先に赤] 待つ間に自分の途中の記録が消えても、失敗の後に前の記録を元の字のまま戻す', async () => {
+  it('待つ間に自分の途中の記録が消えても、失敗の後に前の記録を元の字のまま戻す', async () => {
     const world = freshWorld();
     let text = '';
     world.onServerStart = () => {
@@ -1402,7 +1402,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
     }).toStrictEqual({ exit: 3, doorOpen: false, during: '途中', text });
   });
 
-  it('[先に赤] 待つ間に別の記録に替わった後の失敗は、別の記録に触らず、自分の口だけを閉じる', async () => {
+  it('待つ間に別の記録に替わった後の失敗は、別の記録に触らず、自分の口だけを閉じる', async () => {
     const world = freshWorld();
     const door = openWithoutUrl(world);
     let during: RecordKind | null = null;
@@ -1431,7 +1431,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
   const CHANGED_LINE =
     'The session record was changed by another command, so this session was closed.';
   for (const change of ['別の記録に替わった', '記録が無くなった'] as const) {
-    it(`[先に赤] 待つ間に${change}後に URL が出ても、完成の記録を書かず、自分の口を閉じて 3`, async () => {
+    it(`待つ間に${change}後に URL が出ても、完成の記録を書かず、自分の口を閉じて 3`, async () => {
       const world = freshWorld();
       const door = openCloudflare(world, { urlFromQuery: 2 });
       let textAfterChange: string | null = null;
@@ -1468,7 +1468,7 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
     });
   }
 
-  it('[先に赤] remote stop が閉じるのを待つ間に替わった別の記録は、そのまま残る', async () => {
+  it('remote stop が閉じるのを待つ間に替わった別の記録は、そのまま残る', async () => {
     const world = freshWorld();
     const door = openCloudflare(world);
     door.alive = true;
@@ -1494,7 +1494,7 @@ describe('途中の記録の status・pair・stop（Issue #5020）', () => {
   const openingTunnel = (world: World): Record<string, unknown> =>
     tunnelRecord(world, TUNNEL_PID, { opening: true }, '');
 
-  it('[先に赤] status は、まだ公開していない事と閉じ方を示し、QR の案内を出さない', async () => {
+  it('status は、まだ公開していない事と閉じ方を示し、QR の案内を出さない', async () => {
     const world = freshWorld();
     openCloudflare(world);
     putRecord(world, openingTunnel(world));
@@ -1518,7 +1518,7 @@ describe('途中の記録の status・pair・stop（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] status --json は、opening: true と url: null を返す', async () => {
+  it('status --json は、opening: true と url: null を返す', async () => {
     const world = freshWorld();
     openCloudflare(world);
     putRecord(world, openingTunnel(world));
@@ -1533,7 +1533,7 @@ describe('途中の記録の status・pair・stop（Issue #5020）', () => {
     }).toStrictEqual({ exit: 0, remote: { opening: true, url: null } });
   });
 
-  it('[先に赤] pair は、URL の決まった途中の記録でも断り、合言葉を出さない', async () => {
+  it('pair は、URL の決まった途中の記録でも断り、合言葉を出さない', async () => {
     const world = freshWorld();
     openTailscale(world, { '/': SERVER_URL });
     putRecord(world, serveRecord(world, { opening: true }));
@@ -1548,7 +1548,7 @@ describe('途中の記録の status・pair・stop（Issue #5020）', () => {
     }).toStrictEqual({ exit: 2, refused: 1, showedPairing: 0 });
   });
 
-  it('[先に赤] stop は、途中の記録の口を閉じて記録を消し 0', async () => {
+  it('stop は、途中の記録の口を閉じて記録を消し 0', async () => {
     const world = freshWorld();
     const door = openCloudflare(world);
     door.alive = true;
@@ -1567,7 +1567,7 @@ describe('途中の記録の status・pair・stop（Issue #5020）', () => {
     });
   });
 
-  it('[先に赤] stop は、途中の記録の口が閉じない時に記録を残して 4', async () => {
+  it('stop は、途中の記録の口が閉じない時に記録を残して 4', async () => {
     const world = freshWorld();
     const door = openCloudflare(world, { exits: false });
     door.alive = true;
@@ -1987,7 +1987,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     vi.unstubAllEnvs();
   });
 
-  it('[先に赤] Tunnel の後の Tunnel: 前へ SIGTERM を 1 回送って閉じてから、サーバーと新しい口を開く', async () => {
+  it('Tunnel の後の Tunnel: 前へ SIGTERM を 1 回送って閉じてから、サーバーと新しい口を開く', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
     putTunnel(world);
@@ -1995,7 +1995,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     expect(reopenEnd(world, exit, { tunnel: door })).toStrictEqual(reopened(world));
   });
 
-  it('[先に赤] Serve の後の Serve: 前の / を off 1 回で消してから公開する', async () => {
+  it('Serve の後の Serve: 前の / を off 1 回で消してから公開する', async () => {
     const world = freshWorld();
     const serve = openTailscale(world, { '/': EARLIER_UPSTREAM });
     putServe(world);
@@ -2011,7 +2011,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 前の記録が途中の物でも、その口を閉じてから公開する', async () => {
+  it('前の記録が途中の物でも、その口を閉じてから公開する', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
     putRecord(world, tunnelRecord(world, EARLIER_PID, { opening: true }, ''));
@@ -2019,7 +2019,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     expect(reopenEnd(world, exit, { tunnel: door })).toStrictEqual(reopened(world));
   });
 
-  it('[先に赤] 前の Tunnel が自分の物か分からない時は、環境も受け手も置かないうちに、信号を送らず 3', async () => {
+  it('前の Tunnel が自分の物か分からない時は、環境も受け手も置かないうちに、信号を送らず 3', async () => {
     const world = freshWorld();
     const { door, earlier } = openAfterTunnel(world, 'unknown');
     let atInspection: { env: string[]; listeners: number } | string = '調べていない';
@@ -2044,7 +2044,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     });
   });
 
-  it('[先に赤] 前の Serve の向き先を読めない時は、off を打たず、キーと向き先を知らせて 3', async () => {
+  it('前の Serve の向き先を読めない時は、off を打たず、キーと向き先を知らせて 3', async () => {
     const world = freshWorld();
     const doors = openAfterServe(world, '127.0.0.1:39470');
     const text = putServe(world);
@@ -2058,7 +2058,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 前の Serve の / が別の向き先になっていた時は、触らず、警告 1 つで公開する', async () => {
+  it('前の Serve の / が別の向き先になっていた時は、触らず、警告 1 つで公開する', async () => {
     const world = freshWorld();
     const doors = openAfterServe(world, 'http://127.0.0.1:39002');
     putServe(world);
@@ -2078,7 +2078,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 前の口を閉じる間に別の記録に替わった時は、公開せず、その記録を残して remote status を案内する', async () => {
+  it('前の口を閉じる間に別の記録に替わった時は、公開せず、その記録を残して remote status を案内する', async () => {
     const world = freshWorld();
     const { door, earlier } = openAfterTunnel(world, 'ours');
     putTunnel(world);
@@ -2144,7 +2144,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
   });
 
   for (const change of ['消えた', '別の物に替わった'] as const) {
-    it(`[先に赤] 閉じたと確かめられず、調べる間に記録が${change}時は、公開せず、番号を知らせて 3`, async () => {
+    it(`閉じたと確かめられず、調べる間に記録が${change}時は、公開せず、番号を知らせて 3`, async () => {
       const world = freshWorld();
       const { door, earlier } = openAfterTunnel(world, 'unknown');
       putTunnel(world);
@@ -2174,7 +2174,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     });
   }
 
-  it('[先に赤] 認証なしのサーバーが動作中の時は、サーバーを止め、前の口を閉じてから、新しく起こして公開する', async () => {
+  it('認証なしのサーバーが動作中の時は、サーバーを止め、前の口を閉じてから、新しく起こして公開する', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
     runServerWithoutAuth(world);
@@ -2192,7 +2192,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 動作中のサーバーを止めた後に前の口を閉じられない時は、止まったままだとも知らせて 3', async () => {
+  it('動作中のサーバーを止めた後に前の口を閉じられない時は、止まったままだとも知らせて 3', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'unknown');
     runServerWithoutAuth(world);
@@ -2212,7 +2212,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 前の口を閉じたのに記録を消せない時は、公開せず、記録の消し方を知らせて 3', async () => {
+  it('前の口を閉じたのに記録を消せない時は、公開せず、記録の消し方を知らせて 3', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
     const text = putTunnel(world);
@@ -2236,7 +2236,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
 
   // The new server drops authentication on its own port, so an earlier door left
   // open there would be reachable without a token (Issue #5021).
-  it('[先に赤] --auth all の後の --auth remote-only も、前の口を閉じてからサーバーを起こす', async () => {
+  it('--auth all の後の --auth remote-only も、前の口を閉じてからサーバーを起こす', async () => {
     vi.stubEnv('CM_BIND', '127.0.0.1');
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
@@ -2249,7 +2249,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] --json でも前の口を閉じた事を途中に出し、最後の出力の JSON は前の公開が無い時と同じ', async () => {
+  it('--json でも前の口を閉じた事を途中に出し、最後の出力の JSON は前の公開が無い時と同じ', async () => {
     const world = freshWorld();
     const { door } = openAfterTunnel(world, 'ours');
     putTunnel(world);
@@ -2286,7 +2286,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
 });
 
 describe('remote の失敗と同時の中断（Issue #5020）', () => {
-  it('[先に赤] 手がかりを渡さない Provider が、Ctrl+C の届く直前に失敗しても、失敗ではなく中断として片付ける', async () => {
+  it('手がかりを渡さない Provider が、Ctrl+C の届く直前に失敗しても、失敗ではなく中断として片付ける', async () => {
     const world = freshWorld();
     world.plan = { at: '口を開いた後', signal: 'SIGINT' };
     world.provider = {

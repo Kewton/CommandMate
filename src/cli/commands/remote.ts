@@ -64,6 +64,7 @@ import { formatQrForTerminal } from '../utils/qr-terminal';
 import {
   REMOTE_STATE_SCHEMA_VERSION,
   completeRemoteState,
+  getRemoteStatePath,
   isRemoteStateOnDisk,
   openRemoteState,
   parseRemoteState,
@@ -515,6 +516,12 @@ function parseEndpoint(url: string | undefined): Endpoint | null {
   }
 }
 
+/** No server is in the way of the one this session starts. */
+interface ServerCleared {
+  /** Whether a running one had to be stopped for that. */
+  stoppedRunning: boolean;
+}
+
 /**
  * Make sure the server this session starts is one `remote` can pair with.
  *
@@ -526,14 +533,14 @@ function parseEndpoint(url: string | undefined): Endpoint | null {
  *
  * @param daemonManager - Manager for the main server's PID file
  * @param options - Parsed command options (for `--yes` / interactivity)
- * @returns An exit code to stop on, or null to continue
+ * @returns An exit code to stop on, or what was done to be able to continue
  */
 async function ensureNoConflictingServer(
   daemonManager: DaemonManager,
   options: RemoteOptions
-): Promise<ExitCode | null> {
+): Promise<ExitCode | ServerCleared> {
   if (!(await daemonManager.isRunning())) {
-    return null;
+    return { stoppedRunning: false };
   }
 
   const status = await daemonManager.getStatus();
@@ -580,7 +587,96 @@ async function ensureNoConflictingServer(
     return ExitCode.START_FAILED;
   }
 
-  return null;
+  return { stoppedRunning: true };
+}
+
+/**
+ * Close the session an earlier `remote` recorded, before a new one is opened.
+ *
+ * There is one record, so opening a second session would lose the only way to
+ * close the first. That one would then stay reachable, and in front of a server
+ * that may no longer ask for a token on that port (Issues #5020, #5021).
+ *
+ * A record that cannot be read does not count as a session: `remote stop` cannot
+ * act on it either, so refusing would leave the user with no way on.
+ *
+ * @param stoppedRunning - Whether a running server was stopped to get here
+ * @returns true when nothing recorded is left open and a new one may be opened
+ */
+async function closeEarlierSession(stoppedRunning: boolean): Promise<boolean> {
+  const earlier = readRemoteState();
+  if (earlier === null) return true;
+
+  logger.info(`Closing the earlier ${earlier.provider} session before opening a new one.`);
+  const closed = await closeRemoteSession(earlier);
+  reportStopOutcome(closed.outcome);
+  logSecurityEvent({
+    timestamp: new Date().toISOString(),
+    command: 'remote',
+    action: closed.ok ? 'success' : 'failure',
+    details: `up: earlier session provider=${earlier.provider} reverted=${closed.ok}`,
+  });
+
+  // Read again: while this one was being closed, another terminal may have
+  // recorded a session of its own, and that one is still open.
+  if (closed.ok && readRemoteState() === null) {
+    logger.success(`The earlier ${earlier.provider} session is no longer open.`);
+    return true;
+  }
+
+  reportEarlierSessionInTheWay(earlier, closed);
+  if (stoppedRunning) {
+    logger.warn(
+      'The CommandMate server that was running was stopped and has not been started again.'
+    );
+  }
+  return false;
+}
+
+/**
+ * Say why the earlier session keeps a new one from being opened, and what to do.
+ *
+ * `remote stop` is suggested only while the record is still that session's: with
+ * another one in its place it would close what another terminal just opened.
+ *
+ * @param earlier - The earlier session, as it was recorded
+ * @param closed - What closing it came to
+ */
+function reportEarlierSessionInTheWay(earlier: RemoteState, closed: CloseResult): void {
+  const stillRecorded = isRemoteStateOnDisk(earlier);
+
+  if (closed.ok) {
+    logger.error(
+      stillRecorded
+        ? `The earlier ${earlier.provider} session is no longer open, but its record could not be removed, ` +
+            `so nothing new was published. Delete ${getRemoteStatePath()} and run "commandmate remote" again.`
+        : 'Another "commandmate remote" recorded a session while the earlier one was being closed, ' +
+            'so nothing new was published. Check it with "commandmate remote status".'
+    );
+    return;
+  }
+
+  if (closed.error !== undefined) {
+    logger.error(`Failed to close the ${earlier.provider} session: ${closed.error}`);
+  }
+  const unconfirmed =
+    `Could not confirm that the earlier ${earlier.provider} session is closed; ` +
+    'it may still be reachable. Nothing new was published. ';
+  const clue = describeClue(earlier.handle);
+  if (!stillRecorded) {
+    logger.error(
+      `${unconfirmed}It is no longer recorded, so "commandmate remote stop" cannot close it. ` +
+        `Check ${clue} before starting a server without authentication.`
+    );
+    return;
+  }
+  logger.error(
+    `${unconfirmed}Run "commandmate remote stop" before starting a server without authentication.`
+  );
+  logger.info(
+    `If that keeps failing, check ${clue} yourself. ` +
+      `Only after you know that the session is closed, delete ${getRemoteStatePath()}.`
+  );
 }
 
 /**
@@ -830,10 +926,13 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
 
   // 2. A server already up cannot be given a pairing file after the fact.
   const daemonManager = new DaemonManager(getPidFilePath());
-  const conflict = await ensureNoConflictingServer(daemonManager, options);
-  if (conflict !== null) {
-    return conflict;
+  const cleared = await ensureNoConflictingServer(daemonManager, options);
+  if (typeof cleared === 'number') {
+    return cleared;
   }
+
+  // Only now, so that a run refused above leaves the earlier session alone.
+  if (!(await closeEarlierSession(cleared.stoppedRunning))) return ExitCode.START_FAILED;
 
   // 3. The file a previous session left holds that session's plaintext token.
   const pairingFilePath = getDefaultPairingFilePath();

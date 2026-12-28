@@ -299,7 +299,7 @@ describe('remote へ本物の信号（Issue #5020）', () => {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     const terminal = signal === 'SIGHUP' ? '（端末はもう無い）' : '';
     it(
-      `[先に赤] URL を待つ間の ${signal}${terminal} は、口とサーバーを閉じ、記録も鍵も残さず 3`,
+      `URL を待つ間の ${signal}${terminal} は、口とサーバーを閉じ、記録も鍵も残さず 3`,
       async () => {
         const seen = await inScene(async (scene) => {
           const { cli, recordBefore } = await openTunnel(scene);
@@ -326,7 +326,7 @@ describe('remote へ本物の信号（Issue #5020）', () => {
   }
 
   it(
-    '[先に赤] URL を待つ間に SIGKILL で止められても、残った記録から remote stop が口を閉じて 0',
+    'URL を待つ間に SIGKILL で止められても、残った記録から remote stop が口を閉じて 0',
     async () => {
       const seen = await inScene(async (scene) => {
         const { cli, recordBefore } = await openTunnel(scene);
