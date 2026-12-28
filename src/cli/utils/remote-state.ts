@@ -195,14 +195,19 @@ export function writeRemoteState(state: RemoteState, filePath?: string): void {
 /**
  * @param target - Absolute path of the record
  * @returns Its exact bytes, or null when there is no file
- * @throws When there is something at the path that cannot be read
+ * @throws When there is something at the path that cannot be read; the message
+ *   names the path
  */
 function readRecordBytes(target: string): Buffer | null {
   try {
     return readFileSync(target);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
+    const failure = error as NodeJS.ErrnoException;
+    if (failure.code === 'ENOENT') return null;
+    // Node leaves the path out once the file is open, as it is for a directory.
+    // The user has to know what to look at (Issue #5020).
+    if (!failure.message.includes(target)) failure.message += ` '${target}'`;
+    throw failure;
   }
 }
 
