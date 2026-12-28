@@ -1,6 +1,6 @@
 // Vitest setup file
 import { beforeAll, afterAll, afterEach, expect, vi } from 'vitest';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '@testing-library/jest-dom/vitest';
@@ -325,6 +325,21 @@ process.env.CM_FLOW_DIR = join(tmpdir(), 'commandmate-test-flow', String(process
 // (`~/.commandmate/bin`). `tests/unit/tmux/session-hooks-2317.test.ts` turns
 // the live-attach and auto-popup options on, and each turn materializes them.
 process.env.CM_TMUX_SCRIPT_DIR = join(tmpdir(), 'commandmate-test-tmux-scripts', String(process.pid));
+// Issue #5021: the place all installations of a machine share for the records of `commandmate remote`
+// (default `~/.commandmate`). A start without authentication looks there, so a session the developer
+// has open would decide what a test sees. Read only inside a Vitest worker, by `getSharedRemoteDir()`;
+// a child process has to be given a HOME of its own.
+//
+// A new directory per test file, emptied after every test (below): the markers left there are never
+// removed by the product, and one that stays would refuse a start in the next test. `mkdtempSync`
+// rather than a path per pid, so that what is emptied and removed is always this file's own directory.
+// `const … = (process.env.… = …)` on purpose: codex-home-isolation-4146 runs every line that begins
+// with `process.env.CM_* =` with nothing but process, join and tmpdir. The functions are taken here
+// because a test file may replace `fs` later.
+const remoteSharedFs = { mkdirSync, rmSync };
+const remoteSharedDir = (process.env.CM_REMOTE_SHARED_DIR = mkdtempSync(
+  join(tmpdir(), 'commandmate-test-remote-shared-')
+));
 
 // Issue #4163: these are removed, not pinned, because having no value is the safe
 // state and is what CI runs with. The worker's shell carries
@@ -536,6 +551,10 @@ beforeAll(() => {
 
 afterEach(() => {
   // 各テスト後のクリーンアップ
+
+  // Issue #5021: no record or marker of one test may be there for the next.
+  remoteSharedFs.rmSync(remoteSharedDir, { recursive: true, force: true });
+  remoteSharedFs.mkdirSync(remoteSharedDir, { recursive: true, mode: 0o700 });
 });
 
 afterAll(() => {
@@ -549,4 +568,6 @@ afterAll(() => {
   removeTestDatabaseDir(testDatabase.dir);
   // Issue #4814: the launch-mark records this file's tests left under this process's base.
   rmSync(serverMarkBase, { recursive: true, force: true });
+  // Issue #5021: this file's own shared place for `remote` records.
+  remoteSharedFs.rmSync(remoteSharedDir, { recursive: true, force: true });
 });

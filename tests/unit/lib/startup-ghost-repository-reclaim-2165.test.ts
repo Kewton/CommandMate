@@ -76,6 +76,12 @@ vi.mock('@/lib/db/db-instance', () => ({
 }));
 // Issue #5002: the step before the listener; its own tests run the real one.
 vi.mock('@/lib/server/startup-db', () => ({ openStartupDatabase: async () => ({ ok: true }) }));
+// Issue #5021: the server looks for sessions `commandmate remote` left open. None here: the config
+// directory is the checkout, which may hold the record of a real one.
+vi.mock('@/cli/utils/remote-state', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 /**
  * `reclaimGhostRepositories` stays REAL — it is the code under test. The

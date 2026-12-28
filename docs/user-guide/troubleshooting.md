@@ -153,7 +153,7 @@ CommandMate cannot use its database, so it stopped before opening the port.
 
 | 終了コード | 意味 | すること |
 |---|---|---|
-| `78` | 起動し直しても直らない失敗。設定の誤り、壊れた DB、新しい版の DB、権限や空き容量の不足、migration の失敗など（証明書のファイルが無い・読めない・大きすぎるときは `2`） | `Reason:` と `Next step:` を見て、原因を直してから起動し直す |
+| `78` | 起動し直しても直らない失敗。設定の誤り、壊れた DB、新しい版の DB、権限や空き容量の不足、migration の失敗など（証明書のファイルが無い・読めない・大きすぎるときは `2`） | `Reason:` と `Next step:` を見て、原因を直してから起動し直す。`Refusing to start` で始まる行か、`could not check for an open remote session` を含む行が在れば、CLI 操作ガイドの [commandmate remote](./cli-operations-guide.md#commandmate-remote) を見る |
 | `1` | ポートか DB を、ほかのプロセスが使っている | 使っているサーバーや道具を止めてから起動し直す。空けば直ることがあります |
 
 - DB をほかのプロセスが使っているときは、1 秒あけて開き直します。1 回の試みの中でも数秒待つことがあるので、実際の間隔は 1 秒より長くなります。最初の失敗から 60 秒を過ぎると、新しく試さずに終わります

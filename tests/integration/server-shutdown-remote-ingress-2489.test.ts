@@ -106,6 +106,12 @@ vi.mock('@/lib/db/db-instance', () => ({
 // Issue #5002: the step that looks at the port and opens the database before any
 // listener. `server-startup-db-5002.test.ts` runs the real one.
 vi.mock('@/lib/server/startup-db', () => ({ openStartupDatabase: async () => ({ ok: true }) }));
+// Issue #5021: the server looks for sessions `commandmate remote` left open. None here: the config
+// directory is the checkout, which may hold the record of a real one.
+vi.mock('@/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 // Everything `gracefulShutdown` calls before it touches a listener. Stubbed so
 // the teardown cannot reach real timers or a real tmux/poller state.
 vi.mock('@/lib/polling/response-poller', () => ({ stopAllPolling: vi.fn() }));

@@ -20,6 +20,8 @@ import { REVERSE_PROXY_WARNING } from '../config/security-messages';
 import { validateIssueNoResult } from '../utils/input-validators';
 import { PortAllocator } from '../utils/port-allocator';
 import { DbPathResolver } from '../utils/resource-resolvers';
+import { ExposureRefusedError, clearExposure, loadRemoteProviders } from '../utils/remote-session';
+import { RemoteTestPathError } from '../utils/remote-state';
 import { reportStartFailure, waitForStartOutcome, type StartOutcome } from '../utils/start-outcome';
 import { generateToken, hashToken, parseDuration } from '../../lib/security/auth';
 
@@ -71,6 +73,12 @@ export interface StartResult {
    * `outcome` nor `pid` means nothing was spawned.
    */
   outcome?: StartOutcome;
+  /**
+   * Nothing was spawned, because the server would have been reachable from outside
+   * without a token (Issue #5021). Lets `remote` say that the server it stopped for
+   * this is still down.
+   */
+  exposureRefused?: true;
 }
 
 /** Optional behavior of a start run, passed as the second argument of runStart. */
@@ -82,6 +90,29 @@ export interface StartWaitOptions {
    * running or how to check on it later
    */
   callerStops?: boolean;
+}
+
+/**
+ * Report a start that was refused because of a session left open (Issue #5021).
+ *
+ * @param error - The refusal
+ * @param prefix - What the caller puts before every failure of its own
+ */
+function reportExposureRefused(error: ExposureRefusedError, prefix = ''): StartResult {
+  logger.error(`${prefix}${error.message}`);
+  for (const step of error.nextSteps) {
+    logger.info(step);
+  }
+
+  logSecurityEvent({
+    timestamp: new Date().toISOString(),
+    command: 'start',
+    action: 'failure',
+    // Not the message: it can name the published address.
+    details: `start refused: ${error.summary}`,
+  });
+
+  return { ok: false, exitCode: ExitCode.START_FAILED, exposureRefused: true };
 }
 
 /**
@@ -273,6 +304,11 @@ export async function runStart(
           allowHttp: options.allowHttp,
         });
       } catch (error) {
+        if (error instanceof RemoteTestPathError) throw error;
+        if (error instanceof ExposureRefusedError) {
+          return reportExposureRefused(error, 'Failed to start daemon: ');
+        }
+
         const message = getErrorMessage(error);
         logger.error(`Failed to start daemon: ${message}`);
 
@@ -443,6 +479,10 @@ export async function runStart(
       env.CM_TRUST_PROXY = 'true';
     }
 
+    // Issue #5021: judged by the very environment the child gets, with no other
+    // wait between this and the spawn.
+    await clearExposure({ command: 'start', env, listProviders: loadRemoteProviders });
+
     // Issue #179: Security warning for external access - recommend reverse proxy
     const bindAddress = env.CM_BIND || '127.0.0.1';
 
@@ -493,6 +533,9 @@ export async function runStart(
 
     return { ok: true, exitCode: ExitCode.SUCCESS, foreground: true };
   } catch (error) {
+    if (error instanceof RemoteTestPathError) throw error;
+    if (error instanceof ExposureRefusedError) return reportExposureRefused(error);
+
     const message = getErrorMessage(error);
     logger.error(`Start failed: ${message}`);
 

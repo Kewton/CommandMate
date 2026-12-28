@@ -677,6 +677,32 @@ app.prepare().then(async () => {
     return;
   }
 
+  // Issue #5021: do not open a port that an earlier `commandmate remote` may still
+  // publish, unless it asks for a token. Before the Auto-Yes record below for the
+  // same reason as the database: a start that stops here leaves it for the next
+  // one. A check that cannot be loaded or fails has not said that the port is
+  // safe, so the port stays closed then too. Dynamic import as above.
+  try {
+    const { checkStartupExposure } = await import('./src/lib/server/startup-exposure');
+    const exposure = await checkStartupExposure({ port });
+    if (!exposure.ok) {
+      console.error(exposure.message);
+      process.exit(exposure.exitCode);
+      return;
+    }
+  } catch (error) {
+    // Only under test: a test that reached for real session records has to fail,
+    // not to see a refused start. By name, because the module that has the class
+    // may be what could not be loaded.
+    if (error instanceof Error && error.name === 'RemoteTestPathError') throw error;
+    console.error(
+      'The startup stopped before opening the port: could not check for an open remote session:',
+      error
+    );
+    process.exit(78);
+    return;
+  }
+
   // Issue #3730: say which Auto-Yes grants the previous process's graceful
   // shutdown released — each still in-period one becomes a DISABLED state with
   // `stopReason: 'server-restart'`; no grant is restored and no poller starts.

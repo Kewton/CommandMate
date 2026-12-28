@@ -62,6 +62,16 @@ import { CLILogger } from '../utils/logger';
 import { closeReadline, confirm, isInteractive } from '../utils/prompt';
 import { formatQrForTerminal } from '../utils/qr-terminal';
 import {
+  closeRemoteSession,
+  describeClue,
+  describeUnrecordedSession,
+  describeWayOut,
+  reportStopOutcome,
+  stopThroughProvider,
+  tellSafely,
+  type CloseResult,
+} from '../utils/remote-session';
+import {
   REMOTE_STATE_SCHEMA_VERSION,
   completeRemoteState,
   getRemoteStatePath,
@@ -87,7 +97,6 @@ import {
   type ProviderCandidate,
   type RemoteHandle,
   type RemoteProviderId,
-  type StopOutcome,
 } from '../../lib/remote';
 import { ProviderStartError, letPendingSignalsLand } from '../../lib/remote/types';
 import { generateToken, hashToken, parseDuration } from '../../lib/security/auth';
@@ -522,6 +531,10 @@ interface ServerCleared {
   stoppedRunning: boolean;
 }
 
+/** Shown when `up` gives up after it stopped the server that was running. */
+const SERVER_NOT_RESTARTED =
+  'The CommandMate server that was running was stopped and has not been started again.';
+
 /**
  * Make sure the server this session starts is one `remote` can pair with.
  *
@@ -608,7 +621,7 @@ async function closeEarlierSession(stoppedRunning: boolean): Promise<boolean> {
   if (earlier === null) return true;
 
   logger.info(`Closing the earlier ${earlier.provider} session before opening a new one.`);
-  const closed = await closeRemoteSession(earlier);
+  const closed = await closeRemoteSession(earlier, createRemoteProviders);
   reportStopOutcome(closed.outcome);
   logSecurityEvent({
     timestamp: new Date().toISOString(),
@@ -626,9 +639,7 @@ async function closeEarlierSession(stoppedRunning: boolean): Promise<boolean> {
 
   reportEarlierSessionInTheWay(earlier, closed);
   if (stoppedRunning) {
-    logger.warn(
-      'The CommandMate server that was running was stopped and has not been started again.'
-    );
+    logger.warn(SERVER_NOT_RESTARTED);
   }
   return false;
 }
@@ -670,47 +681,6 @@ function reportEarlierSessionInTheWay(earlier: RemoteState, closed: CloseResult)
     `${unconfirmed}Run "commandmate remote stop" before starting a server without authentication.`
   );
   logger.info(describeWayOut(earlier.handle));
-}
-
-/**
- * What is left to do when `remote stop` keeps failing. Only for a record that is
- * still this session's: it tells the user to delete that file.
- *
- * @param handle - The session that could not be closed
- * @returns The line to show
- */
-function describeWayOut(handle: RemoteHandle): string {
-  return (
-    `If that keeps failing, check ${describeClue(handle)} yourself. ` +
-    `Only after you know that the session is closed, delete ${getRemoteStatePath()}.`
-  );
-}
-
-/**
- * What to do about a session whose record was replaced or removed meanwhile.
- *
- * @param handle - The session that could not be closed
- * @returns The sentences to show
- */
-function describeUnrecordedSession(handle: RemoteHandle): string {
-  return (
-    'It is no longer recorded, so "commandmate remote stop" cannot close it. ' +
-    `Check ${describeClue(handle)} before starting a server without authentication.`
-  );
-}
-
-/**
- * Say something where failing to say it must not stop the cleanup.
- *
- * @param tell - Shows a line or writes a log entry
- */
-function tellSafely(tell: () => void): void {
-  try {
-    tell();
-  } catch {
-    // Nobody is left to tell, for example after the terminal was closed. What
-    // was opened still has to be closed (Issue #5020).
-  }
 }
 
 /** What ends `remote` from outside: Ctrl+C, a plain `kill`, a closed terminal. */
@@ -797,6 +767,8 @@ async function untilCancelled<T>(
 /** What this invocation has put in place, and so what a rollback has to undo. */
 interface RemoteLaunch {
   daemonManager: DaemonManager;
+  /** Whether a running server was stopped to get here. It is not brought back. */
+  stoppedRunning: boolean;
   /** Where the handoff file goes; the server was given this same path. */
   pairingFilePath: string;
   /** Undo for {@link applyRemoteLaunchEnv}. */
@@ -841,13 +813,6 @@ interface OwnedSession {
   changedByAnother: boolean;
   /** Whether closing it was confirmed, or null while nobody has tried. */
   closed: boolean | null;
-}
-
-/** What closing one session came to. */
-interface CloseResult {
-  ok: boolean;
-  outcome?: StopOutcome;
-  error?: string;
 }
 
 /**
@@ -1001,7 +966,14 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
     );
     session = await openSessionOrRollback(
       { provider, authScope, sessionToken, remoteIngressPort, port: options.port, pairingTtlMs, expiresMs },
-      { daemonManager, pairingFilePath, restoreEnv, started: null, owned },
+      {
+        daemonManager,
+        stoppedRunning: cleared.stoppedRunning,
+        pairingFilePath,
+        restoreEnv,
+        started: null,
+        owned,
+      },
       cancel.signal
     );
   } finally {
@@ -1315,7 +1287,7 @@ async function closeOwnSession(owned: OwnedSession): Promise<void> {
     const { provider } = owned.handle;
     let result: CloseResult;
     try {
-      result = await stopThroughProvider(owned.handle);
+      result = await stopThroughProvider(owned.handle, createRemoteProviders);
     } catch (error) {
       // Not confirmed, which is what the user is told at the end.
       result = { ok: false, error: getErrorMessage(error) };
@@ -1388,20 +1360,6 @@ function reportOwnSession(owned: OwnedSession, signal: AbortSignal): void {
   } else if (signal.aborted) {
     logger.info('The remote session was closed.');
   }
-}
-
-/**
- * What a person needs to find a session that no record leads to.
- *
- * @param handle - The session
- * @returns The process or the configuration entries behind it
- */
-function describeClue(handle: RemoteHandle): string {
-  const clues = Object.entries(handle.owned.revert ?? {}).map(
-    ([key, upstream]) => `${key} -> ${upstream}`
-  );
-  if (handle.owned.pid !== null) clues.unshift(`process ${handle.owned.pid}`);
-  return clues.length > 0 ? clues.join(', ') : `the ${handle.provider} session`;
 }
 
 /**
@@ -1478,6 +1436,11 @@ async function rollback(launch: RemoteLaunch, signal: AbortSignal): Promise<void
   launch.restoreEnv();
   await stopStartedServer(launch);
   tellSafely(() => reportOwnSession(launch.owned, signal));
+  // Only for this refusal (Issue #5021): the user has something to clear away
+  // first, and has no server until then.
+  if (launch.stoppedRunning && launch.started?.exposureRefused) {
+    tellSafely(() => logger.warn(SERVER_NOT_RESTARTED));
+  }
 }
 
 /**
@@ -1642,90 +1605,6 @@ export function formatPairingExpiryLine(expiresAt: number, now: number = Date.no
 }
 
 /**
- * Close the outside door for a recorded session.
- *
- * Everything about this routine is shaped by §6.3: the Provider is handed the
- * recorded `RemoteHandle` and nothing else, so it can only undo what
- * CommandMate created; anything the handle also found already in place comes
- * back in `skipped` and is reported rather than removed. The state file is kept
- * when the revert did not complete, so a second `remote stop` can retry, and
- * when another command recorded its own session meanwhile (Issue #5020).
- *
- * @param state - The recorded session
- * @param jsonOnly - Whether stdout may hold nothing but one JSON answer
- * @returns Whether the Provider reverted cleanly, plus what it reported
- */
-async function closeRemoteSession(state: RemoteState, jsonOnly = false): Promise<CloseResult> {
-  // The plaintext token goes first, whatever happens to the Provider (§7.4).
-  consumePairingHandoff(state.pairing.filePath);
-
-  const closed = await stopThroughProvider(state.handle, state.provider, jsonOnly);
-  if (closed.ok) {
-    removeOwnRemoteState(state);
-  }
-  return closed;
-}
-
-/** How long a close may take before the user is told that it is being waited for. */
-const CLOSE_NOTICE_DELAY_MS = 3_000;
-
-/**
- * Hand one handle to the Provider that created it.
- *
- * @param handle - What to close
- * @param providerId - Which Provider, when a record names it separately
- * @param jsonOnly - Whether stdout may hold nothing but one JSON answer, so that
- *   a long wait has to pass unmentioned
- * @returns Whether the Provider reverted cleanly, plus what it reported
- */
-async function stopThroughProvider(
-  handle: RemoteHandle,
-  providerId: RemoteProviderId = handle.provider,
-  jsonOnly = false
-): Promise<CloseResult> {
-  const provider = createRemoteProviders().find((entry) => entry.id === providerId);
-  if (provider === undefined) {
-    return { ok: false, error: `Unknown provider in the state file: ${providerId}` };
-  }
-
-  let notice: ReturnType<typeof setTimeout> | undefined;
-  if (!jsonOnly) {
-    notice = setTimeout(() => {
-      tellSafely(() =>
-        logger.info(
-          `Waiting for the ${providerId} session to close. This can take about half a minute.`
-        )
-      );
-    }, CLOSE_NOTICE_DELAY_MS);
-    // The notice alone is no reason to keep the command running.
-    notice.unref();
-  }
-
-  try {
-    const outcome = await provider.stop(handle);
-    return { ok: outcome.reverted, outcome };
-  } catch (error) {
-    return { ok: false, error: getErrorMessage(error) };
-  } finally {
-    clearTimeout(notice);
-  }
-}
-
-/**
- * Report what the outcome of a Provider teardown was.
- *
- * @param outcome - What the Provider said it did
- */
-function reportStopOutcome(outcome: StopOutcome | undefined): void {
-  for (const skipped of outcome?.skipped ?? []) {
-    logger.info(`  Left alone (existed before this session): ${skipped}`);
-  }
-  for (const warning of outcome?.warnings ?? []) {
-    logger.warn(`  ${warning}`);
-  }
-}
-
-/**
  * Run the `status` flow (§5.4).
  *
  * This is also where `--expires` is enforced in Phase 1: `up` starts the server
@@ -1764,7 +1643,7 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
   const expired = now > state.expiresAt;
   let closed: CloseResult | null = null;
   if (expired) {
-    closed = await closeRemoteSession(state, options.json === true);
+    closed = await closeRemoteSession(state, createRemoteProviders, options.json === true);
   }
 
   if (options.json) {
@@ -2050,7 +1929,7 @@ export async function runRemoteStop(options: RemoteOptions): Promise<ExitCode> {
     return ExitCode.SUCCESS;
   }
 
-  const closed = await closeRemoteSession(state, options.json === true);
+  const closed = await closeRemoteSession(state, createRemoteProviders, options.json === true);
   if (!options.json) {
     reportStopOutcome(closed.outcome);
   }

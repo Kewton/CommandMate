@@ -44,7 +44,7 @@ from outside and forwards them to the loopback listener.
 |----------|----------------------------------|
 | Listening socket | Still `127.0.0.1` only — nothing new listens on your LAN interface. `--auth remote-only` adds a second `127.0.0.1` socket, also loopback-only |
 | Reachability | The provider URL is reachable by anyone who learns it (a Cloudflare Quick Tunnel URL is public; a Tailscale Serve URL is reachable only from your tailnet) |
-| Authentication | Always on for the provider's route. `remote` starts the server with token authentication enabled; `--auth remote-only` exempts the loopback route you use yourself, and nothing else |
+| Authentication | On for the server that `remote` starts: the provider's route always needs the token, and `--auth remote-only` exempts the loopback route you use yourself, and nothing else. Starting a server without authentication on the same port while that session is still open is a separate matter: the current CLI closes the session first or refuses to start, and the server itself refuses (Issue #5021). For the sessions they cannot find, see [`commandmate remote`](./user-guide/cli-operations-guide.md#commandmate-remote) |
 | Blast radius | The CommandMate server only, not other services on this machine |
 
 So the exposure is "one authenticated HTTP surface, reachable by anyone who learns the
@@ -282,7 +282,7 @@ this session cannot pair with), `3` `START_FAILED`, `4` `STOP_FAILED`,
 | Provider | State |
 |----------|-------|
 | `tailscale-serve` (`--provider tailscale`) | **Implemented.** Ready when `tailscale` is installed, the node is logged in, and Serve/HTTPS is available on the tailnet. Tried first by auto-selection, because it publishes only to your own tailnet |
-| `cloudflare-quick` (`--provider cloudflare`) | **Implemented.** Selectable whenever `cloudflared` is installed. Publishes to the public internet, so it always asks for approval first. **See the known issue below before relying on it** |
+| `cloudflare-quick` (`--provider cloudflare`) | **Implemented.** Selectable whenever `cloudflared` is installed. Publishes to the public internet, so it always asks for approval first |
 
 > **The `tailscale-serve` provider is not Option 3, even though both work.** Option 3 above
 > is *you* using Tailscale yourself: you join the tailnet and browse to the node's Tailscale
@@ -302,15 +302,6 @@ this session cannot pair with), `3` `START_FAILED`, `4` `STOP_FAILED`,
 If no provider is ready, `remote` stops with `DEPENDENCY_ERROR` (exit code `1`). It does
 **not** fall through to a public tunnel on its own when Tailscale is unavailable: putting
 this machine on the public internet always requires your explicit approval.
-
-> **Known issue (as of 2026-08-29): the Cloudflare Quick Tunnel does not outlive the
-> command.** In the live acceptance run, `cloudflared` exited at the same moment
-> `commandmate remote` returned, and the URL it had just printed began answering HTTP 530
-> within seconds — before there was time to scan the QR code. The cause is the provider's
-> spawn shape (the child's stderr stays attached to a pipe the exiting parent closes), and
-> it is a defect, not a configuration problem on your side. Until it is fixed, prefer
-> `--provider tailscale`. The measured record is in
-> [`docs/qa/1937-remote-uat-record.md`](../qa/1937-remote-uat-record.md) (defect D-1).
 
 #### Authentication scope (`--auth`), and why it is not an IP check
 

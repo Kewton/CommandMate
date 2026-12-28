@@ -31,6 +31,7 @@ import { getEnvPath } from './env-setup';
 import { readPackageVersion } from './package-info';
 import { REVERSE_PROXY_WARNING } from '../config/security-messages';
 import { CLILogger } from './logger';
+import { clearExposure, loadRemoteProviders } from './remote-session';
 import { loadEffectiveEnv, resolveServerEndpoint, ServerEnv } from './server-url';
 import { isPortInUse } from './server-ready';
 import {
@@ -608,6 +609,54 @@ export function removeServerMarkRecord(path: string, expected: ServerMarkRemoval
 }
 
 /**
+ * The environment a daemon is started with.
+ *
+ * Also what `update` judges the restarted server by (Issue #5021): the same
+ * function, so the two cannot disagree. It reads no file itself, because dotenv
+ * prints a line each time it does.
+ *
+ * @param base - Environment of the CLI process, after `.env` was loaded into it
+ * @param dotenvValues - What `.env` holds; undefined when it could not be read
+ * @param options - The start options that end up in the environment
+ */
+export function buildDaemonEnv(
+  base: Readonly<NodeJS.ProcessEnv>,
+  dotenvValues: Readonly<Record<string, string>> | undefined,
+  options: Pick<StartOptions, 'port' | 'dbPath'>
+): NodeJS.ProcessEnv {
+  // Build environment by merging process.env with .env values
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    ...(dotenvValues || {}),
+  };
+
+  // SF-003: Remove CLAUDECODE from env object to prevent nested session detection
+  // Uses env object (not process.env) to avoid global side effects (DIP)
+  delete env.CLAUDECODE;
+
+  // Command line options override .env values
+  if (options.port) {
+    env.CM_PORT = String(options.port);
+  }
+
+  // Issue #136: Set DB path for worktree servers
+  if (options.dbPath) {
+    env.CM_DB_PATH = options.dbPath;
+  }
+
+  // Issue #331: Forward auth and HTTPS environment variables from parent process to daemon.
+  // These are set by startCommand before calling daemon.start().
+  // Issue #332: Added CM_ALLOWED_IPS, CM_TRUST_PROXY for IP restriction in daemon mode
+  const authEnvKeys = ['CM_AUTH_TOKEN_HASH', 'CM_AUTH_EXPIRE', 'CM_HTTPS_CERT', 'CM_HTTPS_KEY', 'CM_ALLOW_HTTP', 'CM_ALLOWED_IPS', 'CM_TRUST_PROXY'] as const;
+  for (const key of authEnvKeys) {
+    if (base[key]) {
+      env[key] = base[key];
+    }
+  }
+  return env;
+}
+
+/**
  * Daemon manager for background server process
  */
 export class DaemonManager {
@@ -657,6 +706,7 @@ export class DaemonManager {
    * Issue #125: Load .env file and add security warnings
    * @returns Process ID of the started daemon
    * @throws Error if already running
+   * @throws ExposureRefusedError if it would be reachable from outside without a token
    */
   async start(options: StartOptions): Promise<number> {
     this.assertNotRunning();
@@ -672,6 +722,11 @@ export class DaemonManager {
     const { bindAddress, port, protocol } = this.resolveEndpoint(env);
 
     await this.assertPortFree(bindAddress, port);
+
+    // Issue #5021: judged by the very environment the child gets. After the two
+    // checks above, so that a start that is refused anyway closes nothing, and
+    // with no other wait between this and the spawn.
+    await clearExposure({ command: 'start', env, listProviders: loadRemoteProviders });
 
     // Issue #4433: mark this launch so env-clean can tell whose server it is. A
     // mark inherited from whoever ran this CLI never reaches the child: it names
@@ -776,36 +831,7 @@ export class DaemonManager {
       this.logger.info('Continuing with existing environment variables');
     }
 
-    // Build environment by merging process.env with .env values
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(envResult.parsed || {}),
-    };
-
-    // SF-003: Remove CLAUDECODE from env object to prevent nested session detection
-    // Uses env object (not process.env) to avoid global side effects (DIP)
-    delete env.CLAUDECODE;
-
-    // Command line options override .env values
-    if (options.port) {
-      env.CM_PORT = String(options.port);
-    }
-
-    // Issue #136: Set DB path for worktree servers
-    if (options.dbPath) {
-      env.CM_DB_PATH = options.dbPath;
-    }
-
-    // Issue #331: Forward auth and HTTPS environment variables from parent process to daemon.
-    // These are set by startCommand before calling daemon.start().
-    // Issue #332: Added CM_ALLOWED_IPS, CM_TRUST_PROXY for IP restriction in daemon mode
-    const authEnvKeys = ['CM_AUTH_TOKEN_HASH', 'CM_AUTH_EXPIRE', 'CM_HTTPS_CERT', 'CM_HTTPS_KEY', 'CM_ALLOW_HTTP', 'CM_ALLOWED_IPS', 'CM_TRUST_PROXY'] as const;
-    for (const key of authEnvKeys) {
-      if (process.env[key]) {
-        env[key] = process.env[key];
-      }
-    }
-    return env;
+    return buildDaemonEnv(process.env, envResult.parsed, options);
   }
 
   /** Decides bind address, port and protocol, warning when exposed without protection. */

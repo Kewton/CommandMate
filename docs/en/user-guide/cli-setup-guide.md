@@ -281,7 +281,7 @@ commandmate start --port 3001
 `commandmate start --daemon`, `commandmate` with no arguments, the restart in `commandmate update`, `scripts/start.sh --daemon` and `scripts/build-and-start.sh --daemon` wait up to 5 minutes for the server they started to listen (for `update`, up to 5 minutes for the first HTTP answer and 30 seconds after it; the scripts also check liveness about 4 seconds after the start).
 
 - **Usable**: the port is listening and the process is alive: success (0). The scripts also check liveness after about 4 seconds.
-- **Exited**: the process ended before the port opened: failure. The last 20 lines of the server log are shown as the reason, and `start --daemon`, the no-argument command and `update` exit with 3; the scripts exit with 1. The server's own exit code is 78 when it cannot use its database or a setting is wrong (2 when a certificate file is missing, unreadable or too large), and 1 when another process is using the port or the database, but the CLI's 3 and the scripts' 1 stay the same ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
+- **Exited**: the process ended before the port opened: failure. The last 20 lines of the server log are shown as the reason, and `start --daemon`, the no-argument command and `update` exit with 3; the scripts exit with 1. The server's own exit code is 78 when it cannot use its database or a setting is wrong, or when it is started without authentication and a `remote` session is left open or its record cannot be read (2 when a certificate file is missing, unreadable or too large), and 1 when another process is using the port or the database, but the CLI's 3 and the scripts' 1 stay the same ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
 - **Still starting**: after 5 minutes without a listener, it does not say success or `ready`; it says it is still starting and not confirmed to be usable, and exits with 0 (the server is left running). `update` exits with 3 on timeout. The scripts print the same wording, exit with 0 and keep the PID file.
 
 While waiting, a notice is printed once after 10 seconds and every 60 seconds after that. Ctrl+C while waiting differs by entry point: in the CLI (`start --daemon`, the no-argument command, `update`) it only stops waiting and the server keeps running; in the scripts the server also stops. On a machine without `lsof`, or where its answer is not certain, the scripts only check liveness after about 4 seconds and report success with a note that the listening port was not verified. `commandmate remote` also waits up to 5 minutes, but if the server exits, does not open within 5 minutes, or you press Ctrl+C before publishing starts, it publishes nothing, stops the server it started and exits 3 (see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)). With PM2 it does not wait for the listener; check the state with `pm2 status`.
@@ -371,6 +371,8 @@ commandmate start [options]
 | `--allowed-ips <cidrs>` | Allowed IP addresses/CIDR ranges (comma-separated, Issue #331) |
 | `--trust-proxy` | Trust the `X-Forwarded-For` header from a reverse proxy |
 
+When you start without authentication and a `commandmate remote` session left open points at the same port, the session is closed before the server is started. If it cannot be confirmed as closed, or a record cannot be read, the server is not started and the command exits 3 (Issue #5021; for what to do next, see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)).
+
 #### Parallel Worktree Development (Issue #136)
 
 Run an independent server per worktree.
@@ -400,6 +402,10 @@ commandmate stop [options]
 |--------|-------------|
 | `-f, --force` | Force stop (SIGKILL) |
 | `-i, --issue <number>` | Stop the server for a specific issue worktree (Issue #136) |
+
+If a `commandmate remote` session is left open, it is closed first and then the server is stopped (Issue #5021). If the session cannot be confirmed as closed, the server is still stopped and the command exits 4. If a page is still open on your phone, it may take about 30 seconds (counted from the limits of the waits, not measured).
+
+When it exits 4, the `commandmate start` in `commandmate stop && commandmate start` does not run. Clean up the session first. For how `--issue` behaves and how to clean up, see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote).
 
 ### commandmate status
 

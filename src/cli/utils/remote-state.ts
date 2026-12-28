@@ -41,14 +41,37 @@
  * there. So a caller that already wrote one changes the file only through the
  * functions below that read it back first. Each of them is synchronous: an
  * `await` between the comparison and the change would make it worthless.
+ *
+ * ## Looking before a server is started (Issue #5021)
+ *
+ * `readRemoteState()` answers null for "none" and "unreadable" alike, which is
+ * right for closing and wrong for opening: a server without authentication must
+ * not start on the strength of a record nobody could read. `inspectRemoteState()`
+ * and `inspectRemoteRecords()` tell the two apart. The second also looks at the
+ * places other installations on this machine record their sessions in.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { createHash } from 'crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'fs';
+import { homedir, tmpdir } from 'os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { isDeepStrictEqual } from 'util';
 
-import { ensureConfigDir, getConfigDir } from './install-context';
+import { ensureConfigDir, getConfigDir, isGlobalInstall } from './install-context';
 import type { RemoteHandle, RemoteProviderId } from '../../lib/remote';
+import type { RecordPlace, RemoteReading } from '../../lib/server/remote-exposure';
+import { isInsideVitestWorker } from '../../lib/test-run-detection';
 
 /** File name inside the config directory (`~/.commandmate` for global installs). */
 export const REMOTE_STATE_FILE_NAME = 'remote.json';
@@ -140,6 +163,75 @@ export interface RemoteState {
   authScope?: RemoteAuthScope;
 }
 
+/** The place every installation on this machine can find, below the home directory. */
+const SHARED_DIR_NAME = '.commandmate';
+
+/** Holds one marker per other place a session was recorded in, below the shared place. */
+const MARKERS_DIR_NAME = 'remote-records';
+
+const MARKER_SCHEMA_VERSION = 1;
+
+/**
+ * The only names read as markers. A temporary file left by a killed process, or
+ * a `.DS_Store`, must not keep every server on the machine from starting.
+ */
+const MARKER_FILE_NAME = /^[0-9a-f]{16}\.json$/;
+
+/**
+ * A test reached for a record outside the temporary directory (Issue #5021).
+ *
+ * Its own type so that no `catch` turns it into "unreadable", a refusal or an
+ * exit code: the test has to fail, before it touches a session that is really
+ * open on the machine that runs it.
+ */
+export class RemoteTestPathError extends Error {
+  constructor(target: string) {
+    super(
+      `[Issue #5021] Refusing to touch ${target} under test: it is outside the temp directory. ` +
+        'A test that reaches remote session records must keep them under os.tmpdir().'
+    );
+    this.name = 'RemoteTestPathError';
+  }
+}
+
+/**
+ * The real path, also of something that does not exist yet: that of its nearest
+ * existing ancestor, with the rest joined on.
+ *
+ * For comparing places only. What is shown to the user is the path as it was
+ * put together.
+ */
+function physicalPath(target: string): string {
+  const absolute = resolve(target);
+  let existing = absolute;
+  const rest: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) break;
+    rest.unshift(basename(existing));
+    existing = parent;
+  }
+  try {
+    return join(realpathSync(existing), ...rest);
+  } catch {
+    // Not resolvable, so it can only be compared as it is written.
+    return absolute;
+  }
+}
+
+/**
+ * Inside a Vitest worker, refuse any path outside the temporary directory. Does
+ * nothing anywhere else.
+ *
+ * @param target - The path about to be read, written or removed
+ * @throws {RemoteTestPathError} Before anything was touched
+ */
+function assertTestRecordPath(target: string): void {
+  if (!isInsideVitestWorker()) return;
+  const root = physicalPath(tmpdir());
+  if (!physicalPath(target).startsWith(root + sep)) throw new RemoteTestPathError(target);
+}
+
 /**
  * Absolute path of the state file.
  *
@@ -147,6 +239,22 @@ export interface RemoteState {
  */
 export function getRemoteStatePath(): string {
   return join(getConfigDir(), REMOTE_STATE_FILE_NAME);
+}
+
+/**
+ * Inside a Vitest worker, refuse to close a session whose record or pairing
+ * file is outside the temporary directory. Does nothing anywhere else.
+ *
+ * The pairing file is looked at by itself: closing removes it first, and its
+ * path comes from the record.
+ *
+ * @param state - The session about to be closed
+ * @throws {RemoteTestPathError} Before anything was touched
+ */
+export function assertTestSessionPaths(state: RemoteState): void {
+  if (!isInsideVitestWorker()) return;
+  assertTestRecordPath(getRemoteStatePath());
+  assertTestRecordPath(state.pairing.filePath);
 }
 
 /**
@@ -163,6 +271,7 @@ export function getRemoteStatePath(): string {
  * @throws When it could not be replaced; the previous record is untouched
  */
 function replaceRecordFile(target: string, content: string | Buffer): void {
+  assertTestRecordPath(target);
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   const temporary = `${target}.${process.pid}.tmp`;
   // Left by a killed process that had the same PID.
@@ -182,13 +291,45 @@ function replaceRecordFile(target: string, content: string | Buffer): void {
 }
 
 /**
+ * Leave a marker in the shared place, so that other installations on this
+ * machine find the record written at `recordPath` (Issue #5021).
+ *
+ * It says only that a session was once recorded there, so it is never removed
+ * and is right whether or not the record still exists. One that already says so
+ * is not written again: finishing a session must not fail for its marker.
+ *
+ * @param recordPath - Absolute path of the record about to be written
+ * @throws When it could not be written
+ */
+function leaveMarker(recordPath: string): void {
+  const sharedDir = getSharedRemoteDir();
+  if (sharedDir === null) return;
+  const place = physicalPath(dirname(recordPath));
+  // Every installation looks there anyway.
+  if (place === physicalPath(sharedDir)) return;
+
+  const name = `${createHash('sha256').update(place).digest('hex').slice(0, 16)}.json`;
+  const markerPath = join(sharedDir, MARKERS_DIR_NAME, name);
+  const present = readMarker(markerPath);
+  if (present !== null && present !== 'none' && present.recordPath === recordPath) return;
+  replaceRecordFile(
+    markerPath,
+    JSON.stringify({ schemaVersion: MARKER_SCHEMA_VERSION, recordPath }, null, 2)
+  );
+}
+
+/**
  * Write the state file with mode 0600, whatever was there before.
  *
  * @param state - The session record to persist
  * @param filePath - Override for the destination, for tests
+ * @throws When it, or the marker that leads to it, could not be written
  */
 export function writeRemoteState(state: RemoteState, filePath?: string): void {
   const target = filePath ?? join(ensureConfigDir(), REMOTE_STATE_FILE_NAME);
+  // The marker first: a session that other installations cannot find must not
+  // be recorded, and so not opened either.
+  if (filePath === undefined) leaveMarker(target);
   replaceRecordFile(target, JSON.stringify(state, null, 2));
 }
 
@@ -199,6 +340,7 @@ export function writeRemoteState(state: RemoteState, filePath?: string): void {
  *   names the path
  */
 function readRecordBytes(target: string): Buffer | null {
+  assertTestRecordPath(target);
   try {
     return readFileSync(target);
   } catch (error) {
@@ -223,7 +365,8 @@ function matchRecordOnDisk(own: RemoteState): 'own' | 'missing' | 'other' {
     const bytes = readRecordBytes(getRemoteStatePath());
     if (bytes === null) return 'missing';
     onDisk = JSON.parse(bytes.toString('utf8'));
-  } catch {
+  } catch (error) {
+    if (error instanceof RemoteTestPathError) throw error;
     // Unreadable or not JSON, so it cannot be the record that was written.
     return 'other';
   }
@@ -309,6 +452,7 @@ export function removeOwnRemoteState(own: RemoteState): void {
  */
 export function readRemoteState(filePath?: string): RemoteState | null {
   const target = filePath ?? getRemoteStatePath();
+  assertTestRecordPath(target);
 
   let raw: string;
   try {
@@ -335,6 +479,200 @@ export function parseRemoteState(text: string): RemoteState | null {
   return isRemoteState(parsed) ? parsed : null;
 }
 
+/** What is at one place a record can be. */
+export type RemoteStateInspection =
+  | { kind: 'none' }
+  | { kind: 'record'; state: RemoteState; gone: boolean }
+  | { kind: 'unreadable' };
+
+/**
+ * Whether the failure says that there is nothing at the path. A file where a
+ * directory should be says so too: nothing can be below it.
+ */
+function saysAbsent(error: unknown): boolean {
+  const { code } = error as NodeJS.ErrnoException;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * Whether the process behind a session is known to be gone, and the session
+ * with it.
+ *
+ * Only a Tunnel is a process; what Tailscale serves outlives every process
+ * here. Any answer but "no such process" leaves the session standing, and so
+ * does a number that was given to another process since.
+ */
+function isKnownGone({ provider, handle }: RemoteState): boolean {
+  if (provider !== 'cloudflare-quick') return false;
+  const { pid } = handle.owned;
+  // 0 and negative numbers address process groups, and 1 is never a Tunnel.
+  if (pid === null || !Number.isInteger(pid) || pid < 2) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/**
+ * Look at one record, telling "there is none" from "it cannot be read".
+ *
+ * @param filePath - Absolute path of the record
+ * @returns `none` only when nothing can be there; everything else that is not a
+ *   record of this schema is `unreadable`
+ */
+export function inspectRemoteState(filePath: string): RemoteStateInspection {
+  assertTestRecordPath(filePath);
+
+  let text: string;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    return saysAbsent(error) ? { kind: 'none' } : { kind: 'unreadable' };
+  }
+
+  const state = parseRemoteState(text);
+  if (state === null) return { kind: 'unreadable' };
+  return { kind: 'record', state, gone: isKnownGone(state) };
+}
+
+/**
+ * The place shared by every installation on this machine.
+ *
+ * Not `getConfigDir()`: from a checkout that is the checkout.
+ *
+ * @param insideWorker - defaults to {@link isInsideVitestWorker}; a test passes
+ *   `false` to ask how a process outside Vitest would answer
+ * @returns Its path, or null when this user has no home directory: then no
+ *   session was recorded there either
+ */
+export function getSharedRemoteDir(insideWorker: boolean = isInsideVitestWorker()): string | null {
+  const replacement = insideWorker ? process.env.CM_REMOTE_SHARED_DIR : undefined;
+  if (replacement) return replacement;
+  try {
+    return join(homedir(), SHARED_DIR_NAME);
+  } catch {
+    // Neither HOME nor an entry for the user. See `@returns`.
+    return null;
+  }
+}
+
+/**
+ * Path of the record this installation writes, for looking at it.
+ *
+ * @param sharedDir - Answer of {@link getSharedRemoteDir}
+ * @returns The path, with `known` false when the directory could not be
+ *   determined and may hold a record; null when there can be none
+ */
+function locateOwnRecord(sharedDir: string | null): { path: string; known: boolean } | null {
+  try {
+    return { path: getRemoteStatePath(), known: true };
+  } catch {
+    // Not dropped: the caller reports the place as unreadable. The exception is
+    // a global installation without a home directory, which has no place at all.
+    if (!isGlobalInstall()) return { path: REMOTE_STATE_FILE_NAME, known: false };
+    if (sharedDir === null) return null;
+    return { path: join(sharedDir, REMOTE_STATE_FILE_NAME), known: false };
+  }
+}
+
+/** Where a marker says a record is, `none` when the marker is gone, or null when it cannot be read. */
+function readMarker(markerPath: string): { recordPath: string } | 'none' | null {
+  assertTestRecordPath(markerPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(markerPath, 'utf8'));
+  } catch (error) {
+    return saysAbsent(error) ? 'none' : null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const { schemaVersion, recordPath } = parsed as Record<string, unknown>;
+  if (schemaVersion !== MARKER_SCHEMA_VERSION) return null;
+  if (typeof recordPath !== 'string' || !isAbsolute(recordPath)) return null;
+  return { recordPath };
+}
+
+/** Names of the markers below `dir`, or null when it cannot be listed. */
+function listMarkers(dir: string): string[] | null {
+  assertTestRecordPath(dir);
+  try {
+    return readdirSync(dir).filter((name) => MARKER_FILE_NAME.test(name)).sort();
+  } catch (error) {
+    return saysAbsent(error) ? [] : null;
+  }
+}
+
+/**
+ * Look at every place a session of this machine may be recorded in
+ * (Issue #5021): this installation's own, the shared one, and those the markers
+ * in the shared one point at.
+ *
+ * Reads only. A place that holds nothing is not listed, and one that is reached
+ * in two ways is listed once, as the caller's own if it is that.
+ *
+ * @param insideWorker - See {@link getSharedRemoteDir}
+ * @returns What was found, and what could not be read
+ */
+export function inspectRemoteRecords(
+  insideWorker: boolean = isInsideVitestWorker()
+): RemoteReading[] {
+  const readings: RemoteReading[] = [];
+  const seen = new Set<string>();
+
+  const look = (place: RecordPlace, path: string): void => {
+    const physical = physicalPath(path);
+    if (seen.has(physical)) return;
+    seen.add(physical);
+
+    const found = inspectRemoteState(path);
+    if (found.kind === 'none') return;
+    if (found.kind === 'unreadable') {
+      readings.push({ kind: 'unreadable', place, what: 'record', path });
+      return;
+    }
+    const { provider, expiresAt, opening, server } = found.state;
+    readings.push({
+      kind: 'record',
+      place,
+      path,
+      gone: found.gone,
+      state: {
+        provider,
+        expiresAt,
+        ...(opening ? { opening } : {}),
+        server: { port: server.port, remoteIngressPort: server.remoteIngressPort ?? null },
+      },
+    });
+  };
+
+  const sharedDir = getSharedRemoteDir(insideWorker);
+
+  const own = locateOwnRecord(sharedDir);
+  if (own?.known) look('own', own.path);
+  else if (own) readings.push({ kind: 'unreadable', place: 'own', what: 'record', path: own.path });
+
+  if (sharedDir === null) return readings;
+  look('other', join(sharedDir, REMOTE_STATE_FILE_NAME));
+
+  const markersDir = join(sharedDir, MARKERS_DIR_NAME);
+  const names = listMarkers(markersDir);
+  if (names === null) {
+    readings.push({ kind: 'unreadable', place: 'other', what: 'marker-list', path: markersDir });
+    return readings;
+  }
+  for (const name of names) {
+    const markerPath = join(markersDir, name);
+    const marker = readMarker(markerPath);
+    if (marker === null) {
+      readings.push({ kind: 'unreadable', place: 'other', what: 'marker', path: markerPath });
+    } else if (marker !== 'none') {
+      look('other', marker.recordPath);
+    }
+  }
+  return readings;
+}
+
 /**
  * Delete the state file. Idempotent — a missing file is success.
  *
@@ -342,8 +680,11 @@ export function parseRemoteState(text: string): RemoteState | null {
  */
 export function removeRemoteState(filePath?: string): void {
   try {
-    unlinkSync(filePath ?? getRemoteStatePath());
-  } catch {
+    const target = filePath ?? getRemoteStatePath();
+    assertTestRecordPath(target);
+    unlinkSync(target);
+  } catch (error) {
+    if (error instanceof RemoteTestPathError) throw error;
     // Already gone: the state we wanted.
   }
 }

@@ -838,6 +838,10 @@ commandmate remote stop     # 外への口を閉じる
 **期限が切れたときに閉じるのは外への口だけで、サーバは落としません。**
 PC でのローカル利用まで巻き添えにしないためです。
 
+`commandmate stop` でサーバを止める時も、残った公開を先に閉じます（Issue #5021）。
+公開が同じポートを向いたまま残っていて閉じられない間は、認証なしの `commandmate start` は断られます。
+次にする事は [CLI 運用ガイド](./cli-operations-guide.md#commandmate-remote) を参照してください。
+
 > **Tailscale の撤収は必ず `commandmate remote stop` で行ってください。**
 > `tailscale serve` に成功すると Tailscale 自身が、パスを付けずにポートと `off` だけを
 > 指定して `serve` を再実行する撤収方法を案内します。この形はそのポートの**すべて**の

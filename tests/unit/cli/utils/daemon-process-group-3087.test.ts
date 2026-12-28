@@ -47,6 +47,12 @@ vi.mock('../../../../src/cli/utils/logger', () => ({
     success(): void {}
   },
 }));
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here: the config
+// directory is the checkout, which may hold the record of a real one.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 import { DaemonManager } from '../../../../src/cli/utils/daemon';
 import { isPortInUse, waitForServer } from '../../../../src/cli/utils/server-ready';
