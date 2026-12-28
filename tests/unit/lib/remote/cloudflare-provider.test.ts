@@ -1076,7 +1076,14 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   /** Parts the Provider takes from Issue #5020 on; carried here until its type has them. */
   interface CloseDeps {
     inspectTunnel: (pid: number, pidfile: string) => Verdict;
-    exitWait: { limitMs: number; pollMs: number };
+    exitWait: ExitWait;
+  }
+
+  interface ExitWait {
+    limitMs: number;
+    pollMs: number;
+    /** The limit for `stop()`, which may have to wait for open connections to drain. */
+    stopLimitMs?: number;
   }
 
   const FAKE_PID = 45020;
@@ -1134,7 +1141,10 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     abortAt?: 'free-port' | 'first-query';
     urlFromQuery?: number;
     urlWaitMs?: number;
+    stopLimitMs?: number;
   }): TunnelScene {
+    const exitWait: ExitWait = { limitMs: options.exits ? 1_000 : 40, pollMs: 1 };
+    if (options.stopLimitMs !== undefined) exitWait.stopLimitMs = options.stopLimitMs;
     const controller = new AbortController();
     const events: string[] = [];
     const owned: TunnelScene['owned'] = [];
@@ -1181,7 +1191,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
           pollIntervalMs: 1,
         },
         inspectTunnel: () => 'ours',
-        exitWait: { limitMs: options.exits ? 1_000 : 40, pollMs: 1 },
+        exitWait,
       }),
     );
 
@@ -1447,6 +1457,53 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
+  // --- how long each of the two waits -------------------------------------------
+
+  it('[先に赤] 既定の待ちの上限は、公開の途中の片付けが 10 秒、stop が 35 秒', () => {
+    const shipped: ExitWait = cloudflareModule.defaultCloudflareDeps.exitWait;
+    expect({
+      limitMs: shipped.limitMs,
+      stopLimitMs: shipped.stopLimitMs ?? '無い',
+    }).toStrictEqual({ limitMs: 10_000, stopLimitMs: 35_000 });
+  });
+
+  it('[先に赤] stop: 途中の片付けの上限を過ぎても、stop の上限の前に終われば済みとする', async () => {
+    let goneAt = Number.POSITIVE_INFINITY;
+    const signals: Array<[number, string]> = [];
+    const provider = createCloudflareProvider(
+      deps5020({
+        kill: (pid, signal) => {
+          signals.push([pid, signal]);
+          goneAt = Date.now() + 300;
+        },
+        inspectTunnel: () => (Date.now() >= goneAt ? 'gone' : 'ours'),
+        exitWait: { limitMs: 20, stopLimitMs: 2_500, pollMs: 1 },
+      }),
+    );
+    const outcome = await settle(provider.stop(ownedHandle(FAKE_PID, `https://${HOSTNAME}`)));
+    expect({ outcome, signals }).toStrictEqual({
+      outcome: { value: { reverted: true, skipped: [], warnings: [] } },
+      signals: [[FAKE_PID, 'SIGTERM']],
+    });
+  });
+
+  it('[対照] start の片付けは、子が終わらなくても、stop の上限までは待たない', async () => {
+    const tunnel = scene({
+      exits: false,
+      abortAt: 'first-query',
+      urlFromQuery: 50,
+      stopLimitMs: 30_000,
+    });
+    const outcome = await tunnel.run();
+    expect({ outcome, events: tunnel.events }).toStrictEqual({
+      outcome: {
+        message: 'cloudflare-quick: aborted while waiting for the public URL',
+        closed: false,
+      },
+      events: ['起こす', 'SIGTERM'],
+    });
+  });
+
   // --- the shipped inspector, against children this file started ----------------
 
   const children: ChildProcess[] = [];
@@ -1552,6 +1609,99 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
         else process.env.PATH = savedPath;
       }
       expect(answer).toBe('unknown');
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
+
+  const quoteForSh = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
+
+  /**
+   * The shipped inspector's answer with a fake `ps` as the only command on PATH.
+   * `trouble` runs before the fake answers `text`; `$seen` is a file it may leave.
+   */
+  function inspectWithFakePs(
+    pid: number,
+    text: string,
+    trouble = ':',
+  ): { answer: unknown; calls: number; locales: string[] } {
+    const dir = mkdtempSync(join(TEST_STATE_DIR, 'fake-ps-'));
+    const callLog = join(dir, 'calls');
+    writeFileSync(callLog, '');
+    writeFileSync(
+      join(dir, 'ps'),
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$LC_ALL" >> ${quoteForSh(callLog)}`,
+        `seen=${quoteForSh(join(dir, 'seen'))}`,
+        trouble,
+        `printf '%s\\n' ${quoteForSh(text)}`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const savedPath = process.env.PATH;
+    let answer: unknown;
+    try {
+      process.env.PATH = dir;
+      answer = shippedInspect(pid);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
+    const locales = readFileSync(callLog, 'utf-8').split('\n').slice(0, -1);
+    return { answer, calls: locales.length, locales };
+  }
+
+  const OWN_COMMAND = `cloudflared tunnel --pidfile ${OWN_PIDFILE}`;
+
+  // The second Ctrl+C reaches `ps` as well. Here it signals only itself (`$$`).
+  for (const row of [
+    {
+      title: '[先に赤] 既定の見方: ps が 1 回目だけ信号で終わった時は、見直して自分の物と言う',
+      trouble: 'if [ ! -e "$seen" ]; then : > "$seen"; kill -TERM $$; fi',
+      expected: { answer: 'ours', calls: 2 },
+    },
+    {
+      title: '[先に赤] 既定の見方: ps がずっと信号で終わる時は、3 回で止めて、分からないと言う',
+      trouble: 'kill -TERM $$',
+      expected: { answer: 'unknown', calls: 3 },
+    },
+    {
+      title: '[対照] 既定の見方: ps が番号 1 で失敗した時は、見直さずに、分からないと言う',
+      trouble: 'exit 1',
+      expected: { answer: 'unknown', calls: 1 },
+    },
+  ]) {
+    it.skipIf(process.platform === 'linux')(
+      row.title,
+      async () => {
+        const sleeper = await startSleeper('sleeper.cjs', []);
+        const { answer, calls } = inspectWithFakePs(sleeper.pid, OWN_COMMAND, row.trouble);
+        expect({ answer, calls }).toStrictEqual(row.expected);
+      },
+      REAL_ROW_TIMEOUT_MS,
+    );
+  }
+
+  it.skipIf(process.platform === 'linux')(
+    '[対照] 既定の見方: ps の字では、道が終わったと分かる時だけ自分の物と言い、ps を UTF-8 で呼ぶ',
+    async () => {
+      const { pid } = await startSleeper('sleeper.cjs', []);
+      const longerPath = inspectWithFakePs(pid, `${OWN_COMMAND}.old`);
+      const flagAfter = inspectWithFakePs(pid, `${OWN_COMMAND} --loglevel info`);
+      const wordAfter = inspectWithFakePs(pid, `${OWN_COMMAND} extra`);
+      expect({
+        '自分の道で始まる長い道': longerPath.answer,
+        '道の後ろに別の引数': flagAfter.answer,
+        '道の後ろに引数でない字': wordAfter.answer,
+        locales: [...longerPath.locales, ...flagAfter.locales, ...wordAfter.locales],
+      }).toStrictEqual({
+        '自分の道で始まる長い道': 'unknown',
+        '道の後ろに別の引数': 'ours',
+        '道の後ろに引数でない字': 'unknown',
+        locales: ['C.UTF-8', 'C.UTF-8', 'C.UTF-8'],
+      });
     },
     REAL_ROW_TIMEOUT_MS,
   );

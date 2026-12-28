@@ -677,6 +677,8 @@ interface TailscaleDoor {
   onServe: ((apply: (upstream?: string) => void) => ServeReply) | null;
   onRead: (() => ServeReply | null) | null;
   beforeServe: () => void;
+  /** While false, `status` says so and no configuration is shown, though it is still there. */
+  connected: boolean;
 }
 
 function reply(overrides: Partial<ServeReply> = {}): ServeReply {
@@ -699,6 +701,7 @@ function openTailscale(
     onServe: null,
     onRead: null,
     beforeServe: () => undefined,
+    connected: true,
   };
 
   const readConfig = (): ServeReply => {
@@ -706,7 +709,7 @@ function openTailscale(
     const replaced = door.onRead?.() ?? null;
     if (replaced !== null) return replaced;
     const paths = Object.entries(door.handlers);
-    if (paths.length === 0) return reply({ stdout: '{}\n' });
+    if (!door.connected || paths.length === 0) return reply({ stdout: '{}\n' });
     return reply({
       stdout: JSON.stringify({
         TCP: { '443': { HTTPS: true } },
@@ -753,6 +756,7 @@ function openTailscale(
   const deps: Partial<TailscaleProviderDeps> & { timeoutRecheckMs: number } = {
     spawnSync: (_command, args) => {
       if (args[0] === 'status') {
+        if (!door.connected) return reply({ stdout: JSON.stringify({ BackendState: 'Stopped' }) });
         return reply({
           stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: `${NODE_NAME}.` } }),
         });
@@ -2132,6 +2136,44 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
+  it('[先に赤] 前の Serve の公開の後に Tailscale が切れている時は、閉じたと読まず、公開せずに 3', async () => {
+    const world = freshWorld();
+    const doors = openAfterServe(world, EARLIER_UPSTREAM);
+    doors.serve.connected = false;
+    const text = putServe(world);
+    const exit = await runUp('cloudflare');
+    expect(reopenEnd(world, exit, doors)).toStrictEqual(
+      refused({
+        record: text,
+        said: [closingLine('tailscale'), '<警告>', ...keptLines(world, 'tailscale')],
+        security: [closedEvent('tailscale', false)],
+      })
+    );
+  });
+
+  it('[対照] 前の口の stop が投げた時は、その理由を、閉じたと確かめられない知らせの前に出して 3', async () => {
+    const world = freshWorld();
+    const { door } = openAfterTunnel(world, 'ours');
+    world.provider = {
+      ...world.provider!,
+      stop: async () => {
+        throw new Error('fake close failure');
+      },
+    };
+    const text = putTunnel(world);
+    const exit = await runUp('cloudflare');
+    expect(reopenEnd(world, exit, { tunnel: door })).toStrictEqual(
+      refused({
+        record: text,
+        said: [
+          closingLine('cloudflare'),
+          'Failed to close the cloudflare-quick session: fake close failure',
+          ...keptLines(world, 'cloudflare'),
+        ],
+      })
+    );
+  });
+
   it('前の Serve の / が別の向き先になっていた時は、触らず、警告 1 つで公開する', async () => {
     const world = freshWorld();
     const doors = openAfterServe(world, 'http://127.0.0.1:39002');
@@ -2435,5 +2477,428 @@ describe('remote の失敗と同時の中断（Issue #5020）', () => {
       },
     };
     expect(world.end(await runUp('cloudflare'))).toStrictEqual(cancelledBeforeOpening());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What the user is told when a session is closed, or could not be
+// ---------------------------------------------------------------------------
+
+describe('remote が閉じた時・閉じられない時の知らせ（Issue #5020）', () => {
+  const CLUE: Record<Door, string> = {
+    cloudflare: `process ${TUNNEL_PID}`,
+    tailscale: `${SERVE_KEY} -> ${SERVER_URL}`,
+  };
+  const KEPT_LINE = 'The state file was kept so "commandmate remote stop" can be retried.';
+  const OPENING_LINE =
+    'This session was still being opened when it was recorded. If no "commandmate remote" ' +
+    'is running, close it with "commandmate remote stop".';
+  const NOT_OPENED_LINE = 'The remote session was not fully opened, so there is no pairing to show.';
+
+  const wayOutLine = (world: World, door: Door): string =>
+    `If that keeps failing, check ${CLUE[door]} yourself. ` +
+    `Only after you know that the session is closed, delete ${world.recordPath}.`;
+
+  /** A door that is open, with its record. */
+  function openRecorded(world: World, door: Door, overrides: Record<string, unknown> = {}): void {
+    if (door === 'cloudflare') {
+      openCloudflare(world).alive = true;
+      const url = overrides.opening === true ? '' : TUNNEL_URL;
+      putRecord(world, tunnelRecord(world, TUNNEL_PID, overrides, url));
+    } else {
+      openTailscale(world, { ...NEIGHBOUR, '/': SERVER_URL });
+      putRecord(world, serveRecord(world, overrides));
+    }
+  }
+
+  // --- a node that is not connected ----------------------------------------------
+
+  it('[先に赤] Tailscale が切れている間の remote stop は、記録を残して 4、つなぎ直した後の stop は閉じて 0', async () => {
+    const world = freshWorld();
+    const door = openTailscale(world, { ...NEIGHBOUR, '/': SERVER_URL });
+    const text = putRecord(world, serveRecord(world));
+    door.connected = false;
+    const firstExit = await settle(() => runRemoteStop({}));
+    const first = {
+      exit: firstExit,
+      offs: door.offs,
+      textKept: world.recordText() === text,
+      saidClosed: world.countContaining('Closed'),
+      wayOut: world.countLine(wayOutLine(world, 'tailscale')),
+    };
+
+    door.connected = true;
+    const nextExit = await settle(() => runRemoteStop({}));
+    expect({
+      first,
+      next: { exit: nextExit, record: world.recordKind(), handlers: door.handlers },
+    }).toStrictEqual({
+      first: { exit: 4, offs: 0, textKept: true, saidClosed: 0, wayOut: 1 },
+      next: { exit: 0, record: '無し', handlers: NEIGHBOUR },
+    });
+  });
+
+  // --- a close that takes long ---------------------------------------------------
+
+  const WAITING_LINE =
+    'Waiting for the cloudflare-quick session to close. This can take about half a minute.';
+
+  /** A Provider whose `stop()` answers only when the test lets it. */
+  function holdStop(world: World): { called: () => number; release: () => void } {
+    let calls = 0;
+    let release = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    world.provider = {
+      id: 'cloudflare-quick',
+      detect: async () => ({ available: true, ready: true }),
+      start: async (): Promise<RemoteHandle> => ({
+        provider: 'cloudflare-quick',
+        url: TUNNEL_URL,
+        owned: { pid: TUNNEL_PID, revert: null },
+        preexisting: null,
+      }),
+      stop: async () => {
+        calls += 1;
+        await released;
+        return { reverted: true, skipped: [], warnings: [] };
+      },
+    };
+    return { called: () => calls, release };
+  }
+
+  /** Only what waits by the clock; a turn of the event loop stays real. */
+  function useFakeClock(): void {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  }
+
+  const closingCommands: Array<{ name: string; run: () => Promise<number> }> = [
+    { name: 'remote stop', run: () => runRemoteStop({}) },
+    {
+      name: 'もう一度の remote',
+      run: () => runRemoteUp({ provider: 'cloudflare', yes: true, port: PORT, json: false }),
+    },
+  ];
+
+  for (const command of closingCommands) {
+    it(`[先に赤] ${command.name}: 口が 3 秒で閉じない時は、待っている事を 1 回だけ知らせる`, async () => {
+      const world = freshWorld();
+      const held = holdStop(world);
+      putRecord(world, tunnelRecord(world, EARLIER_PID));
+      useFakeClock();
+      try {
+        const running = command.run();
+        await turns(6);
+        const called = held.called();
+        await vi.advanceTimersByTimeAsync(2_900);
+        const before = world.countLine(WAITING_LINE);
+        await vi.advanceTimersByTimeAsync(200);
+        const after = world.countLine(WAITING_LINE);
+        await vi.advanceTimersByTimeAsync(30_000);
+        const muchLater = world.countLine(WAITING_LINE);
+        held.release();
+        const exit = await running;
+        expect({
+          called,
+          before,
+          after,
+          muchLater,
+          exit,
+          timersLeft: vi.getTimerCount(),
+        }).toStrictEqual({
+          called: 1,
+          before: 0,
+          after: 1,
+          muchLater: 1,
+          exit: 0,
+          timersLeft: 0,
+        });
+      } finally {
+        held.release();
+        vi.useRealTimers();
+      }
+    });
+
+    it(`[対照] ${command.name}: 口がすぐ閉じた時は、待っている事を言わず、時計も残さない`, async () => {
+      const world = freshWorld();
+      const held = holdStop(world);
+      held.release();
+      putRecord(world, tunnelRecord(world, EARLIER_PID));
+      useFakeClock();
+      try {
+        const exit = await command.run();
+        const timersLeft = vi.getTimerCount();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect({
+          called: held.called(),
+          exit,
+          timersLeft,
+          waiting: world.countLine(WAITING_LINE),
+        }).toStrictEqual({ called: 1, exit: 0, timersLeft: 0, waiting: 0 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  for (const command of [
+    { name: 'stop --json', action: 'stop', expired: false, run: () => runRemoteStop({ json: true }) },
+    {
+      name: '期限切れの status --json',
+      action: 'status',
+      expired: true,
+      run: () => runRemoteStatus({ json: true }),
+    },
+  ]) {
+    it(`[対照] ${command.name}: 口が 3 秒で閉じなくても、出力の全部が JSON 1 つのまま`, async () => {
+      const world = freshWorld();
+      const held = holdStop(world);
+      putRecord(
+        world,
+        tunnelRecord(world, EARLIER_PID, command.expired ? { expiresAt: Date.now() - 1_000 } : {})
+      );
+      useFakeClock();
+      try {
+        const running = command.run();
+        await turns(6);
+        const called = held.called();
+        await vi.advanceTimersByTimeAsync(33_000);
+        const printedWhileWaiting = world.prints.length;
+        held.release();
+        const exit = await running;
+        // The whole output, not its last print: a caller pipes all of it into a parser.
+        const answer = JSON.parse(world.prints.join('\n')) as { action?: unknown };
+        expect({
+          called,
+          printedWhileWaiting,
+          exit,
+          prints: world.prints.length,
+          action: answer.action,
+          timersLeft: vi.getTimerCount(),
+        }).toStrictEqual({
+          called: 1,
+          printedWhileWaiting: 0,
+          exit: 0,
+          prints: 1,
+          action: command.action,
+          timersLeft: 0,
+        });
+      } finally {
+        held.release();
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  // --- a session that was still being opened ---------------------------------------
+
+  for (const door of DOORS) {
+    it(`[先に赤] ${DOOR_LABEL[door]}: 途中の記録の remote stop は、閉じたとだけ言い、サーバーが動いているとは言わない`, async () => {
+      const world = freshWorld();
+      openRecorded(world, door, { opening: true });
+      const end = world.end(await settle(() => runRemoteStop({})));
+      expect({
+        exit: end.exit,
+        doorOpen: end.doorOpen,
+        record: end.record,
+        said: end.said,
+      }).toStrictEqual({
+        exit: 0,
+        doorOpen: false,
+        record: '無し',
+        said: [`Closed the ${PROVIDER_ID[door]} session.`],
+      });
+    });
+  }
+
+  it('[先に赤] 途中の記録の期限切れの status は、閉じたとだけ言い、サーバーが動いているとは言わない', async () => {
+    const world = freshWorld();
+    openRecorded(world, 'cloudflare', { opening: true, expiresAt: Date.now() - 1_000 });
+    const end = world.end(await settle(() => runRemoteStatus({})));
+    expect({
+      exit: end.exit,
+      doorOpen: end.doorOpen,
+      record: end.record,
+      closed: world.countLine('The remote session expired and its provider was closed.'),
+      stillRunning: world.countContaining('The server is still running.'),
+    }).toStrictEqual({ exit: 0, doorOpen: false, record: '無し', closed: 1, stillRunning: 0 });
+  });
+
+  it('[先に赤] 途中の記録の pair は、status と同じ案内を出し、もう一度の remote を勧めない', async () => {
+    const world = freshWorld();
+    openRecorded(world, 'tailscale', { opening: true });
+    putKey(world);
+    const exit = await settle(() => runRemotePair({}));
+    expect({ exit, said: world.said() }).toStrictEqual({
+      exit: 2,
+      said: [NOT_OPENED_LINE, OPENING_LINE],
+    });
+  });
+
+  it('[先に赤] 途中の記録の pair --json も、hint に status と同じ案内を入れる', async () => {
+    const world = freshWorld();
+    openRecorded(world, 'tailscale', { opening: true });
+    putKey(world);
+    const exit = await settle(() => runRemotePair({ json: true }));
+    expect({ exit, answer: JSON.parse(world.prints.join('\n')) as unknown }).toStrictEqual({
+      exit: 2,
+      answer: {
+        action: 'pair',
+        pairingUrl: null,
+        pairing: { state: 'unavailable' },
+        error: NOT_OPENED_LINE,
+        hint: OPENING_LINE,
+      },
+    });
+  });
+
+  // --- `remote stop` that could not close -------------------------------------------
+
+  for (const door of DOORS) {
+    it(`[先に赤] ${DOOR_LABEL[door]}: remote stop で閉じられない時は、調べる物と、消してよい記録の道も知らせて 4`, async () => {
+      const world = freshWorld();
+      if (door === 'cloudflare') {
+        openCloudflare(world, { exits: false }).alive = true;
+        putRecord(world, tunnelRecord(world, TUNNEL_PID));
+      } else {
+        // An upstream that cannot be read as ours or as somebody else's.
+        openTailscale(world, { '/': `127.0.0.1:${PORT}` });
+        putRecord(world, serveRecord(world));
+      }
+      const end = world.end(await settle(() => runRemoteStop({})));
+      expect({
+        exit: end.exit,
+        record: end.record,
+        // The Provider's own warning comes first and is not what this row is about.
+        warnings: end.said.length - 3,
+        said: end.said.slice(-3),
+      }).toStrictEqual({
+        exit: 4,
+        record: '完成',
+        warnings: 1,
+        said: [
+          `Failed to close the ${PROVIDER_ID[door]} session.`,
+          KEPT_LINE,
+          wayOutLine(world, door),
+        ],
+      });
+    });
+  }
+
+  it('[先に赤] remote stop で閉じられず、その間に別の記録に替わった時は、その記録を消せとは言わずに 4', async () => {
+    const world = freshWorld();
+    const door = openCloudflare(world, { exits: false });
+    door.alive = true;
+    putRecord(world, tunnelRecord(world, TUNNEL_PID));
+    let otherText = '替わらなかった';
+    door.onSignal = () => {
+      otherText = putRecord(world, tunnelRecord(world, OTHER_PID));
+    };
+    const end = world.end(await settle(() => runRemoteStop({})));
+    expect({
+      exit: end.exit,
+      warnings: end.said.length - 2,
+      said: end.said.slice(-2),
+      saidKept: world.countContaining('The state file was kept'),
+      saidDelete: world.countContaining('delete'),
+      text: world.recordText(),
+    }).toStrictEqual({
+      exit: 4,
+      warnings: 1,
+      said: [
+        'Failed to close the cloudflare-quick session.',
+        'It is no longer recorded, so "commandmate remote stop" cannot close it. ' +
+          `Check process ${TUNNEL_PID} before starting a server without authentication.`,
+      ],
+      saidKept: 0,
+      saidDelete: 0,
+      text: otherText,
+    });
+  });
+
+  // --- `remote` that could not close its own session ----------------------------------
+
+  /** A Provider that says what it opened, then answers or fails as told. */
+  function openTalkingProvider(
+    world: World,
+    options: { startFailure?: string; stop: RemoteProvider['stop'] }
+  ): void {
+    const handle: RemoteHandle = {
+      provider: 'cloudflare-quick',
+      url: TUNNEL_URL,
+      owned: { pid: TUNNEL_PID, revert: null },
+      preexisting: null,
+    };
+    world.provider = {
+      id: 'cloudflare-quick',
+      detect: async () => ({ available: true, ready: true }),
+      start: async ({ onOwned }): Promise<RemoteHandle> => {
+        onOwned?.(handle);
+        if (options.startFailure !== undefined) throw new Error(options.startFailure);
+        return handle;
+      },
+      stop: async (given) => {
+        world.closes += 1;
+        return options.stop(given);
+      },
+    };
+  }
+
+  const closeFailures: Array<{ label: string; stop: RemoteProvider['stop']; shown: string }> = [
+    {
+      label: '警告つきで閉じられない',
+      stop: async () => ({ reverted: false, skipped: [], warnings: ['fake close warning'] }),
+      shown: '[WARN]   fake close warning',
+    },
+    {
+      label: '閉じる時に投げた',
+      stop: async () => {
+        throw new Error('fake close failure');
+      },
+      shown: '[ERROR] Failed to close the cloudflare-quick session: fake close failure',
+    },
+  ];
+  for (const failure of closeFailures) {
+    it(`[先に赤] 公開が返った後の中断で、${failure.label}時は、その理由を終わりの知らせの前に出す`, async () => {
+      const world = freshWorld();
+      world.plan = { at: 'URL の字', signal: 'SIGINT' };
+      openTalkingProvider(world, { stop: failure.stop });
+      const end = world.end(await runUp('cloudflare'));
+      expect({
+        exit: end.exit,
+        closes: end.closes,
+        record: end.record,
+        said: end.said,
+        shown: world.lines.filter((line) => line === failure.shown).length,
+        pressProblems: end.pressProblems,
+      }).toStrictEqual({
+        exit: 3,
+        closes: 1,
+        record: '完成',
+        said: [
+          'URL: <URL>',
+          'Cancelling: closing the remote session.',
+          stripMark(failure.shown),
+          unconfirmedLine('cloudflare'),
+        ],
+        shown: 1,
+        pressProblems: [],
+      });
+    });
+  }
+
+  it('[対照] 手がかりを渡した後に、閉じたかを言わずに失敗した Provider の口は、remote が 1 回で閉じる', async () => {
+    const world = freshWorld();
+    openTalkingProvider(world, {
+      startFailure: 'fake start failure',
+      stop: async () => {
+        world.note('口を閉じる');
+        return { reverted: true, skipped: [], warnings: [] };
+      },
+    });
+    expect(world.end(await runUp('cloudflare'))).toStrictEqual(
+      failedEnd({ said: ['Provider cloudflare-quick failed to start: fake start failure'] })
+    );
   });
 });
