@@ -3575,14 +3575,36 @@ Between starting the server and publishing it, `up` works like this:
 - **When it publishes**: it waits up to 5 minutes for the server to start listening. It publishes only once the server is listening, is alive, and has been verified to be the one it started
 - **When the server does not open**: if the server exits before listening, it prints the reason from the log and exits 3. If the server is still not listening after 5 minutes, it stops the server and exits 3. Nothing is published in either case
 - **Ctrl+C before publishing starts**: nothing is published, the server it started is stopped, and it exits 3. The cleanup takes up to about 16 seconds; pressing Ctrl+C again meanwhile does not interrupt it
+- **Ctrl+C after publishing starts**: if you press it after the outward door (the Cloudflare tunnel or the Tailscale Serve entry) has begun to open and before publishing is complete, `Cancelling: closing the remote session.` is printed. It tries to close the outward door first, then stops the server it started, and exits 3. The last line tells you what to do next
+  - If it says `The remote session was closed.`: it has confirmed that the door is closed. There is nothing to do
+  - If a line starts with `Could not confirm that the <provider> session is closed; it may still be reachable.`: it is not confirmed to be closed. If the line goes on with `Run "commandmate remote stop" before starting a server without authentication.`, close it with `commandmate remote stop` before you run `commandmate start` without authentication. If it goes on with `It is not recorded, so "commandmate remote stop" cannot close it.`, note the clue after `Check` on the same line and go to "What is not cleaned up" below. This line also appears when publishing failed rather than being cancelled
+  - SIGTERM and closing the terminal are cleaned up in the same way as Ctrl+C, both before and after publishing starts (if you closed the terminal you cannot see these lines, so check with step 1 of "What is not cleaned up")
+  - The outward door adds to the 16 seconds or so for the server. The wait for a tunnel is limited to about 10 seconds. With Tailscale, the limits of the individual commands can add up to more than a minute. Both figures are counted from the limits; they are not measured times
+  - Once the QR code (or the link, on a narrow terminal) is shown, publishing is complete. Ctrl+C after that does not close it; use `commandmate remote stop`
+- **When there is an earlier session**: if you run `commandmate remote` again while an earlier session is still recorded, it prints `Closing the earlier <provider> session before opening a new one.`, closes the earlier session, and then publishes a new one. If a server with authentication is still running (including one an earlier `remote` started), it stops with exit 2 before that and does not touch the earlier session. Run `commandmate stop` first
+  - If it says `The earlier <provider> session is no longer open.`: it goes on to publish the new session. With Cloudflare the earlier URL stops working and you get a new one. With Tailscale the URL keeps the same name, but a phone you paired earlier has to be paired again
+  - If a line starts with `Could not confirm that the earlier <provider> session is closed; it may still be reachable. Nothing new was published.`: the earlier session is not confirmed to be closed, so it published nothing and exited 3. If the line goes on with `Run "commandmate remote stop"`, try `commandmate remote stop`, and if that cannot close it go to "What is not cleaned up" below. If it goes on with `It is no longer recorded`, note the clue after `Check` on the same line and go to "What is not cleaned up"
+  - If a line starts with `Another "commandmate remote" recorded a session while the earlier one was being closed`: a session from another terminal was recorded, so it published nothing and exited 3. Check it with `commandmate remote status`
+  - If a line contains `its record could not be removed, so nothing new was published.`: the earlier session is no longer open, but its record could not be removed, so it exited 3. Delete the file named after `Delete` on the same line and run the command again
+  - If it also says `The CommandMate server that was running was stopped and has not been started again.`: the server that was running without authentication is still stopped. If you need it, start it again after you have confirmed that the earlier session is closed
+  - If publishing the new session fails after the earlier one was closed, the earlier one does not come back. Even when it could not close the earlier session, a QR code from that session that has not been used yet stops working
+  - Ctrl+C while the earlier session is being closed ends the command at once, without any cleanup. Until the session is confirmed to be closed its record is kept, so you can close it with `commandmate remote stop`
 - **If it stopped a server running without authentication in order to restart it**: cancelling or failing after that does not bring the earlier server back (you end up with nothing running). Start it again if you need it
-- **What is not cleaned up**: Ctrl+C after publishing has started does not clean up. If `Cancelling: nothing will be published.` is printed, you cancelled before publishing and `remote` does the cleanup. If the command ended without that line, check with the steps below. Once publishing has started, besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If the terminal is closed or the command receives SIGTERM, the server it started is left running even during the wait. **Do not run `commandmate start` without authentication while the outward door is still open** (on the same port, a server without authentication would be reachable from outside). Clean up in this order
-  1. Run `commandmate remote status` to see whether a session is recorded
-  2. If one is recorded, close it with `commandmate remote stop`. The record may be from an earlier run, so still check for leftovers with step 3
+- **What is not cleaned up**: if a line starting with `Could not confirm that` was printed, if `remote` was ended by `kill -9` or a power failure, or if an earlier version of the CLI was stopped while publishing, then besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If `Cancelling: nothing will be published.` was printed, you cancelled before publishing and `remote` does the cleanup. **Do not run `commandmate start` without authentication while the outward door is still open** (on the same port, a server without authentication would be reachable from outside). Clean up in this order
+  1. Run `commandmate remote status` to see whether a session is recorded. If it says `This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".`, the record is of a session that was still being opened. If no `commandmate remote` is running in another terminal, close it with step 2. A record file that exists but cannot be read looks the same as no record
+  2. If one is recorded, close it with `commandmate remote stop`. The record may be from an earlier run, so still check for leftovers with step 3. If it exits 4, go to "If `remote stop` keeps exiting 4" below step 4
   3. If none is recorded, `commandmate remote stop` cleans up nothing. Check the provider you used
      - **Cloudflare**: look up the number in `~/.commandmate/cloudflared.pid` with `ps -ww -p <number> -o command=`. Only if it is still `cloudflared` and its `--pidfile` points at this file, stop that one process and nothing else. If it is a different process, the number is stale: do not stop it. The tunnel can still be open when the file is missing or the number is stale, so check with `ps -axww -o pid=,command=` whether a `cloudflared` with the same `--pidfile` is running
      - **Tailscale**: first check with `tailscale serve status` whether the path `/` on port 443 points at your own server (`http://127.0.0.1:<port>`). `<port>` is normally the server's port. With `--auth remote-only` it is a separate free port, the number shown on screen as `Remote listener: 127.0.0.1:<port>`. If you cannot tell the number, for example because the screen is gone, do not remove the entry on a guess. Stopping the server in step 4 also stops what listens on that port. Only if it matches, run exactly this: `tailscale serve --https=443 --set-path / --yes off`. If it points anywhere else it is not yours, so do not remove it. Leaving out `--set-path /` removes every other entry on the same port as well
   4. Check the server with `commandmate status` and stop it with `commandmate stop`. If `~/.commandmate/remote-pairing.json` is still there, you may delete it after stopping the server (the next `commandmate remote` also deletes it)
+
+  If the steps above do not clean it up, do the following for your case.
+
+  - **If `remote stop` keeps exiting 4**: take the number in the warning on screen (`pid <number>`), or the Serve key (`<hostname>:443/`), and check for yourself, in the way step 3 describes, whether the door is still open. If it is open and it is yours, close it as in step 3 and run `commandmate remote stop` again. If it still exits 4, then **only after you know that the door is closed**, delete the record file at the path shown on screen (for example `~/.commandmate/remote.json`; the location depends on how CommandMate was installed). `remote stop` does not show the path of the record. If you stop the server with `commandmate stop` and run `commandmate remote` again and the earlier session cannot be closed, the clue (the number, or the Serve key and where it points) and the path are shown in the line `If that keeps failing, check <clue> yourself. Only after you know that the session is closed, delete <path of the record>.` (if it can be closed this time, a new session is published right away)
+  - **If the screen says `It is not recorded` or `It is no longer recorded`**: `remote stop` cannot close it. The only clue is after `Check` on the same line (`process <number>`, or `<key> -> <where it points>` for Serve). Note it down, and close the door only after you have confirmed, in the way step 3 describes, that it is yours
+  - **If the record cannot be read because of its permissions**: `commandmate remote` publishes nothing, prints the reason and the path of the record after `Failed to record the remote session:`, and exits 3. Fix the permissions of that file and start again from step 1, or confirm with step 3 that the door is closed and then delete that file
+  - **If the contents of the record are broken or of an unknown version**: `commandmate remote` does not count it as an earlier session and goes on to publish a new one. If the earlier door is still open, publishing with `--auth remote-only` **can make the server reachable from outside without authentication** (Issue #5021). Check with step 3 first that no door is left open
+
 - **If you restarted the server from another terminal**: the cleanup tries not to stop a server started from another terminal during the wait (in rare cases, such as right after you restarted it, it may still be stopped)
 
 #### Options
@@ -3605,9 +3627,9 @@ Between starting the server and publishing it, `up` works like this:
 |:----:|------|---------|
 | 0 | SUCCESS | Published, reported, or stopped successfully (including a `stop` that found nothing recorded to clean up) |
 | 1 | DEPENDENCY_ERROR | No provider is usable / the provider named by `--provider` is unusable on this machine |
-| 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved |
-| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) / cancelled with Ctrl+C after it began starting the server and before publishing started |
-| 4 | STOP_FAILED | The provider session could not be closed (the state file is kept, so you can retry) |
+| 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved / `pair` has no pairing to show (including when the only record is of a session that was still being opened) |
+| 3 | START_FAILED | The server or the provider failed to start / cancelled after it began starting the server and before publishing was complete (Ctrl+C, SIGTERM, or closing the terminal) / nothing was published because an earlier session could not be closed or be confirmed as closed / the session could not be recorded. It tries to close anything already opened, and says so on screen when it cannot confirm that it is closed |
+| 4 | STOP_FAILED | The provider session could not be closed, or could not be confirmed as closed (the state file is kept, so you can retry) |
 | 99 | UNEXPECTED_ERROR | Unexpected error |
 
 `remote` adds no new exit codes. The values mean the same as in [Exit Codes](#exit-codes).
@@ -3694,6 +3716,15 @@ Provider:        (none - no remote session recorded)
 Server:          stopped
 ```
 
+For a session that was still being opened when it was recorded, the `URL:` line and the closing hint line (shown while the session has not expired) look like this. To close it, see "What is not cleaned up" above.
+
+```
+URL:             (not published yet)
+This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".
+```
+
+Only then does `.remote` in `--json` also carry `opening: true`. `.remote.url` is `null` if the URL is not known yet (with Tailscale it is known before publishing, so even this record has the URL). A session that was published gets no extra field.
+
 **Neither the pairing code nor the session token ever appears in this output.** The URL does, because it is not a secret.
 
 > `status` reports what was recorded, not what is still alive: it does not probe the provider. If the URL stops answering while `status` still shows the session as valid, see the known issue above.
@@ -3706,9 +3737,12 @@ The authentication expiry is counted from when the server starts, while the expi
 
 #### remote stop does not guess
 
-- If the state file (`~/.commandmate/remote.json`, mode 0600) cannot be read, `remote stop` **does not guess which provider to tear down**. It says it does not know what to clean up and exits 0. Some providers — Tailscale Serve above all — hold configuration of yours that cannot be restored once deleted
+- If the state file (`~/.commandmate/remote.json`, mode 0600) cannot be read, `remote stop` **does not guess which provider to tear down**. As when there is no record, it prints `No remote session is recorded, so there is nothing to clean up.` and exits 0. Some providers — Tailscale Serve above all — hold configuration of yours that cannot be restored once deleted
 - CommandMate reverts **only what it created**. Anything the provider reports as having existed before this session is listed under `Left alone (existed before this session):` and is **reported, not removed**
-- If it cannot finish closing, it exits 4 (STOP_FAILED) and keeps the state file, so `commandmate remote stop` can be retried
+- Before closing, it checks that the session is **still its own**. For a tunnel it checks that the process with the recorded number carries its own `--pidfile`; for Serve it checks that the entry points where the record says. It closes only what matches. If it is something else by now, it leaves it alone, treats the session as already closed and exits 0. If it cannot tell, it leaves it alone and exits 4. A `/` that you pointed at the same port (`http://127.0.0.1:<port>`) yourself cannot be told apart from the recorded one, so it may be removed
+- For a tunnel, it waits for the process to end after sending SIGTERM (the wait is limited to about 10 seconds)
+- If another `commandmate remote` replaced the record while it was closing, it does not delete that record
+- If it cannot finish closing, or cannot confirm that the session is closed, it exits 4 (STOP_FAILED) and keeps the state file, so `commandmate remote stop` can be retried. If it keeps exiting 4, see "What is not cleaned up" above
 - On success the **CommandMate server is still running**
 
 > **With Tailscale, tear down through `commandmate remote stop`.** After a successful `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve` with only the port and the word "off" and no path. That untargeted form removes **every** handler on that port — including your own — with exit status 0 and no warning. `remote stop` always passes the specific path it created. When nothing is recorded and `remote stop` does nothing, remove the entry with the steps under "What is not cleaned up" above.
@@ -3896,9 +3930,9 @@ commandmate ls --token your-token
 | 0 | SUCCESS | Completed successfully |
 | 1 | DEPENDENCY_ERROR | Server not running / no usable remote provider (`remote`) / `ask --headless`: agy failed, the lock could not be read, or agy's group could not be stopped ([Headless ask](#headless-ask---headless-issue-4698)) |
 | 2 | CONFIG_ERROR | Validation error (invalid agent, duration, etc.) |
-| 3 | START_FAILED | Failed to start or verify the server (`start` / `update` / `remote`) |
+| 3 | START_FAILED | Failed to start or verify the server (`start` / `update` / `remote`) / cancelled before publishing was complete, an earlier session could not be closed, or the session could not be recorded (`remote`) |
 | 3 | NOT_IN_SESSION | Run from outside an agent session (`whoami` / `peers`); unrelated to START_FAILED |
-| 4 | STOP_FAILED | Failed to stop the server (`stop` / `update`) / the provider session could not be closed (`remote stop`) |
+| 4 | STOP_FAILED | Failed to stop the server (`stop` / `update`) / the provider session could not be closed, or could not be confirmed as closed (`remote stop`) |
 | 5 | UPDATE_FAILED | Update failed (`update`: registry query / `npm install -g` / version verification) |
 | 10 | PROMPT_DETECTED | Prompt detected during wait |
 | 11 | UPSTREAM_FAULT | An upstream API fault was on the screen when the turn ended (`wait --fail-on-upstream-fault`; `ask` always). stderr / `--json` carry `id=...`; `id=context-limit` means the conversation is over the model's context limit — kill the instance (`commandmate instances <wt> kill <instance>`) and send again in a fresh session; `id=model-capacity` means the selected model is at capacity and will not answer — send to another instance or model (#3936) |
