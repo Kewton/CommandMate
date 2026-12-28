@@ -4427,6 +4427,7 @@ Update available: yes
   - 公開を閉じた後にサーバーを停止できなければ、`Failed to stop the server. Update aborted (the remote session is already closed).` と出して exit 4 で終わります。
   - 新しい版を入れた後の起動し直しで断られた時は、`Update failed:` の後に理由を出して exit 99 で終わります。サーバーは止まっていて、新しい版は入っています。公開を片付けてから起動してください。
   - 公開を閉じた後に更新が失敗しても、公開は戻りません。
+  - この確かめが入る前の版から上げる最初の 1 回は、前の版の CLI が更新を動かすので、サーバーを止める前の確かめがありません。公開中なら、先に `commandmate remote stop` を実行してください。
 - **認証・IP制限・自己署名証明書の環境**: 再起動後の応答確認が「サーバー応答の確認のみ」に緩和され、警告付きで成功（exit 0）します。厳密に確認するには `CM_AUTH_TOKEN` を設定して実行してください。
 - **EACCES（権限エラー）**: `sudo` で再実行しないでください。[CLIセットアップガイドの権限エラー（EACCES）](./cli-setup-guide.md#権限エラーeacces) の手順で npm のグローバルディレクトリ権限を修正します。
 - **失敗時のロールバック**: 更新前のバージョンに戻すコマンドが表示されます（`npm install -g commandmate@<更新前のバージョン>`）。
@@ -4480,24 +4481,24 @@ commandmate remote status --json                # 機械可読出力
   - `the earlier <Provider> session on port <ポート> could not be confirmed closed; it may still be reachable.` と出た時: 閉じたと確かめられていません。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
   - `another "commandmate remote" recorded a session on port <ポート> while the earlier one was being closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
   - `the earlier <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してから、もう一度起動してください
-  - `port <ポート> may still be published by <Provider> (recorded in <記録の道>).` と出た時: 別の入れ方の CLI（グローバルに入れた物と、checkout の物）が公開した記録です。ここからは閉じません。次の行の `from the installation that opened it` の後のかっこの中が、その置き場です。`~/.commandmate` ならグローバルに入れた CLI で、ほかの場所ならそのディレクトリで、その checkout の CLI で `commandmate remote stop` を実行してください
+  - `port <ポート> may still be published by <Provider> (recorded in <記録の道>).` と出た時: 別の入れ方の CLI（グローバルに入れた物と、checkout の物）が公開した記録です。ここからは閉じません。次の行の `from the installation that opened it` の後のかっこの中が、その置き場です。`~/.commandmate` ならグローバルに入れた CLI で、ほかの場所なら、そのディレクトリで、その checkout の CLI を使って `node bin/commandmate.js remote stop` を実行してください（`commandmate` と打つと、グローバルに入れた CLI が動きます）。その入れ方の CLI をもう消した時は、下の「片付かない場合」の手順 3 で口が残っていないと確かめた後にだけ、`recorded in` の後に出た記録のファイルを消してください
   - `port <ポート> may still be published by <Provider>, and something is already listening on 127.0.0.1:<ポート>, so the session was not closed.` と出た時: 公開の先で何かが動いているので、公開には触っていません。先にそのポートのサーバを止めるか、別のポートで起動してください
   - `the remote session record cannot be read (<道>).` か `a marker of a remote session record cannot be read (<道>).` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。消すファイルは、かっこの中の物です
   - `the list of remote session records cannot be read (<道>).` と出た時: かっこの中のディレクトリの権限を直してください
   - `commandmate remote --auth remote-only` が起動するサーバも、この PC で使う側のポートは認証なしなので、同じに確かめます。断る時は、`Refusing to start without authentication:` の所だけが `Refusing to start: port <ポート> would accept requests without authentication, and` に替わります。その前の `Failed to start daemon:` は、`--daemon` の時と同じに付きます。公開せず exit 3 で終わります。片付けた後は、画面の案内のとおり `commandmate remote` をもう一度実行してください
-  - CLI を通さない起動（`npm start`・PM2・systemd）では、サーバが自分で確かめます。公開は閉じません。同じポートを向いた公開が残っているか、記録を読めなければ、待ち受けを開かずに終了コード 78 で終わります。行の読み方は上と同じです。確かめる事自体に失敗した時も、`The startup stopped before opening the port: could not check for an open remote session:` と出して 78 で終わります
+  - CLI を通さない起動（`npm start`・PM2・systemd）では、サーバが自分で確かめます。公開は閉じません。同じポートを向いた公開が残っているか、記録を読めなければ、待ち受けを開かずに終了コード 78 で終わります。行の読み方は上と同じです。同じ入れ方の CLI が公開した記録の時は、`If that keeps failing, see "remote" in the CLI operations guide.` とも出ます。ログに残るので、口を見つける手がかり（プロセスの番号や Serve の向き先）は出しません。手がかりは、`commandmate remote stop` で閉じられなかった時の画面で見てください（下の「片付かない場合」）。確かめる事自体に失敗した時も、`The startup stopped before opening the port: could not check for an open remote session:` と出して 78 で終わります
 - **公開を残したまま、サーバを止める時（Issue #5021）**: `commandmate stop` は、先に公開を閉じ、次にサーバを止めます。公開を閉じたと確かめられなくても、サーバは止めにいきます。その時は exit 4 で終わります。サーバが動いていなかった時も、残った公開を閉じます。`commandmate stop --issue <番号>` が公開を閉じるのは、公開の向くポートがその worktree サーバのポートと同じで、メインサーバがそのポートで動いていない時だけです
   - `The server was stopped, but the <Provider> session could not be confirmed closed; it may still be reachable.` と出た時（止めたサーバが無ければ `The <Provider> session could not be confirmed closed; it may still be reachable.`）: 認証なしで起動する前に、公開を片付けてください。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
   - `Another "commandmate remote" recorded a session while the server was being stopped; it was not closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
   - `The <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してください
   - `The remote session record cannot be read (<道>), so it could not be confirmed that no session is open.` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。`--issue` を付けた時は、終わりが `so no session was closed.` の知らせだけで、終了コードは変わりません
   - 公開を閉じる分だけ、終わるまでの時間が延びます。スマホの画面が開いたままだと、Tunnel が通信の終わりを待つので、30 秒ほどかかる事があります（待ちの上限から数えた値で、測っていません。上限は下の「remote stop は推測で片付けない」を見てください）。その間に Ctrl+C を押すと、サーバは止まらず、記録も残ります。もう一度 `commandmate stop` を実行してください
-- **公開を残したまま、端末で `commandmate update` を実行する時（Issue #5021）**: 起動し直すサーバが認証なしで、公開が同じポートを向いていれば、サーバを止める前に公開を閉じます。進めない時は、サーバを止めず、新しい版も入れずに exit 4 で終わります。行は `Cannot update: the restarted server would accept requests without authentication on port <ポート>, and` で始まり、続きの読み方は `commandmate start` の時と同じです
+- **公開を残したまま、端末で `commandmate update` を実行する時（Issue #5021）**: 起動し直すサーバが認証なしで、公開が同じポートを向いていれば、サーバを止める前に公開を閉じます。進めない時は、サーバを止めず、新しい版も入れずに exit 4 で終わります。行は `Cannot update: the restarted server would accept requests without authentication on port <ポート>, and` で始まり、続きの読み方は `commandmate start` の時と同じです。ただし、次にする事には、`--auth` を付けた起動でなく、`commandmate update` をもう一度実行する、と出ます（公開の先で何かが動いている時の、次にする事は同じです）。`commandmate remote --auth remote-only` の公開は、サーバのポートでなく別の空きポートを向いていて、この確かめに当たらないので、`update` では閉じません。先に `commandmate remote stop` を実行してください
 - **上の確かめが届かない時・断り続ける時（Issue #5021）**
   - **見つけられない公開**: 次の公開は見つけられないので、同じポートなら認証なしのまま起動します。先に自分で閉じてください
     - この確かめが入る前の版の CLI で、checkout から公開した物（グローバルに入れた CLI からは見えません）
     - 公開したまま、その checkout のディレクトリを消した物
-    - HOME が違う利用者で公開した物（`sudo` での起動や、別の利用者の PM2・systemd からは見えません）
+    - HOME が違う利用者で公開した物（`sudo` での起動や、別の利用者の PM2・systemd からは見えません。HOME を空にして起動した時も同じです）
     - 記録が残っていない物（下の「片付かない場合」の手順 3）
   - **断り続ける時**: HOME の下の `.commandmate` を読めない利用者で起動すると、公開した事が無くても、認証なしの起動は断られます。Tailscale で公開した記録は、Tailscale が切れている間や、公開した時と名前が違う間は閉じたと確かめられないので、期限が切れていても断り続けます（直し方は下の「Tailscale の警告に」で始まる項目）
   - checkout から公開すると、`~/.commandmate/remote-records/` に小さなファイルが 1 つ残ります。ほかの入れ方の CLI が、記録の場所を見つけるための物です。消す必要はありません
