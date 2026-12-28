@@ -187,11 +187,17 @@ function managerOf(receiver: ts.Expression): string | null {
   return /manager$/i.test(last) ? last : null;
 }
 
-/** Whether npm is told to start a server. Its other commands start none. */
+/**
+ * Whether npm is told to start a server. Its other commands start none. A script
+ * whose name is not written out may be one that does.
+ */
 function startsThroughNpm(args: ts.Expression | undefined): boolean {
   if (args === undefined || !ts.isArrayLiteralExpression(args)) return false;
   const words = args.elements.map((word) => (ts.isStringLiteralLike(word) ? word.text : null));
-  return words.some((word, at) => word === 'start' || (word === 'run' && words[at + 1] === 'dev'));
+  return words.some((word, at) => {
+    if (word === 'start') return true;
+    return word === 'run' && (words[at + 1] === 'dev' || words[at + 1] === null);
+  });
 }
 
 function entryOf(call: ts.CallExpression, name: string): string | null {
@@ -207,9 +213,8 @@ function entryOf(call: ts.CallExpression, name: string): string | null {
   if (name !== 'spawn' && name !== 'spawnSync') return null;
   const [command, args] = call.arguments;
   const npm = command !== undefined && ts.isStringLiteralLike(command) && command.text === 'npm';
-  if (name === 'spawnSync') return npm && startsThroughNpm(args) ? "spawnSync('npm')" : null;
-  if (npm) return "spawn('npm')";
-  return call.arguments.some((argument) => argument.getText().includes('server.js')) ? 'spawn server.js' : null;
+  if (npm) return name === 'spawn' || startsThroughNpm(args) ? `${name}('npm')` : null;
+  return call.arguments.some((argument) => argument.getText().includes('server.js')) ? `${name} server.js` : null;
 }
 
 /** Every call in the text. Comments and strings are not calls. */
@@ -411,12 +416,21 @@ describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', ()
         "  spawnSync('npm', ['run', 'start'], { stdio: 'inherit' });",
         "  spawnSync('npm', ['view', 'commandmate', 'version']);",
         '}',
+        "function runDev(): void { spawnSync('npm', ['run', 'dev']); }",
+        "function bareStart(): void { spawnSync('npm', ['start']); }",
+        "function runVariable(): void { spawnSync('npm', ['run', npmScript]); }",
+        "function serverFile(): void { spawnSync(process.execPath, ['dist/server/server.js']); }",
+        "function runLint(): void { spawnSync('npm', ['run', 'lint:sh']); }",
       ].join('\n')
     );
     expect(collected.entries).toStrictEqual([
       'src/cli/commands/added.ts:addedCommand: DaemonManager.stop',
       'src/cli/commands/added.ts:addedCommand: create().start',
       "src/cli/commands/added.ts:addedCommand: spawnSync('npm')",
+      "src/cli/commands/added.ts:runDev: spawnSync('npm')",
+      "src/cli/commands/added.ts:bareStart: spawnSync('npm')",
+      "src/cli/commands/added.ts:runVariable: spawnSync('npm')",
+      'src/cli/commands/added.ts:serverFile: spawnSync server.js',
     ]);
   });
 });
