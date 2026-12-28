@@ -203,7 +203,7 @@ describe('公開の途中の記録と、記録の置き換え（Issue #5020）',
     ['rename', 'rename'],
     ['書き', 'write'],
   ] as const) {
-    it(`[先に赤] 置き換えの途中で${label}が失敗しても、前の記録が元の字のまま読め、一時ファイルが残らない`, () => {
+    it(`置き換えの途中で${label}が失敗しても、前の記録が元の字のまま読め、一時ファイルが残らない`, () => {
       writeRemoteState(validState(), target);
       const before = readFileSync(target, 'utf8');
 
@@ -241,7 +241,7 @@ describe('公開の途中の記録と、記録の置き換え（Issue #5020）',
     });
   });
 
-  it('[先に赤] 閉じる物の在る途中の記録だけを、空の URL のまま受ける', () => {
+  it('閉じる物の在る途中の記録だけを、空の URL のまま受ける', () => {
     const verdicts = {
       '番号が在る': openingRecord(),
       '戻すキーが在る': openingRecord({
@@ -271,7 +271,7 @@ describe('公開の途中の記録と、記録の置き換え（Issue #5020）',
     });
   });
 
-  it('[先に赤] 途中の印は、無いか true の時だけ受ける', () => {
+  it('途中の印は、無いか true の時だけ受ける', () => {
     const url = 'https://random-words.trycloudflare.com';
     const withMark = (opening: unknown): Record<string, unknown> => ({ ...validState(), url, opening });
     expect({
@@ -283,7 +283,7 @@ describe('公開の途中の記録と、記録の置き換え（Issue #5020）',
     }).toStrictEqual({ 無い: true, true: true, false: false, 字: false, null: false });
   });
 
-  it('[先に赤] 途中の記録を書いて読み直すと、同じ中身で、印も残る', () => {
+  it('途中の記録を書いて読み直すと、同じ中身で、印も残る', () => {
     const record: unknown = openingRecord();
     const attempt = tryWrite(record as RemoteState);
     const read: unknown = readRemoteState(target);

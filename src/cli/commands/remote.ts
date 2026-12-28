@@ -63,8 +63,13 @@ import { closeReadline, confirm, isInteractive } from '../utils/prompt';
 import { formatQrForTerminal } from '../utils/qr-terminal';
 import {
   REMOTE_STATE_SCHEMA_VERSION,
+  completeRemoteState,
+  isRemoteStateOnDisk,
+  openRemoteState,
+  parseRemoteState,
   readRemoteState,
-  removeRemoteState,
+  removeOwnRemoteState,
+  restoreRemoteState,
   writeRemoteState,
   type RemoteAuthScope,
   type RemoteState,
@@ -83,6 +88,7 @@ import {
   type RemoteProviderId,
   type StopOutcome,
 } from '../../lib/remote';
+import { ProviderStartError } from '../../lib/remote/types';
 import { generateToken, hashToken, parseDuration } from '../../lib/security/auth';
 import {
   consumePairingHandoff,
@@ -672,6 +678,25 @@ interface OpenedSession {
   openedAt: number;
 }
 
+/** What the Provider said it was about to open, and what was recorded of it. */
+interface OwnedSession {
+  /** Null until the Provider says so; some never do. */
+  handle: RemoteHandle | null;
+  /** The opening record, or null when none was written. */
+  opening: RemoteState | null;
+  /** Exact contents of the record that the opening one replaced. */
+  earlier: Buffer | null;
+  /** Why the opening record could not be written. */
+  recordFailure: string | null;
+}
+
+/** What closing one session came to. */
+interface CloseResult {
+  ok: boolean;
+  outcome?: StopOutcome;
+  error?: string;
+}
+
 /**
  * Run the `up` flow: choose a Provider, start the server, verify it, publish it
  * and show the pairing link (§5.3).
@@ -1009,34 +1034,13 @@ async function publishSession(
   // only the listener that always authenticates, and the port the user's own
   // browser and CLI dial is never published.
   cancel.dispose();
-  let handle: RemoteHandle;
-  try {
-    handle = await provider.start({
-      port: remoteIngressPort ?? endpoint.port,
-      signal: new AbortController().signal,
-    });
-  } catch (error) {
-    logger.error(`Provider ${provider.id} failed to start: ${getErrorMessage(error)}`);
-    logSecurityEvent({
-      timestamp: new Date().toISOString(),
-      command: 'remote',
-      action: 'failure',
-      details: `up: provider start failed (${provider.id})`,
-    });
-    return ExitCode.START_FAILED;
-  }
-  logger.success(`URL: ${handle.url}`);
 
-  // Record the handle. Without it `remote stop` has no receipt, and §6.3-4
-  // forbids guessing - so a session that cannot be recorded is rolled back
-  // rather than left running with no way to prove what it created.
-  const now = Date.now();
-  const state: RemoteState = {
+  const recordOf = (handle: RemoteHandle, at: number): RemoteState => ({
     schemaVersion: REMOTE_STATE_SCHEMA_VERSION,
     provider: handle.provider,
     url: handle.url,
-    startedAt: new Date(now).toISOString(),
-    expiresAt: now + plan.expiresMs,
+    startedAt: new Date(at).toISOString(),
+    expiresAt: at + plan.expiresMs,
     pairing: { filePath: pairing.filePath, expiresAt: pairing.expiresAt },
     handle,
     server: {
@@ -1045,17 +1049,158 @@ async function publishSession(
       remoteIngressPort: remoteIngressPort ?? null,
     },
     authScope: plan.authScope,
+  });
+
+  // Issue #5020: recorded before the session can outlive this process, not once
+  // it is published. A kill in between would otherwise leave it reachable with
+  // nothing `remote stop` could act on.
+  const owned: OwnedSession = { handle: null, opening: null, earlier: null, recordFailure: null };
+  const onOwned = (handle: RemoteHandle): void => {
+    owned.handle = handle;
+    const opening: RemoteState = { ...recordOf(handle, Date.now()), opening: true };
+    try {
+      owned.earlier = openRemoteState(opening);
+    } catch (error) {
+      owned.recordFailure = getErrorMessage(error);
+      // Thrown on so that the Provider closes, or never opens, what it has.
+      throw error;
+    }
+    owned.opening = opening;
   };
 
+  let handle: RemoteHandle;
   try {
-    writeRemoteState(state);
+    handle = await provider.start({
+      port: remoteIngressPort ?? endpoint.port,
+      signal: new AbortController().signal,
+      onOwned,
+    });
   } catch (error) {
-    logger.error(`Failed to record the remote session: ${getErrorMessage(error)}`);
-    await closeRemoteSession(state);
+    if (owned.recordFailure !== null) {
+      logger.error(`Failed to record the remote session: ${owned.recordFailure}`);
+    } else {
+      logger.error(`Provider ${provider.id} failed to start: ${getErrorMessage(error)}`);
+      logSecurityEvent({
+        timestamp: new Date().toISOString(),
+        command: 'remote',
+        action: 'failure',
+        details: `up: provider start failed (${provider.id})`,
+      });
+    }
+    if (owned.handle !== null) {
+      // A ProviderStartError means the Provider has already tried to close it.
+      const closed =
+        error instanceof ProviderStartError
+          ? error.closed
+          : await closeUnpublishedSession(owned.handle, launch);
+      settleOwnRecord(owned, owned.handle, closed);
+    }
     return ExitCode.START_FAILED;
   }
+  logger.success(`URL: ${handle.url}`);
 
-  return { state, pairingCode: pairing.code, serverUrl: launch.started?.url, openedAt: now };
+  // Record the handle. Without it `remote stop` has no receipt, and §6.3-4
+  // forbids guessing - so a session that cannot be recorded is rolled back
+  // rather than left running with no way to prove what it created.
+  const now = Date.now();
+  const state = recordOf(handle, now);
+  let changedByAnother = false;
+  try {
+    if (owned.opening === null) {
+      writeRemoteState(state);
+    } else {
+      changedByAnother = !completeRemoteState(owned.opening, state);
+    }
+    if (!changedByAnother) {
+      return { state, pairingCode: pairing.code, serverUrl: launch.started?.url, openedAt: now };
+    }
+  } catch (error) {
+    logger.error(`Failed to record the remote session: ${getErrorMessage(error)}`);
+  }
+
+  const closed = await closeUnpublishedSession(handle, launch);
+  settleOwnRecord(owned, handle, closed);
+  if (closed && changedByAnother) {
+    logger.error(
+      'The session record was changed by another command, so this session was closed.'
+    );
+  }
+  return ExitCode.START_FAILED;
+}
+
+/**
+ * Close a session this invocation opened and is not going to publish.
+ *
+ * @param handle - What the Provider opened
+ * @param launch - What this invocation put in place
+ * @returns true only when the Provider saw that it is closed
+ */
+async function closeUnpublishedSession(
+  handle: RemoteHandle,
+  launch: RemoteLaunch
+): Promise<boolean> {
+  consumePairingHandoff(launch.pairingFilePath);
+  const { ok } = await stopThroughProvider(handle);
+  return ok;
+}
+
+/**
+ * Bring the record in line with what became of a session that failed to open.
+ *
+ * The opening record goes only when the session is known to be closed, and the
+ * one it replaced comes back: that one may name a session that is still
+ * reachable. Otherwise the opening record stays, because it is what `remote
+ * stop` needs, and the user is told (Issue #5020).
+ *
+ * @param owned - What was recorded
+ * @param handle - What was opened
+ * @param closed - Whether it is known to be closed
+ */
+function settleOwnRecord(owned: OwnedSession, handle: RemoteHandle, closed: boolean): void {
+  const { opening, earlier } = owned;
+
+  if (!closed) {
+    const recorded = opening !== null && isRemoteStateOnDisk(opening);
+    logger.error(
+      `Could not confirm that the ${handle.provider} session is closed; it may still be reachable. ` +
+        (recorded
+          ? 'Run "commandmate remote stop" before starting a server without authentication.'
+          : 'It is not recorded, so "commandmate remote stop" cannot close it. ' +
+            `Check ${describeClue(handle)} before starting a server without authentication.`)
+    );
+    return;
+  }
+
+  // Never written, so whatever is on disk is not this session's.
+  if (opening === null) return;
+  if (earlier === null) {
+    removeOwnRemoteState(opening);
+    return;
+  }
+  try {
+    restoreRemoteState(opening, earlier);
+  } catch (error) {
+    const lost = parseRemoteState(earlier.toString('utf8'));
+    const whose =
+      lost === null
+        ? 'the earlier session'
+        : `the earlier ${lost.provider} session (${describeClue(lost.handle)})`;
+    logger.error(`Could not put back the record of ${whose}: ${getErrorMessage(error)}`);
+  }
+}
+
+/**
+ * What a person needs to find a session that no record leads to.
+ *
+ * @param handle - The session
+ * @returns The process or the configuration entries behind it
+ */
+function describeClue(handle: RemoteHandle): string {
+  const clues = Object.entries(handle.owned.revert ?? {}).map(
+    ([key, upstream]) => `${key} -> ${upstream}`
+  );
+  if (handle.owned.pid !== null) clues.unshift(`process ${handle.owned.pid}`);
+  return clues.length > 0 ? clues.join(', ') : `the ${handle.provider} session`;
 }
 
 /**
@@ -1284,27 +1429,41 @@ export function formatPairingExpiryLine(expiresAt: number, now: number = Date.no
  * recorded `RemoteHandle` and nothing else, so it can only undo what
  * CommandMate created; anything the handle also found already in place comes
  * back in `skipped` and is reported rather than removed. The state file is kept
- * when the revert did not complete, so a second `remote stop` can retry.
+ * when the revert did not complete, so a second `remote stop` can retry, and
+ * when another command recorded its own session meanwhile (Issue #5020).
  *
  * @param state - The recorded session
  * @returns Whether the Provider reverted cleanly, plus what it reported
  */
-async function closeRemoteSession(
-  state: RemoteState
-): Promise<{ ok: boolean; outcome?: StopOutcome; error?: string }> {
+async function closeRemoteSession(state: RemoteState): Promise<CloseResult> {
   // The plaintext token goes first, whatever happens to the Provider (§7.4).
   consumePairingHandoff(state.pairing.filePath);
 
-  const provider = createRemoteProviders().find((entry) => entry.id === state.provider);
+  const closed = await stopThroughProvider(state.handle, state.provider);
+  if (closed.ok) {
+    removeOwnRemoteState(state);
+  }
+  return closed;
+}
+
+/**
+ * Hand one handle to the Provider that created it.
+ *
+ * @param handle - What to close
+ * @param providerId - Which Provider, when a record names it separately
+ * @returns Whether the Provider reverted cleanly, plus what it reported
+ */
+async function stopThroughProvider(
+  handle: RemoteHandle,
+  providerId: RemoteProviderId = handle.provider
+): Promise<CloseResult> {
+  const provider = createRemoteProviders().find((entry) => entry.id === providerId);
   if (provider === undefined) {
-    return { ok: false, error: `Unknown provider in the state file: ${state.provider}` };
+    return { ok: false, error: `Unknown provider in the state file: ${providerId}` };
   }
 
   try {
-    const outcome = await provider.stop(state.handle);
-    if (outcome.reverted) {
-      removeRemoteState();
-    }
+    const outcome = await provider.stop(handle);
     return { ok: outcome.reverted, outcome };
   } catch (error) {
     return { ok: false, error: getErrorMessage(error) };
@@ -1362,7 +1521,7 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
   );
 
   const expired = now > state.expiresAt;
-  let closed: { ok: boolean; outcome?: StopOutcome; error?: string } | null = null;
+  let closed: CloseResult | null = null;
   if (expired) {
     closed = await closeRemoteSession(state);
   }
@@ -1377,9 +1536,11 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
             // Issue #2489: what `--auth` this session ran with. A record written
             // before #2489 has no such field and was, by construction, `all`.
             authScope: state.authScope ?? DEFAULT_REMOTE_AUTH_SCOPE,
+            // Issue #5020: only on a session that was still being opened.
+            ...(state.opening ? { opening: true } : {}),
             // The URL is public information; the pairing code and the token are
             // not, and neither appears here or anywhere else in `status` (§5.4).
-            url: state.url,
+            url: state.url === '' ? null : state.url,
             startedAt: state.startedAt,
             expiresAt: new Date(state.expiresAt).toISOString(),
             expired,
@@ -1401,7 +1562,7 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
     );
   } else {
     logger.info(`Provider:        ${state.provider}`);
-    logger.info(`URL:             ${state.url}`);
+    logger.info(`URL:             ${state.opening ? '(not published yet)' : state.url}`);
     logger.info(`Auth scope:      ${describeAuthScope(state)}`);
     logger.info(
       `Remote expires:  ${new Date(state.expiresAt).toISOString()} (${formatRemaining(state.expiresAt - now)})`
@@ -1409,7 +1570,7 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
     logger.info(`Pairing:         ${pairing}`);
     logger.info(`Server:          ${describeServer(server)}`);
     if (!expired) {
-      logger.info(describePairingNextStep(pairing));
+      logger.info(state.opening ? OPENING_SESSION_HINT : describePairingNextStep(pairing));
     }
   }
 
@@ -1449,6 +1610,14 @@ function describePairingNextStep(pairing: PairingState): string {
   }
   return PAIRING_RESTART_HINT;
 }
+
+/**
+ * Shown for a session that was still being opened (Issue #5020). It does not say
+ * that opening failed: a `remote` in another terminal may still be waiting.
+ */
+const OPENING_SESSION_HINT =
+  'This session was still being opened when it was recorded. If no "commandmate remote" is running, ' +
+  'close it with "commandmate remote stop".';
 
 /** What to do when no unused pairing code is left (Issue #3127). */
 const PAIRING_RESTART_HINT =
@@ -1515,6 +1684,13 @@ export async function runRemotePair(options: RemoteOptions): Promise<ExitCode> {
 
   if (state === null) {
     return refuse(null, 'No remote session is recorded, so there is no pairing to show.');
+  }
+  // Issue #5020: even when its URL is already known, nothing was published yet.
+  if (state.opening) {
+    return refuse(
+      'unavailable',
+      'The remote session was not fully opened, so there is no pairing to show.'
+    );
   }
   if (now > state.expiresAt) {
     return refuse(null, 'The remote session has expired.');
