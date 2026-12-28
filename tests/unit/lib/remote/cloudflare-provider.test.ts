@@ -141,15 +141,18 @@ interface FakeCloudflared {
   writeStderr: (text: string) => void;
 }
 
+type ExitListener = (code: number | null, signal: NodeJS.Signals | null) => void;
+
 function fakeCloudflared(options: { pid?: number | undefined } = {}): FakeCloudflared {
-  const exitListeners: ((code: number | null, signal: NodeJS.Signals | null) => void)[] = [];
+  const exitListeners: ExitListener[] = [];
   const killed: NodeJS.Signals[] = [];
   let unrefs = 0;
 
   const child: QuickTunnelProcess = {
     pid: 'pid' in options ? options.pid : 4242,
-    once(_event: 'exit', listener) {
-      exitListeners.push(listener);
+    once(event: 'exit' | 'error', listener: ExitListener | ((error: Error) => void)) {
+      // This fake never errors, so only the `exit` listeners are kept.
+      if (event === 'exit') exitListeners.push(listener as ExitListener);
       return child;
     },
     kill(signal: NodeJS.Signals = 'SIGTERM') {
@@ -211,8 +214,20 @@ afterAll(() => {
   rmSync(TEST_STATE_DIR, { recursive: true, force: true });
 });
 
+/**
+ * Never the shipped inspector: the made-up PIDs in this file would otherwise be
+ * looked up among this machine's real processes. The first look finds our own
+ * tunnel, and every later one finds it gone.
+ */
 function testDeps(overrides: Partial<CloudflareProviderDeps> = {}): Partial<CloudflareProviderDeps> {
+  let looks = 0;
   return {
+    inspectTunnel: () => {
+      looks += 1;
+      return looks === 1 ? 'ours' : 'gone';
+    },
+    // Short, because most fakes here never report an exit.
+    exitWait: { limitMs: 20, pollMs: 1 },
     findFreePort: async () => 45678,
     fetchHostname: async () => null,
     resolveStateDir: () => TEST_STATE_DIR,
@@ -994,9 +1009,10 @@ describe('stop() (design §6.3, §6.4)', () => {
   });
 
   it('really does signal a real process, detached, in its own group', async () => {
-    // Everything above goes through the `kill` seam. This one uses the shipped
-    // Provider and a live child, so "the default is wired to process.kill" is
-    // measured rather than assumed.
+    // Everything above goes through the `kill` seam. This one leaves `kill` at
+    // its default and uses a live child, so "the default is wired to
+    // process.kill" is measured rather than assumed. Only the look at the PID is
+    // replaced, because this child is not started with our pidfile.
     //
     // Spawned `detached` because Issue #2146 made the real child detached, and
     // detaching moves a process into its own group. `stop()` signals a POSITIVE
@@ -1007,13 +1023,20 @@ describe('stop() (design §6.3, §6.4)', () => {
       stdio: 'ignore',
     });
     child.unref();
+    let exited = false;
     const exitSignal = new Promise<NodeJS.Signals | null>((resolve) => {
-      child.once('exit', (_code, signal) => resolve(signal));
+      child.once('exit', (_code, signal) => {
+        exited = true;
+        resolve(signal);
+      });
     });
     await new Promise<void>((resolve) => child.once('spawn', resolve));
     expect(child.pid).toBeGreaterThan(0);
 
-    const outcome = await cloudflareProvider.stop({
+    const provider = createCloudflareProvider({
+      inspectTunnel: () => (exited ? 'gone' : 'ours'),
+    });
+    const outcome = await provider.stop({
       provider: 'cloudflare-quick',
       url: `https://${MEASURED_HOSTNAME}`,
       owned: { pid: child.pid ?? -1, revert: null },
@@ -1194,7 +1217,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
 
   // --- start() ---------------------------------------------------------------
 
-  it('[先に赤] 番号を得たら、URL を問い合わせる前に、空の URL の手がかりを 1 回だけ渡す', async () => {
+  it('番号を得たら、URL を問い合わせる前に、空の URL の手がかりを 1 回だけ渡す', async () => {
     const tunnel = scene({ exits: true, urlFromQuery: 3 });
     const outcome = await tunnel.run();
     expect({ outcome, owned: tunnel.owned }).toStrictEqual({
@@ -1203,7 +1226,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] URL を待つ間の中断は、SIGTERM を 1 回送り、子の終わりを見てから投げる', async () => {
+  it('URL を待つ間の中断は、SIGTERM を 1 回送り、子の終わりを見てから投げる', async () => {
     const tunnel = scene({ exits: true, abortAt: 'first-query', urlFromQuery: 50 });
     const outcome = await tunnel.run();
     expect({ outcome, events: tunnel.events }).toStrictEqual({
@@ -1215,7 +1238,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] URL が出ないまま時間が過ぎた時も、子の終わりを見てから、元の文で投げる', async () => {
+  it('URL が出ないまま時間が過ぎた時も、子の終わりを見てから、元の文で投げる', async () => {
     const tunnel = scene({ exits: true, urlWaitMs: 20 });
     const outcome = await tunnel.run();
     expect({ outcome, events: tunnel.events }).toStrictEqual({
@@ -1224,7 +1247,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] SIGTERM の後も子が終わらない時は、もう 1 回送らず、閉じていないと言って投げる', async () => {
+  it('SIGTERM の後も子が終わらない時は、もう 1 回送らず、閉じていないと言って投げる', async () => {
     const tunnel = scene({ exits: false, abortAt: 'first-query', urlFromQuery: 50 });
     const outcome = await tunnel.run();
     expect({ outcome, events: tunnel.events }).toStrictEqual({
@@ -1236,7 +1259,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] 空き口を探す間に中断された時は、起こさず、ふつうの誤りで投げる', async () => {
+  it('空き口を探す間に中断された時は、起こさず、ふつうの誤りで投げる', async () => {
     const tunnel = scene({ exits: true, abortAt: 'free-port', urlFromQuery: 1 });
     const outcome = await tunnel.run();
     expect({
@@ -1251,7 +1274,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     { exits: true, label: '子を閉じてから', events: ['起こす', 'SIGTERM', '子の終わり'] },
     { exits: false, label: '子が終わらなければ閉じていないと言って', events: ['起こす', 'SIGTERM'] },
   ]) {
-    it(`[先に赤] 手がかりを受ける側が投げた時は、URL を問い合わせず、${row.label}、その文で投げる`, async () => {
+    it(`手がかりを受ける側が投げた時は、URL を問い合わせず、${row.label}、その文で投げる`, async () => {
       const tunnel = scene({ exits: row.exits, urlFromQuery: 1 });
       const outcome = await tunnel.run({ ownedThrows: 'fake record failure' });
       expect({ outcome, events: tunnel.events, queries: tunnel.queries() }).toStrictEqual({
@@ -1285,7 +1308,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     return { child, heard };
   }
 
-  it('[先に赤] 起こせなかった子が後から error を出しても、今の文で投げ、捕まらない例外にならない', async () => {
+  it('起こせなかった子が後から error を出しても、今の文で投げ、捕まらない例外にならない', async () => {
     let erring: ReturnType<typeof erringChild> | undefined;
     const provider = createCloudflareProvider(
       deps5020({
@@ -1306,7 +1329,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] 起こせた子が公開の後に error を出しても、捕まらない例外にならない', async () => {
+  it('起こせた子が公開の後に error を出しても、捕まらない例外にならない', async () => {
     let erring: ReturnType<typeof erringChild> | undefined;
     const provider = createCloudflareProvider(
       deps5020({
@@ -1365,7 +1388,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     ['other', '別のプロセス'],
     ['gone', 'もう居ない番号'],
   ] as const) {
-    it(`[先に赤] stop: ${label}には信号を送らず、済みとして何も言わない`, async () => {
+    it(`stop: ${label}には信号を送らず、済みとして何も言わない`, async () => {
       expect(await stopWith([verdict])).toStrictEqual({
         signals: [],
         reverted: true,
@@ -1377,7 +1400,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   }
 
-  it('[先に赤] stop: 見分けられない番号には信号を送らず、番号を入れた警告 1 つで済みにしない', async () => {
+  it('stop: 見分けられない番号には信号を送らず、番号を入れた警告 1 つで済みにしない', async () => {
     const { inspections: _inspections, ...seen } = await stopWith(['unknown']);
     expect(seen).toStrictEqual({
       signals: [],
@@ -1388,7 +1411,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   });
 
-  it('[先に赤] stop: 自分の子には SIGTERM を 1 回送り、居なくなるまで待つ', async () => {
+  it('stop: 自分の子には SIGTERM を 1 回送り、居なくなるまで待つ', async () => {
     expect(await stopWith(['ours', 'ours', 'unknown', 'gone'])).toStrictEqual({
       signals: [[FAKE_PID, 'SIGTERM']],
       reverted: true,
@@ -1400,7 +1423,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   });
 
   for (const after of ['ours', 'unknown'] as const) {
-    it(`[先に赤] stop: 信号の後も ${after} のままなら、上限で済みにしない`, async () => {
+    it(`stop: 信号の後も ${after} のままなら、上限で済みにしない`, async () => {
       const seen = await stopWith(['ours', after]);
       expect({
         signals: seen.signals,
@@ -1410,7 +1433,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     });
   }
 
-  it('[先に赤] stop: 信号を送れない時は、待たずに警告 1 つで済みにしない', async () => {
+  it('stop: 信号を送れない時は、待たずに警告 1 つで済みにしない', async () => {
     const seen = await stopWith(['ours'], () => {
       throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
     });
@@ -1480,7 +1503,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   const REAL_ROW_TIMEOUT_MS = 60_000;
 
   it(
-    '[先に赤] 既定の見方: 自分の子の引数だけで見分け、命令の名は問わない',
+    '既定の見方: 自分の子の引数だけで見分け、命令の名は問わない',
     async () => {
       const elsewhere = join(TEST_STATE_DIR, 'elsewhere', 'cloudflared.pid');
       const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
@@ -1515,7 +1538,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   );
 
   it.skipIf(process.platform === 'linux')(
-    '[先に赤] 既定の見方: ps が見つからない PATH では、居ないとも自分の物とも言わない',
+    '既定の見方: ps が見つからない PATH では、居ないとも自分の物とも言わない',
     async () => {
       const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
       const emptyDir = mkdtempSync(join(TEST_STATE_DIR, 'no-ps-'));
@@ -1533,7 +1556,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     REAL_ROW_TIMEOUT_MS,
   );
 
-  it('[先に赤] Linux の状態の字: Z と X だけを終わったと読み、名の中の字に惑わされない', () => {
+  it('Linux の状態の字: Z と X だけを終わったと読み、名の中の字に惑わされない', () => {
     const read = (cloudflareModule as unknown as Record<string, unknown>).isExitedProcState;
     const verdictOf = (stat: string): unknown =>
       typeof read === 'function'
@@ -1557,6 +1580,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
           signals.push([target, signal]);
           if (own !== null && target === own) process.kill(own, signal);
         },
+        inspectTunnel: cloudflareModule.inspectCloudflareTunnel,
         exitWait: { limitMs: 10_000, pollMs: 10 },
       }),
     );
@@ -1565,7 +1589,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   }
 
   it(
-    '[先に赤] stop: 番号 1 と、道の違う cloudflared には信号を送らず、済みにしない',
+    'stop: 番号 1 と、道の違う cloudflared には信号を送らず、済みにしない',
     async () => {
       const otherPath = await startSleeper('cloudflared.cjs', [
         '--pidfile',
@@ -1581,7 +1605,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   );
 
   it(
-    '[先に赤] stop: script の包みで動く自分の子へ SIGTERM を 1 回送り、終わってから返る',
+    'stop: script の包みで動く自分の子へ SIGTERM を 1 回送り、終わってから返る',
     async () => {
       const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
       const seen = await stopShipped(wrapped.pid, wrapped.pid);

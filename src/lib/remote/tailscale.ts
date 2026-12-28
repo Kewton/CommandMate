@@ -60,6 +60,13 @@
  * protects the user's entries from `stop()`, not from `start()`. So `start()`
  * reads the snapshot first and refuses when its target key is already taken.
  *
+ * ## What is checked before a handler is removed (Issue #5020)
+ *
+ * The key alone does not make a handler ours: the user may have pointed the
+ * same path somewhere else since. So every removal is preceded by a read, and
+ * only a handler whose upstream is the one we installed is touched. Whether it
+ * is gone is then read back rather than taken from the exit status.
+ *
  * Deliberately absent: `reset()` / `cleanupAll()` (§6.3-1), and any command
  * that operates on "the current configuration" rather than on a handle.
  *
@@ -73,7 +80,9 @@ import {
 } from 'child_process';
 
 import {
+  letPendingSignalsLand,
   planStop,
+  ProviderStartError,
   type PreexistingSnapshot,
   type RemoteHandle,
   type RemoteProvider,
@@ -136,6 +145,22 @@ export const DETECT_TIMEOUT_MS = 5_000;
  */
 export const SERVE_TIMEOUT_MS = 30_000;
 
+/**
+ * How long after a timed-out `serve` the configuration is read once more.
+ *
+ * The client was stopped, not tailscaled, which may still apply the request a
+ * moment after a first read found nothing.
+ */
+export const SERVE_TIMEOUT_RECHECK_MS = 2_000;
+
+/**
+ * How often one read or removal is tried while closing.
+ *
+ * A second Ctrl+C reaches the `tailscale` child as well and ends it, which must
+ * not leave the handler behind.
+ */
+const CLOSE_ATTEMPTS = 3;
+
 /** `BackendState` from `tailscale status --json` when the node is usable. */
 export const BACKEND_STATE_RUNNING = 'Running';
 
@@ -186,6 +211,8 @@ export interface TailscaleProviderDeps {
   servePath: string;
   detectTimeoutMs: number;
   serveTimeoutMs: number;
+  /** See {@link SERVE_TIMEOUT_RECHECK_MS}. */
+  timeoutRecheckMs: number;
 }
 
 export const defaultTailscaleDeps: TailscaleProviderDeps = {
@@ -194,6 +221,7 @@ export const defaultTailscaleDeps: TailscaleProviderDeps = {
   servePath: SERVE_PATH,
   detectTimeoutMs: DETECT_TIMEOUT_MS,
   serveTimeoutMs: SERVE_TIMEOUT_MS,
+  timeoutRecheckMs: SERVE_TIMEOUT_RECHECK_MS,
 };
 
 /**
@@ -290,6 +318,73 @@ export function serveHandlerKeys(config: ServeConfig): string[] {
   return keys.sort();
 }
 
+/** The handler behind a key, or null when there is none. `proxy` is null when it names no upstream. */
+function findServeHandler(config: ServeConfig, key: string): { proxy: string | null } | null {
+  for (const [hostPort, entry] of Object.entries(config.Web ?? {})) {
+    const handlers = entry?.Handlers;
+    if (typeof handlers !== 'object' || handlers === null) continue;
+    for (const [path, handler] of Object.entries(handlers)) {
+      if (`${hostPort}${path}` !== key) continue;
+      const proxy = handler?.Proxy;
+      return { proxy: typeof proxy === 'string' && proxy.length > 0 ? proxy : null };
+    }
+  }
+  return null;
+}
+
+/** An upstream reduced to what decides whether two of them are the same. */
+interface UpstreamTarget {
+  host: string;
+  port: number;
+  /** `http` and the root path, which is the only shape CommandMate installs. */
+  isOurShape: boolean;
+}
+
+function parseUpstream(text: string | null): UpstreamTarget | null {
+  if (text === null) return null;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    // Not a URL. The caller treats that as "cannot tell", never as "not ours".
+    return null;
+  }
+
+  const host = url.hostname.toLowerCase();
+  if (host.length === 0) return null;
+
+  // The parser drops a port that is the scheme's default, so an empty one is
+  // only decidable for the schemes whose default is known.
+  const defaultPorts: Record<string, number | undefined> = { 'http:': 80, 'https:': 443 };
+  const port = url.port.length > 0 ? Number(url.port) : defaultPorts[url.protocol];
+  if (port === undefined) return null;
+
+  const path = `${url.pathname}${url.search}${url.hash}`;
+  return {
+    host: host === 'localhost' ? LOOPBACK_HOST : host,
+    port,
+    isOurShape: url.protocol === 'http:' && (path === '' || path === '/'),
+  };
+}
+
+type UpstreamMatch = 'same' | 'different' | 'unreadable';
+
+/**
+ * Whether a handler still points where CommandMate pointed it.
+ *
+ * Not a string comparison: tailscaled may write back the same upstream in
+ * another form, and reading our own handler as someone else's would drop the
+ * record of a session that is still open. The same address in a shape we never
+ * install is `unreadable`, since neither answer can be justified for it.
+ */
+function compareUpstreams(current: string | null, installed: string): UpstreamMatch {
+  const now = parseUpstream(current);
+  const ours = parseUpstream(installed);
+  if (now === null || ours === null) return 'unreadable';
+  if (now.host !== ours.host || now.port !== ours.port) return 'different';
+  return now.isOurShape && ours.isOurShape ? 'same' : 'unreadable';
+}
+
 /** Wraps a parsed config as the snapshot shape the shared skip rule reads. */
 export function snapshotServeConfig(config: ServeConfig): PreexistingSnapshot {
   return { keys: serveHandlerKeys(config), raw: config };
@@ -373,6 +468,41 @@ interface RunResult {
   ok: boolean;
   stdout: string;
   reason: string;
+  timedOut: boolean;
+}
+
+/** One read of the Serve configuration. `config` is null when it could not be read. */
+interface ServeRead {
+  config: ServeConfig | null;
+  reason: string;
+  timedOut: boolean;
+}
+
+/** What closing one handler came to. `detail` completes "<key>: ..." for a person. */
+interface HandlerClose {
+  /**
+   * `absent`: it was not there. `removed`: it was, and a read no longer finds
+   * it. `elsewhere`: the key now belongs to another upstream. `unconfirmed`:
+   * ours may still be there.
+   */
+  outcome: 'absent' | 'removed' | 'elsewhere' | 'unconfirmed';
+  detail: string;
+}
+
+/**
+ * Tries again after a failure, but not after a timeout: that one has already
+ * cost its whole budget, and tailscaled is likelier stuck than interrupted.
+ */
+function tryWhileClosing<T extends { timedOut: boolean }>(
+  attempt: () => T,
+  succeeded: (result: T) => boolean,
+): T {
+  let result = attempt();
+  for (let tried = 1; tried < CLOSE_ATTEMPTS; tried += 1) {
+    if (succeeded(result) || result.timedOut) break;
+    result = attempt();
+  }
+  return result;
 }
 
 function runTailscale(
@@ -386,7 +516,12 @@ function runTailscale(
     // `PreflightChecker.checkDependency()`.
     result = deps.spawnSync(TAILSCALE_BIN, args, { encoding: 'utf-8', timeout: timeoutMs });
   } catch (error) {
-    return { ok: false, stdout: '', reason: `tailscale ${args[0]} failed: ${messageOf(error)}` };
+    return {
+      ok: false,
+      stdout: '',
+      reason: `tailscale ${args[0]} failed: ${messageOf(error)}`,
+      timedOut: false,
+    };
   }
 
   if (result.error) {
@@ -395,7 +530,7 @@ function runTailscale(
       code === 'ENOENT'
         ? 'tailscale is not installed'
         : `tailscale ${args[0]} failed: ${messageOf(result.error)}`;
-    return { ok: false, stdout: result.stdout ?? '', reason };
+    return { ok: false, stdout: result.stdout ?? '', reason, timedOut: code === 'ETIMEDOUT' };
   }
 
   if (result.status !== 0) {
@@ -403,10 +538,11 @@ function runTailscale(
       ok: false,
       stdout: result.stdout ?? '',
       reason: `tailscale ${args[0]} exited with ${String(result.status)}${outputTail(result)}`,
+      timedOut: false,
     };
   }
 
-  return { ok: true, stdout: result.stdout ?? '', reason: '' };
+  return { ok: true, stdout: result.stdout ?? '', reason: '', timedOut: false };
 }
 
 /** What `tailscale status --json` says about this node being able to serve. */
@@ -481,14 +617,89 @@ export function createTailscaleProvider(
   const deps: TailscaleProviderDeps = { ...defaultTailscaleDeps, ...overrides };
 
   /** Reads the current Serve configuration. Side-effect free. */
-  function readServeConfig(): { config: ServeConfig | null; reason: string } {
+  function readServeConfig(): ServeRead {
     const run = runTailscale(deps, ['serve', 'status', '--json'], deps.detectTimeoutMs);
-    if (!run.ok) return { config: null, reason: run.reason };
+    if (!run.ok) return { config: null, reason: run.reason, timedOut: run.timedOut };
     const config = parseServeConfig(run.stdout);
     if (config === null) {
-      return { config: null, reason: 'could not parse tailscale serve status --json' };
+      return {
+        config: null,
+        reason: 'could not parse tailscale serve status --json',
+        timedOut: false,
+      };
     }
-    return { config, reason: '' };
+    return { config, reason: '', timedOut: false };
+  }
+
+  const readWhileClosing = (): ServeRead =>
+    tryWhileClosing(readServeConfig, (read) => read.config !== null);
+
+  /**
+   * Removes one handler if it is still the one CommandMate installed, and reads
+   * back whether it is gone.
+   */
+  function closeHandler(target: ParsedServeHandlerKey, key: string, upstream: string): HandlerClose {
+    const before = readWhileClosing();
+    if (before.config === null) {
+      return {
+        outcome: 'unconfirmed',
+        detail: `the serve configuration could not be read, so it was left alone (${before.reason})`,
+      };
+    }
+    const found = findServeHandler(before.config, key);
+    if (found === null) return { outcome: 'absent', detail: 'not served' };
+    const match = compareUpstreams(found.proxy, upstream);
+    if (match === 'different') return pointsElsewhere(found.proxy);
+    if (match === 'unreadable') {
+      return {
+        outcome: 'unconfirmed',
+        detail: `its upstream (${found.proxy ?? 'none named'}) could not be matched to ${upstream}, so it was left alone`,
+      };
+    }
+
+    const off = tryWhileClosing(
+      () => runTailscale(deps, buildServeOffArgs(target), deps.serveTimeoutMs),
+      (run) => run.ok,
+    );
+
+    // Read back whatever the command said: it can fail after the handler is
+    // gone, and exit 0 is not proof that it is.
+    const offProblem = off.ok ? '' : ` (${off.reason})`;
+    const after = readWhileClosing();
+    if (after.config === null) {
+      return {
+        outcome: 'unconfirmed',
+        detail: `could not check that it was removed: ${after.reason}${offProblem}`,
+      };
+    }
+    const left = findServeHandler(after.config, key);
+    if (left === null) return { outcome: 'removed', detail: 'removed' };
+    if (compareUpstreams(left.proxy, upstream) === 'different') return pointsElsewhere(left.proxy);
+    return { outcome: 'unconfirmed', detail: `could not be removed${offProblem}` };
+  }
+
+  function pointsElsewhere(proxy: string | null): HandlerClose {
+    return {
+      outcome: 'elsewhere',
+      detail: `it now points to ${proxy ?? 'another upstream'}, so it was left alone`,
+    };
+  }
+
+  /** Undoes a `serve` that did not end in a session. True only when a read shows nothing is left. */
+  async function closeAfterFailedServe(
+    target: ParsedServeHandlerKey,
+    key: string,
+    upstream: string,
+    serveTimedOut: boolean,
+  ): Promise<boolean> {
+    let close = closeHandler(target, key, upstream);
+    if (serveTimedOut && close.outcome === 'absent') {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, deps.timeoutRecheckMs);
+      });
+      close = closeHandler(target, key, upstream);
+    }
+    return close.outcome === 'absent' || close.outcome === 'removed';
   }
 
   return {
@@ -524,7 +735,7 @@ export function createTailscaleProvider(
       return { available: true, ...base, ready: true };
     },
 
-    async start({ port, signal }): Promise<RemoteHandle> {
+    async start({ port, signal, onOwned }): Promise<RemoteHandle> {
       assertUpstreamPort(port);
       if (signal.aborted) {
         throw new Error('tailscale-serve: aborted before anything was served');
@@ -570,52 +781,91 @@ export function createTailscaleProvider(
         );
       }
 
+      // The reads above were synchronous, so a press during them has not been
+      // heard yet. This is the last moment at which it costs nothing.
+      await letPendingSignalsLand();
       if (signal.aborted) {
         throw new Error('tailscale-serve: aborted before anything was served');
       }
 
+      const upstream = `http://${LOOPBACK_HOST}:${String(port)}`;
+      const handle: RemoteHandle = {
+        provider: 'tailscale-serve',
+        url: buildServeUrl(host, deps.servePort),
+        // `pid: null` because Serve is configuration held by tailscaled, not a
+        // child process: `--bg` returns immediately and leaves nothing of ours
+        // running. The revert entry is the upstream we installed; a removal
+        // compares it with what the key points to by then.
+        owned: { pid: null, revert: { [key]: upstream } },
+        preexisting,
+      };
+
+      try {
+        onOwned?.(handle);
+      } catch (error) {
+        // `serve` has not run, so there is nothing to close.
+        throw new ProviderStartError(messageOf(error), true);
+      }
+
+      // Nothing may be awaited between `onOwned` and this: `serve` creates
+      // state that survives this process, and it must not do so on the strength
+      // of a check that has gone stale.
       const args = buildServeArgs({
         servePort: deps.servePort,
         servePath: deps.servePath,
         upstreamPort: port,
       });
       const served = runTailscale(deps, args, deps.serveTimeoutMs);
-      if (!served.ok) throw new Error(`tailscale-serve: ${served.reason}`);
+      await letPendingSignalsLand();
 
-      const upstream = `http://${LOOPBACK_HOST}:${String(port)}`;
+      const target = { host, port: deps.servePort, path: deps.servePath };
+      const closeAndFail = async (message: string): Promise<never> => {
+        const closed = await closeAfterFailedServe(target, key, upstream, served.timedOut);
+        throw new ProviderStartError(message, closed);
+      };
 
-      // Verify against tailscaled rather than trusting exit 0. If the handler
-      // is not there, nothing was created, so there is nothing to undo and the
-      // failure can be reported without touching any configuration.
+      // A failure is no proof that nothing was created, and neither is a press:
+      // tailscaled may have taken the request before the client was stopped.
+      if (!served.ok) return closeAndFail(`tailscale-serve: ${served.reason}`);
+      if (signal.aborted) return closeAndFail('tailscale-serve: aborted while serving');
+
+      // Verify against tailscaled rather than trusting exit 0.
       const after = readServeConfig();
-      if (after.config === null || !serveHandlerKeys(after.config).includes(key)) {
-        throw new Error(
-          `tailscale-serve: ${key} was not created (checked with serve status --json${
-            after.config === null ? `; ${after.reason}` : ''
-          })`,
+      if (after.config === null) {
+        return closeAndFail(
+          `tailscale-serve: could not check whether ${key} is served (${after.reason})`,
+        );
+      }
+      const created = findServeHandler(after.config, key);
+      if (created === null) {
+        throw new ProviderStartError(
+          `tailscale-serve: ${key} was not created (checked with serve status --json)`,
+          true,
+        );
+      }
+      if (compareUpstreams(created.proxy, upstream) !== 'same') {
+        // Not recognisably ours, so it is neither published nor removed.
+        throw new ProviderStartError(
+          `tailscale-serve: ${key} points to ${created.proxy ?? 'no upstream'} instead of ${upstream}`,
+          false,
         );
       }
 
-      return {
-        provider: 'tailscale-serve',
-        url: buildServeUrl(host, deps.servePort),
-        // `pid: null` because Serve is configuration held by tailscaled, not a
-        // child process: `--bg` returns immediately and leaves nothing of ours
-        // running. The revert entry is the upstream we installed, kept so a
-        // human reading the state file can see what the key meant.
-        owned: { pid: null, revert: { [key]: upstream } },
-        preexisting,
-      };
+      return handle;
     },
 
     async stop(handle: RemoteHandle): Promise<StopOutcome> {
       // The shared §6.3-2 rule, used by both Providers so they cannot drift.
       const plan = planStop(handle);
       const warnings: string[] = [];
+      // Apart from `warnings`: a handler that now points elsewhere is worth
+      // saying, but nothing of ours is left behind it.
+      let reverted = true;
 
-      for (const key of Object.keys(plan.revert)) {
+      for (const [key, upstream] of Object.entries(plan.revert)) {
         const parsed = parseServeHandlerKey(key);
         if (parsed === null) {
+          reverted = false;
           // Refusing to act beats acting imprecisely: the less specific undo
           // command is exactly the one that wipes the whole port.
           warnings.push(
@@ -623,13 +873,15 @@ export function createTailscaleProvider(
           );
           continue;
         }
-        const off = runTailscale(deps, buildServeOffArgs(parsed), deps.serveTimeoutMs);
-        if (!off.ok) {
-          warnings.push(`tailscale-serve: could not remove ${key}: ${off.reason}`);
+        const close = closeHandler(parsed, key, upstream);
+        if (close.outcome === 'unconfirmed') reverted = false;
+        if (close.outcome === 'unconfirmed' || close.outcome === 'elsewhere') {
+          warnings.push(`tailscale-serve: ${key}: ${close.detail}`);
         }
       }
 
       if (handle.owned.pid !== null) {
+        reverted = false;
         // This Provider never records a pid, so a handle that has one was not
         // produced here. Signalling an unknown process is not a teardown step
         // this Provider is entitled to take.
@@ -638,23 +890,14 @@ export function createTailscaleProvider(
         );
       }
 
-      return { reverted: warnings.length === 0, skipped: plan.skipped, warnings };
+      return { reverted, skipped: plan.skipped, warnings };
     },
   };
 }
 
 /** Names the upstream currently behind a key, for a refusal message. */
 function describeExistingProxy(config: ServeConfig, key: string): string {
-  for (const [hostPort, entry] of Object.entries(config.Web ?? {})) {
-    const handlers = entry?.Handlers;
-    if (typeof handlers !== 'object' || handlers === null) continue;
-    for (const [path, handler] of Object.entries(handlers)) {
-      if (`${hostPort}${path}` !== key) continue;
-      const proxy = handler?.Proxy;
-      return typeof proxy === 'string' && proxy.length > 0 ? proxy : 'an existing handler';
-    }
-  }
-  return 'an existing handler';
+  return findServeHandler(config, key)?.proxy ?? 'an existing handler';
 }
 
 /**

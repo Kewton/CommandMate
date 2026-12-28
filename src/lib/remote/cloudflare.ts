@@ -18,6 +18,8 @@
  * 2. **`stop()` only signals the process this module started.** A Quick Tunnel
  *    writes no persistent Provider configuration, so `preexisting` is `null` and
  *    `owned.revert` is `null`; the whole teardown is one SIGTERM to `owned.pid`.
+ *    A PID can be reused after a crash or a reboot, so `stop()` first checks
+ *    that the process carries our own `--pidfile` argument (Issue #5020).
  *    Measured: the process is gone in about a second and the public URL then
  *    answers HTTP 530. There is no reason to reach for any command that acts on
  *    "every tunnel this machine knows about", and
@@ -75,7 +77,7 @@ import {
   type SpawnSyncOptionsWithStringEncoding,
   type SpawnSyncReturns,
 } from 'child_process';
-import { closeSync, fstatSync, mkdirSync, openSync, readSync } from 'fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from 'fs';
 import { createServer } from 'net';
 import { get as httpGet } from 'http';
 import { homedir } from 'os';
@@ -83,6 +85,7 @@ import { join } from 'path';
 
 import {
   planStop,
+  ProviderStartError,
   type RemoteHandle,
   type RemoteProvider,
   type ProviderDetection,
@@ -107,7 +110,10 @@ export const LOOPBACK_HOST = '127.0.0.1';
 /** Quick Tunnel hostnames live under this suffix, and nothing else does. */
 export const QUICK_TUNNEL_SUFFIX = 'trycloudflare.com';
 
-/** Written next to the rest of CommandMate's state, for humans and for `ps`. */
+/**
+ * Written next to the rest of CommandMate's state, for humans and for `ps`.
+ * The path in the argv is also how `inspectCloudflareTunnel()` knows our child.
+ */
 export const CLOUDFLARED_PIDFILE_NAME = 'cloudflared.pid';
 
 /**
@@ -144,6 +150,23 @@ export const DEFAULT_QUICK_TUNNEL_TIMING: QuickTunnelTiming = {
   pollIntervalMs: 250,
 };
 
+/** How long to wait for a cloudflared that was sent SIGTERM to be gone. */
+export interface TunnelExitWait {
+  limitMs: number;
+  /** Gap between looks at the PID when there is no child object to listen to. */
+  pollMs: number;
+}
+
+export const DEFAULT_TUNNEL_EXIT_WAIT: TunnelExitWait = { limitMs: 10_000, pollMs: 100 };
+
+/**
+ * Whose process a recorded PID is now.
+ *
+ * `unknown` is its own answer because the other three each permit something:
+ * signalling it (`ours`) or dropping the record (`other`, `gone`).
+ */
+export type TunnelVerdict = 'ours' | 'other' | 'gone' | 'unknown';
+
 /** Per-request budget for the loopback metrics call. */
 export const METRICS_REQUEST_TIMEOUT_MS = 1_000;
 
@@ -170,6 +193,7 @@ export interface QuickTunnelProcess {
     event: 'exit',
     listener: (code: number | null, signal: NodeJS.Signals | null) => void,
   ): unknown;
+  once(event: 'error', listener: (error: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
   /** Releases the parent's event-loop reference to this child. */
   unref(): unknown;
@@ -206,6 +230,9 @@ export interface CloudflareProviderDeps {
   /** Directory the pidfile goes in. */
   resolveStateDir: () => string;
   timing: QuickTunnelTiming;
+  /** Tells whether a recorded PID is still the tunnel started with `pidfile`. */
+  inspectTunnel: (pid: number, pidfile: string) => TunnelVerdict;
+  exitWait: TunnelExitWait;
 }
 
 /**
@@ -524,6 +551,154 @@ function stderrTail(stderr: string): string {
   return `; last output: ${lines.join(' | ').slice(0, 400)}`;
 }
 
+/**
+ * True when a `/proc/<pid>/stat` line describes a process that has ended.
+ *
+ * A zombie still answers signal 0, so without this a reaped-late child would
+ * look alive. The state follows the command name, which is in parentheses and
+ * may itself contain `)` and spaces; only the last `)` on the line ends it.
+ */
+export function isExitedProcState(stat: string): boolean {
+  const state = stat.slice(stat.lastIndexOf(')') + 1).trimStart().charAt(0);
+  return state === 'Z' || state === 'X';
+}
+
+const PIDFILE_FLAG = '--pidfile';
+
+/** What a process was started with, and whether that names our pidfile. */
+interface ProcessCommand {
+  text: string;
+  namesPidfile: boolean;
+}
+
+/** The arguments come NUL-separated here, so the path is compared as one argument. */
+function readProcCommand(pid: number, pidfile: string): ProcessCommand | null {
+  let raw: string;
+  try {
+    raw = readFileSync(`/proc/${String(pid)}/cmdline`, 'utf-8');
+  } catch {
+    // Unreadable is an answer of its own: the caller reports it as `unknown`.
+    return null;
+  }
+  const args = raw.split('\0');
+  const text = args.join(' ').trim();
+  if (text.length === 0) return null;
+  return {
+    text,
+    namesPidfile: args.some((arg, index) => arg === PIDFILE_FLAG && args[index + 1] === pidfile),
+  };
+}
+
+/**
+ * `ps` joins the arguments with spaces, so where the path ends has to be
+ * inferred: at the end of the line, or where another flag begins. Anything else
+ * could be a longer path that merely starts like ours.
+ */
+function readPsCommand(pid: number, pidfile: string): ProcessCommand | null {
+  const result = nodeSpawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+    encoding: 'utf-8',
+    timeout: DETECT_TIMEOUT_MS,
+    // Without a UTF-8 locale `ps` mangles non-ASCII characters in the path.
+    env: { ...process.env, LC_ALL: 'C.UTF-8' },
+  });
+  if (result.error || result.status !== 0) return null;
+  const text = result.stdout.trim();
+  if (text.length === 0) return null;
+
+  const wanted = ` ${PIDFILE_FLAG} ${pidfile}`;
+  let namesPidfile = false;
+  for (let at = text.indexOf(wanted); at !== -1; at = text.indexOf(wanted, at + 1)) {
+    const rest = text.slice(at + wanted.length);
+    if (rest.length === 0 || rest.startsWith(' -')) namesPidfile = true;
+  }
+  return { text, namesPidfile };
+}
+
+/**
+ * Decides whether `pid` is the cloudflared this machine's CommandMate started.
+ *
+ * The executable's name is not asked for: cloudflared installed behind a script
+ * shows up as `node ...` or `sh ...`. A command that mentions cloudflared or a
+ * pidfile without being ours is `unknown` rather than `other`, because dropping
+ * the record of a tunnel that is still open is the costlier mistake.
+ */
+export function inspectCloudflareTunnel(pid: number, pidfile: string): TunnelVerdict {
+  // 0 and negative numbers address process groups, and 1 is never ours.
+  if (!Number.isInteger(pid) || pid <= 1) return 'unknown';
+
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'gone';
+    // Any other refusal still means something is there; its command decides.
+  }
+
+  const onLinux = process.platform === 'linux';
+  if (onLinux) {
+    try {
+      if (isExitedProcState(readFileSync(`/proc/${String(pid)}/stat`, 'utf-8'))) return 'gone';
+    } catch {
+      // No state to read proves nothing either way; the command decides.
+    }
+  }
+
+  const command = onLinux ? readProcCommand(pid, pidfile) : readPsCommand(pid, pidfile);
+  if (command === null) return 'unknown';
+  if (command.namesPidfile) return 'ours';
+  const looksRelated = command.text.includes(CLOUDFLARED_BIN) || command.text.includes(PIDFILE_FLAG);
+  return looksRelated ? 'unknown' : 'other';
+}
+
+/**
+ * Sends SIGTERM to a child of this process and waits for its `exit`.
+ *
+ * Resolves false when the limit passes first. Never escalates: a child that
+ * ignores SIGTERM is reported, so that its record is kept.
+ */
+function endChild(child: QuickTunnelProcess, limitMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), limitMs);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+    child.kill('SIGTERM');
+  });
+}
+
+/** Closes the tunnel of a recorded PID. Returns why it is not known to be closed. */
+async function endRecordedTunnel(
+  deps: CloudflareProviderDeps,
+  pid: number,
+): Promise<string | null> {
+  const pidfile = join(deps.resolveStateDir(), CLOUDFLARED_PIDFILE_NAME);
+  const isOver = (verdict: TunnelVerdict): boolean => verdict === 'gone' || verdict === 'other';
+
+  const before = deps.inspectTunnel(pid, pidfile);
+  if (isOver(before)) return null;
+  if (before !== 'ours') {
+    return `cloudflare-quick: could not tell whether pid ${String(pid)} is the tunnel CommandMate started; it was not signalled`;
+  }
+
+  try {
+    deps.kill(pid, 'SIGTERM');
+  } catch (error) {
+    // Already gone. That is the goal state, so it is a success, not a warning —
+    // the same posture `stop.ts` takes toward a stale PID.
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return null;
+    return `cloudflare-quick: could not signal pid ${String(pid)}: ${messageOf(error)}`;
+  }
+
+  const deadline = Date.now() + deps.exitWait.limitMs;
+  while (!isOver(deps.inspectTunnel(pid, pidfile))) {
+    if (Date.now() >= deadline) {
+      return `cloudflare-quick: pid ${String(pid)} was sent SIGTERM but is not known to have exited`;
+    }
+    await sleep(deps.exitWait.pollMs);
+  }
+  return null;
+}
+
 export const defaultCloudflareDeps: CloudflareProviderDeps = {
   spawn: nodeSpawn,
   spawnSync: nodeSpawnSync,
@@ -534,6 +709,8 @@ export const defaultCloudflareDeps: CloudflareProviderDeps = {
   fetchHostname: (metricsPort) => fetchQuickTunnelHostname(metricsPort),
   resolveStateDir: resolveCloudflareStateDir,
   timing: DEFAULT_QUICK_TUNNEL_TIMING,
+  inspectTunnel: inspectCloudflareTunnel,
+  exitWait: DEFAULT_TUNNEL_EXIT_WAIT,
 };
 
 /**
@@ -599,21 +776,26 @@ export function createCloudflareProvider(
         : { available: true, version, ready: true };
     },
 
-    async start({ port, signal }): Promise<RemoteHandle> {
+    async start({ port, signal, onOwned }): Promise<RemoteHandle> {
       assertUpstreamPort(port);
-      if (signal.aborted) {
-        throw new Error('cloudflare-quick: aborted before cloudflared was started');
-      }
+      const refuseIfAborted = (): void => {
+        if (signal.aborted) {
+          throw new Error('cloudflare-quick: aborted before cloudflared was started');
+        }
+      };
+      refuseIfAborted();
 
       const metricsPort = await deps.findFreePort();
+      // Asked again because the wait above is long enough for a Ctrl+C.
+      refuseIfAborted();
       const stateDir = deps.resolveStateDir();
       const pidfile = join(stateDir, CLOUDFLARED_PIDFILE_NAME);
       try {
         mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       } catch {
-        // The pidfile is a convenience for humans and `ps`; `owned.pid` is what
-        // `stop()` actually uses. Not being able to create the directory is not
-        // a reason to refuse to go remote.
+        // The file itself is a convenience for humans; `stop()` uses `owned.pid`
+        // and the path as it appears in the argv. Not being able to create the
+        // directory is not a reason to refuse to go remote.
       }
 
       const args = buildQuickTunnelArgs({ port, metricsPort, pidfile });
@@ -638,6 +820,14 @@ export function createCloudflareProvider(
       child.once('exit', (code, exitSignal) => {
         state.exit = { code, signal: exitSignal };
       });
+      // An `error` nobody listens to is thrown and ends the CLI. What it means
+      // is already covered: a child that never started has no pid, and one that
+      // could not be signalled does not exit. Listened to again each time
+      // because a child can report more than one.
+      const ignoreChildError = (): void => {
+        child.once('error', ignoreChildError);
+      };
+      ignoreChildError();
 
       const pid = child.pid;
       if (pid === undefined) {
@@ -645,35 +835,42 @@ export function createCloudflareProvider(
         throw new Error('cloudflare-quick: cloudflared could not be started (no pid)');
       }
 
-      let url: string;
+      // `revert: null` is the honest answer, not a placeholder: a Quick Tunnel
+      // leaves nothing behind to undo. The process is the whole of it.
+      //
+      // No persistent Provider configuration exists, so there is nothing for
+      // §6.3-2 to protect. `planStop()` reads a null `preexisting` as "protects
+      // nothing", which is right here and wrong for Tailscale — which is why the
+      // two Providers answer it differently instead of sharing a default.
+      const handleFor = (url: string): RemoteHandle => ({
+        provider: 'cloudflare-quick',
+        url,
+        owned: { pid, revert: null },
+        preexisting: null,
+      });
+
+      const readStderr = (): string => stderrLog.read();
+
       try {
-        url = await waitForQuickTunnelUrl({
+        // Before the wait, not after it: from here on the child outlives this
+        // process, and the pid is the only way to find it again.
+        onOwned?.(handleFor(''));
+
+        const url = await waitForQuickTunnelUrl({
           metricsPort,
           signal,
           timing: deps.timing,
           fetchHostname: deps.fetchHostname,
-          readStderr: () => stderrLog.read(),
+          readStderr,
           readExit: () => state.exit,
         });
+        return handleFor(url);
       } catch (error) {
-        // Nothing usable came back, so the child is ours to clean up and no
-        // handle ever reaches the caller that could have done it for us.
-        child.kill('SIGTERM');
-        throw error;
+        // Nothing usable came back, so the child is ours to clean up. One that
+        // has already exited is not signalled: its pid may be someone else's.
+        const closed = state.exit !== null || (await endChild(child, deps.exitWait.limitMs));
+        throw new ProviderStartError(messageOf(error), closed);
       }
-
-      return {
-        provider: 'cloudflare-quick',
-        url,
-        // `revert: null` is the honest answer, not a placeholder: a Quick Tunnel
-        // leaves nothing behind to undo. The process is the whole of it.
-        owned: { pid, revert: null },
-        // No persistent Provider configuration exists, so there is nothing for
-        // §6.3-2 to protect. `planStop()` reads this as "protects nothing",
-        // which is right here and wrong for Tailscale — which is why the two
-        // Providers answer it differently instead of sharing a default.
-        preexisting: null,
-      };
     },
 
     async stop(handle: RemoteHandle): Promise<StopOutcome> {
@@ -691,20 +888,10 @@ export function createCloudflareProvider(
 
       const pid = handle.owned.pid;
       if (pid !== null) {
-        try {
-          // The entire teardown. Measured: cloudflared exits in about a second
-          // and the public URL immediately starts answering HTTP 530.
-          deps.kill(pid, 'SIGTERM');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-            // Already gone. That is the goal state, so it is a success, not a
-            // warning — the same posture `stop.ts` takes toward a stale PID.
-          } else {
-            warnings.push(
-              `cloudflare-quick: could not signal pid ${String(pid)}: ${messageOf(error)}`,
-            );
-          }
-        }
+        // The entire teardown. Measured: cloudflared exits in about a second
+        // and the public URL immediately starts answering HTTP 530.
+        const problem = await endRecordedTunnel(deps, pid);
+        if (problem !== null) warnings.push(problem);
       }
 
       return { reverted: warnings.length === 0, skipped: plan.skipped, warnings };

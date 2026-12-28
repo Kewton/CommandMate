@@ -598,9 +598,12 @@ describe('stop(): removes only what CommandMate created (§6.3-2, U-2)', () => {
 
     await provider.stop(handle);
 
-    const offCalls = h.calls.slice(before);
-    expect(offCalls).toHaveLength(1);
-    expect(offCalls[0].args).toEqual(['serve', '--https=443', '--set-path', '/', '--yes', 'off']);
+    // Everything `stop()` ran, in order: look, remove one path, look again.
+    expect(h.calls.slice(before).map((call) => call.args)).toEqual([
+      ['serve', 'status', '--json'],
+      ['serve', '--https=443', '--set-path', '/', '--yes', 'off'],
+      ['serve', 'status', '--json'],
+    ]);
     // The user's path must not appear anywhere in a command we ran.
     for (const argv of h.argvStrings()) {
       expect(argv).not.toContain('/u2-existing-user');
@@ -884,7 +887,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
 
   // --- start(): the handle comes first ------------------------------------------
 
-  it('[先に赤] start: serve を打つ前に、URL とキーの入った手がかりを 1 回だけ渡す', async () => {
+  it('start: serve を打つ前に、URL とキーの入った手がかりを 1 回だけ渡す', async () => {
     const node = serveNode();
     const owned: Array<{ handle: RemoteHandle; served: number }> = [];
     const end = await startOn(node, {
@@ -899,7 +902,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] start: 手がかりを受ける側が投げた時は、serve を打たずに、その文で投げる', async () => {
+  it('start: 手がかりを受ける側が投げた時は、serve を打たずに、その文で投げる', async () => {
     const node = serveNode(KEEP);
     const end = await startOn(node, {
       onOwned: () => {
@@ -913,7 +916,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] start: 設定を読む間に押された時は、手がかりを渡さず、serve を打たない', async () => {
+  it('start: 設定を読む間に押された時は、手がかりを渡さず、serve を打たない', async () => {
     const node = serveNode(KEEP);
     const controller = new AbortController();
     node.onRead = (read) => {
@@ -956,7 +959,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
       message: 'tailscale-serve: tailscale serve exited with 1: serve refused',
     },
   ]) {
-    it(`[先に赤] start: serve が${row.label}のに設定が入っていれば、自分の / だけを消し、元の文で投げる`, async () => {
+    it(`start: serve が${row.label}のに設定が入っていれば、自分の / だけを消し、元の文で投げる`, async () => {
       const node = serveNode(KEEP);
       node.onServe = (apply) => {
         apply();
@@ -971,7 +974,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   }
 
-  it('[先に赤] start: 時間切れの後、2 回目の読みで現れた設定も消す', async () => {
+  it('start: 時間切れの後、2 回目の読みで現れた設定も消す', async () => {
     const node = serveNode(KEEP);
     let applyLate = (): void => undefined;
     let readsAfterServe = 0;
@@ -1002,7 +1005,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] start: serve の後に設定を読めない時は、作られなかったと言わず、閉じていないと言う', async () => {
+  it('start: serve の後に設定を読めない時は、作られなかったと言わず、閉じていないと言う', async () => {
     const node = serveNode();
     node.onRead = () =>
       node.count(SERVE) > 0 ? reply({ status: 1, stderr: 'tailscaled did not answer' }) : null;
@@ -1015,7 +1018,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     }).toStrictEqual({ threw: true, saysNotCreated: false, closed: false, offs: 0 });
   });
 
-  it('[先に赤] start: serve の間に押された時は、返さずに、自分の / だけを消して投げる', async () => {
+  it('start: serve の間に押された時は、返さずに、自分の / だけを消して投げる', async () => {
     const node = serveNode(KEEP);
     const end = await startOn(node, { signal: abortedDuringServe(node) });
     expect({
@@ -1043,7 +1046,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
       expected: { closed: false, handlers: { '/': UPSTREAM }, offs: 1 },
     },
   ]) {
-    it(`[先に赤] start の後始末: ${row.label}`, async () => {
+    it(`start の後始末: ${row.label}`, async () => {
       const node = serveNode();
       node.onOff = row.onOff;
       const end = await startOn(node, { signal: abortedDuringServe(node) });
@@ -1062,7 +1065,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     ['URL として読めない', '127.0.0.1:3000'],
     ['字が無い', null],
   ] as const) {
-    it(`[先に赤] start: 入った / の向き先の${label}時は、公開とせず、触らずに、閉じていないと言う`, async () => {
+    it(`start: 入った / の向き先の${label}時は、公開とせず、触らずに、閉じていないと言う`, async () => {
       const node = serveNode();
       node.onServe = (apply) => {
         apply(target);
@@ -1105,7 +1108,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
   }
 
   for (const target of [UPSTREAM, 'http://127.0.0.1:3000/', 'http://localhost:3000']) {
-    it(`[先に赤] stop: 向き先が ${target} なら、読んでから 1 回で消し、消えた事を読み直す`, async () => {
+    it(`stop: 向き先が ${target} なら、読んでから 1 回で消し、消えた事を読み直す`, async () => {
       expect(await stopOn(serveNode({ ...KEEP, '/': target }))).toStrictEqual({
         commands: [READ, OFF, READ],
         reverted: true,
@@ -1115,7 +1118,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   }
 
-  it('[先に赤] stop: 向き先のポートが違う / には触らず、警告 1 つで済みとする', async () => {
+  it('stop: 向き先のポートが違う / には触らず、警告 1 つで済みとする', async () => {
     const handlers = { '/': 'http://127.0.0.1:3001' };
     const seen = await stopOn(serveNode(handlers));
     expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
@@ -1132,7 +1135,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     ['http://127.0.0.1:3000/api', 'http://127.0.0.1:3000/api'],
     ['https+insecure://127.0.0.1:3000', 'https+insecure://127.0.0.1:3000'],
   ] as const) {
-    it(`[先に赤] stop: 自分の物と読めない向き先（${label}）には触らず、警告 1 つで済みにしない`, async () => {
+    it(`stop: 自分の物と読めない向き先（${label}）には触らず、警告 1 つで済みにしない`, async () => {
       const handlers = { '/': target };
       const seen = await stopOn(serveNode(handlers));
       expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
@@ -1144,7 +1147,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   }
 
-  it('[先に赤] stop: 設定を読めない時は、off を打たず、済みにしない', async () => {
+  it('stop: 設定を読めない時は、off を打たず、済みにしない', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onRead = () => reply({ status: 1, stderr: 'tailscaled did not answer' });
     const seen = await stopOn(node);
@@ -1155,7 +1158,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     }).toStrictEqual({ offs: 0, reverted: false, handlers: { '/': UPSTREAM } });
   });
 
-  it('[先に赤] stop: 自分のキーがもう無い時は、読むだけで済みとする', async () => {
+  it('stop: 自分のキーがもう無い時は、読むだけで済みとする', async () => {
     expect(await stopOn(serveNode(KEEP))).toStrictEqual({
       commands: [READ],
       reverted: true,
@@ -1164,7 +1167,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: 1 回目の読みだけが信号で終わった時は、読み直して消す', async () => {
+  it('stop: 1 回目の読みだけが信号で終わった時は、読み直して消す', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onRead = (read) => (read === 1 ? killedBySignal() : null);
     expect(await stopOn(node)).toStrictEqual({
@@ -1175,7 +1178,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: off が失敗と返っても、キーが消えていれば済みとする', async () => {
+  it('stop: off が失敗と返っても、キーが消えていれば済みとする', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onOff = () => {
       delete node.handlers['/'];
