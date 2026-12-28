@@ -174,19 +174,41 @@ function ownerOf(node: ts.Node): string {
   return TOP;
 }
 
+/** The manager a call is made on, as the list names it, or null for anything else. */
+function managerOf(receiver: ts.Expression): string | null {
+  if (ts.isNewExpression(receiver)) {
+    return receiver.expression.getText() === 'DaemonManager' ? 'DaemonManager' : null;
+  }
+  if (ts.isCallExpression(receiver)) {
+    const made = receiver.expression;
+    return ts.isPropertyAccessExpression(made) && made.name.text === 'create' ? 'create()' : null;
+  }
+  const last = ts.isPropertyAccessExpression(receiver) ? receiver.name.text : receiver.getText();
+  return /manager$/i.test(last) ? last : null;
+}
+
+/** Whether npm is told to start a server. Its other commands start none. */
+function startsThroughNpm(args: ts.Expression | undefined): boolean {
+  if (args === undefined || !ts.isArrayLiteralExpression(args)) return false;
+  const words = args.elements.map((word) => (ts.isStringLiteralLike(word) ? word.text : null));
+  return words.some((word, at) => word === 'start' || (word === 'run' && words[at + 1] === 'dev'));
+}
+
 function entryOf(call: ts.CallExpression, name: string): string | null {
   const callee = call.expression;
   if (ts.isPropertyAccessExpression(callee)) {
     if (name === 'listen') return '.listen';
-    const receiver = callee.expression;
-    const last = ts.isPropertyAccessExpression(receiver) ? receiver.name.text : receiver.getText();
-    return (name === 'start' || name === 'stop') && /manager$/i.test(last) ? `${last}.${name}` : null;
+    if (name !== 'start' && name !== 'stop') return null;
+    const manager = managerOf(callee.expression);
+    return manager === null ? null : `${manager}.${name}`;
   }
   // The scripts have functions of their own by these names; the commands are only in `src/`.
   if (COMMANDS.has(name)) return call.getSourceFile().fileName.startsWith('src/') ? name : null;
-  if (name !== 'spawn') return null;
-  const [command] = call.arguments;
-  if (command !== undefined && ts.isStringLiteralLike(command) && command.text === 'npm') return "spawn('npm')";
+  if (name !== 'spawn' && name !== 'spawnSync') return null;
+  const [command, args] = call.arguments;
+  const npm = command !== undefined && ts.isStringLiteralLike(command) && command.text === 'npm';
+  if (name === 'spawnSync') return npm && startsThroughNpm(args) ? "spawnSync('npm')" : null;
+  if (npm) return "spawn('npm')";
   return call.arguments.some((argument) => argument.getText().includes('server.js')) ? 'spawn server.js' : null;
 }
 
@@ -375,5 +397,26 @@ describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', ()
         'src/cli/commands/added.ts:addedCommand: daemonManager.start',
       ],
     });
+  });
+
+  it('その場で作った manager と、待つ形の npm の起動も見つかり、サーバーを起こさない npm は数えない', () => {
+    const collected: Collected = { entries: [], calls: new Map() };
+    collect(
+      collected,
+      'src/cli/commands/added.ts',
+      [
+        'export async function addedCommand(): Promise<void> {',
+        '  await new DaemonManager(getPidFilePath()).stop();',
+        '  await getDaemonManagerFactory().create().start({ dev: false });',
+        "  spawnSync('npm', ['run', 'start'], { stdio: 'inherit' });",
+        "  spawnSync('npm', ['view', 'commandmate', 'version']);",
+        '}',
+      ].join('\n')
+    );
+    expect(collected.entries).toStrictEqual([
+      'src/cli/commands/added.ts:addedCommand: DaemonManager.stop',
+      'src/cli/commands/added.ts:addedCommand: create().start',
+      "src/cli/commands/added.ts:addedCommand: spawnSync('npm')",
+    ]);
   });
 });

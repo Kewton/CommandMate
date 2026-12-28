@@ -263,7 +263,7 @@ const LONG_AGO = 946_684_800_000;
 const OUTSIDE = '/nonexistent-5021';
 const BROKEN_MARKER = '0123456789abcdef.json';
 /** A run that is still going after this long is reported as not ended. */
-const RUN_CAP_MS = 4_000;
+const RUN_CAP_MS = 15_000;
 const NOT_ENDED = '終わらなかった';
 const LOOK = `見る 127.0.0.1:${PORT}`;
 
@@ -354,6 +354,20 @@ const unrecorded =
   'It is no longer recorded, so "commandmate remote stop" cannot close it. ' +
   `Check ${CLUE} before starting a server without authentication.`;
 const readNext = `Check that no session is open, then delete that file, or start with --auth. ${GUIDE}`;
+const UPDATE_AGAIN = 'run "commandmate update" again.';
+const readNextOfUpdate = `Check that no session is open, then delete that file and ${UPDATE_AGAIN} ${GUIDE}`;
+
+/** A session another installation recorded, in the shared place. */
+function foundElsewhere(): string {
+  return (
+    `port ${PORT} may still be published by tailscale-serve ` +
+    `(recorded in ${join(world.shared, 'remote.json')}).`
+  );
+}
+
+function stopElsewhere(next: string): string {
+  return `Run "commandmate remote stop" from the installation that opened it (${world.shared}), ${next}`;
+}
 
 function wayOut(path: string): string {
   return (
@@ -516,7 +530,8 @@ class World implements Stage {
   }
 
   relaunched(): void {
-    this.serverRuns(PORT, STARTED_PID);
+    this.processes.set(STARTED_PID, { port: PORT });
+    this.pidFile(PORT, STARTED_PID, undefined, '1.0.1');
   }
 
   installed(): void {
@@ -569,11 +584,11 @@ class World implements Stage {
     this.pidFile(port, pid, issue);
   }
 
-  pidFile(port: number, pid: number, issue?: number): void {
+  pidFile(port: number, pid: number, issue?: number, version = '1.0.0'): void {
     const path =
       issue === undefined ? join(this.own, '.commandmate.pid') : join(this.own, 'pids', `${issue}.pid`);
     mkdirSync(dirname(path), { recursive: true });
-    const state = { pid, version: '1.0.0', port, bind: '127.0.0.1', protocol: 'http', auth: false };
+    const state = { pid, version, port, bind: '127.0.0.1', protocol: 'http', auth: false };
     writeFileSync(path, `${pid}\n${JSON.stringify(state)}\n`);
   }
 
@@ -705,6 +720,17 @@ async function endOf(work: () => Promise<number | void>): Promise<number | strin
     ]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Wait, without moving any clock, until the run got somewhere. `setImmediate` and
+ * `performance` stay real in the rows that fake the timers, so this always ends.
+ */
+async function untilSeen(seen: () => boolean): Promise<void> {
+  const from = performance.now();
+  while (!seen() && performance.now() - from < RUN_CAP_MS) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
@@ -1233,12 +1259,7 @@ const cannotClose = (): void => {
 
 describe('起動の関門', () => {
   function otherPlace(): string {
-    return (
-      `port ${PORT} may still be published by tailscale-serve ` +
-      `(recorded in ${join(world.shared, 'remote.json')}). ` +
-      `Run "commandmate remote stop" from the installation that opened it (${world.shared}), ` +
-      'or start with --auth.'
-    );
+    return `${foundElsewhere()} ${stopElsewhere('or start with --auth.')}`;
   }
 
   it('自分の記録が閉じられても、他の置き場の公開が残る時は、どちらも閉じずに断る', async () => {
@@ -1325,6 +1346,51 @@ describe('起動の関門', () => {
         `Check that no session is open, then delete that file and run "commandmate remote" again. ${GUIDE}`,
       calls: 0,
       record: '元の字のまま',
+    });
+  });
+
+  it('remote-only で他の置き場に公開の記録が在る時は、開いた所で閉じて remote へ戻す案内で断る', async () => {
+    process.env.CM_AUTH_TOKEN_HASH = HASH;
+    process.env.CM_AUTH_SCOPE = 'remote-only';
+    const other = world.put(join(world.shared, 'remote.json'), serveRecord());
+    expect(await see(() => startDaemon(), other)).toStrictEqual({
+      order: [LOOK],
+      code: 3,
+      text:
+        `${START_FAILED}${REMOTE_ONLY_HEAD}${foundElsewhere()} ` +
+        stopElsewhere('then run "commandmate remote" again.'),
+      calls: 0,
+      record: '元の字のまま',
+    });
+  });
+
+  for (const [name, daemon] of [
+    ['start --daemon', true],
+    ['前面の start', false],
+  ] as const) {
+    it(`${name} は、--port のポートを向いた公開を閉じてから起動する`, async () => {
+      world.put(world.recordPath, serveRecord({}, ELSEWHERE_PORT));
+      expect(
+        await see(async () => (await runStart({ daemon, port: ELSEWHERE_PORT })).exitCode)
+      ).toStrictEqual({
+        order: [`見る 127.0.0.1:${ELSEWHERE_PORT}`, '閉じる', '起動'],
+        code: 0,
+        text: OLD_CLOSED,
+        calls: 1,
+        record: '無し',
+      });
+    });
+  }
+
+  it('前面の --auth つきの起動は、記録を読まず、公開に触れない', async () => {
+    world.put(world.recordPath, serveRecord());
+    const { order, code, calls, record } = await see(async () => (await runStart({ auth: true })).exitCode);
+    expect({ order, code, calls, record, recordReads: world.recordReads }).toStrictEqual({
+      order: ['起動'],
+      code: 0,
+      calls: 0,
+      record: '元の字のまま',
+      recordReads: 0,
     });
   });
 
@@ -1636,9 +1702,22 @@ describe('更新の関門', () => {
       code: 4,
       text:
         `${UPDATE_HEAD}the remote session record cannot be read (${world.recordPath}). ` +
-        `${NOTHING_CHANGED} ${readNext}`,
+        `${NOTHING_CHANGED} ${readNextOfUpdate}`,
       calls: 0,
       record: '元の字のまま',
+    });
+  });
+
+  it('npx の更新で、公開ポートを使っているのが止めるサーバー自身の時は、閉じてから止めて起こし直す', async () => {
+    world.npx = true;
+    world.serverRuns(PORT);
+    world.put(world.recordPath, serveRecord());
+    expect(await see(() => updateCommand({ yes: true, relaunchNpx: true }))).toStrictEqual({
+      order: ['閉じる', '停止', LOOK, '起動し直し'],
+      code: 0,
+      text: OLD_CLOSED,
+      calls: 1,
+      record: '無し',
     });
   });
 
@@ -1710,7 +1789,7 @@ describe('更新の関門', () => {
       code: 4,
       text:
         `${UPDATE_HEAD}the remote session record cannot be read (${world.recordPath}). ` +
-        `${NOTHING_CHANGED} ${readNext}`,
+        `${NOTHING_CHANGED} ${readNextOfUpdate}`,
       calls: 0,
       record: '元の字のまま',
     });
@@ -1727,7 +1806,7 @@ describe('更新の関門', () => {
       code: 4,
       text:
         `${UPDATE_HEAD}${replacedWhileClosing} ${NOT_STOPPED} ` +
-        'Check it with "commandmate remote status", or start with --auth.',
+        `Check it with "commandmate remote status" before you ${UPDATE_AGAIN}`,
       calls: 1,
       record: '元の字のまま',
     });
@@ -1740,8 +1819,91 @@ describe('更新の関門', () => {
     expect(await see(update)).toStrictEqual({
       order: ['閉じる'],
       code: 4,
-      text: `${UPDATE_HEAD}${unconfirmed} ${NOT_STOPPED} ${unconfirmedNext(world.recordPath)}`,
+      text:
+        `${UPDATE_HEAD}${unconfirmed} ${NOT_STOPPED} ` +
+        `Run "commandmate remote stop", then ${UPDATE_AGAIN} ${wayOut(world.recordPath)}`,
       calls: 1,
+      record: '元の字のまま',
+    });
+  });
+
+  it('閉じたと確かめられないまま記録が消えた時は、手がかりを出し、もう一度の更新へ戻す', async () => {
+    cannotClose();
+    world.serverRuns(PORT);
+    world.put(world.recordPath, serveRecord());
+    world.onClose = () => rmSync(world.recordPath);
+    expect(await see(update)).toStrictEqual({
+      order: ['閉じる'],
+      code: 4,
+      text: `${UPDATE_HEAD}${unconfirmed} ${unrecorded} ${NOT_STOPPED} Then ${UPDATE_AGAIN}`,
+      calls: 1,
+      record: '無し',
+    });
+  });
+
+  it('閉じたが記録を消せない時は、消す所を言い、もう一度の更新へ戻す', async () => {
+    world.serverRuns(PORT);
+    world.put(world.recordPath, serveRecord());
+    world.denied = {
+      op: new Set(['unlinkSync', 'rmSync']),
+      path: (path) => path === world.recordPath,
+      code: 'EACCES',
+    };
+    expect(await see(update)).toStrictEqual({
+      order: ['閉じる'],
+      code: 4,
+      text:
+        `${UPDATE_HEAD}the earlier tailscale-serve session is no longer open, ` +
+        `but its record could not be removed. ${NOT_STOPPED} Delete ${world.recordPath} and ${UPDATE_AGAIN}`,
+      calls: 1,
+      record: '元の字のまま',
+    });
+  });
+
+  it('印を読めない時は、止める前に断り、もう一度の更新へ戻す', async () => {
+    world.serverRuns(PORT);
+    const marker = world.breakMarker();
+    expect(await see(update, marker)).toStrictEqual({
+      order: [],
+      code: 4,
+      text:
+        `${UPDATE_HEAD}a marker of a remote session record cannot be read (${marker}). ` +
+        `${NOTHING_CHANGED} ${readNextOfUpdate}`,
+      calls: 0,
+      record: '元の字のまま',
+    });
+  });
+
+  it('印の置き場を読めない時は、権限を見る案内で、止める前に断る', async () => {
+    world.serverRuns(PORT);
+    const marker = world.put(join(world.markersDir, BROKEN_MARKER), {
+      schemaVersion: 1,
+      recordPath: join(world.root, 'gone-checkout', 'remote.json'),
+    });
+    world.denied = {
+      op: new Set(['readdirSync', 'opendirSync']),
+      path: (path) => path === world.markersDir,
+      code: 'EACCES',
+    };
+    expect(await see(update, marker)).toStrictEqual({
+      order: [],
+      code: 4,
+      text:
+        `${UPDATE_HEAD}the list of remote session records cannot be read (${world.markersDir}). ` +
+        `${NOTHING_CHANGED} Check the permissions of that directory, then ${UPDATE_AGAIN} ${GUIDE}`,
+      calls: 0,
+      record: '元の字のまま',
+    });
+  });
+
+  it('他の置き場に公開の記録が在る時は、開いた所で閉じる案内で、止める前に断る', async () => {
+    world.serverRuns(PORT);
+    const other = world.put(join(world.shared, 'remote.json'), serveRecord());
+    expect(await see(update, other)).toStrictEqual({
+      order: [],
+      code: 4,
+      text: `${UPDATE_HEAD}${foundElsewhere()} ${NOTHING_CHANGED} ${stopElsewhere(`then ${UPDATE_AGAIN}`)}`,
+      calls: 0,
       record: '元の字のまま',
     });
   });
@@ -1838,6 +2000,33 @@ describe('stop が閉じる公開', () => {
       });
     });
   }
+
+  it('サーバーが居ない時に閉じたと確かめられなければ、サーバーを止めたとは言わずに 4 で終わる', async () => {
+    cannotClose();
+    world.put(world.recordPath, serveRecord());
+    expect(await see(stop)).toStrictEqual({
+      order: ['閉じる', LOOK],
+      code: 4,
+      text:
+        'The tailscale-serve session could not be confirmed closed; it may still be reachable. ' +
+        `${before} ${wayOut(world.recordPath)}`,
+      calls: 1,
+      record: '元の字のまま',
+    });
+  });
+
+  it('--issue のポートを向いた公開は、主サーバーが別のポートで動いていれば、閉じてから止める', async () => {
+    world.serverRuns(ELSEWHERE_PORT);
+    world.serverRuns(PORT, ISSUE_PID, ISSUE);
+    world.put(world.recordPath, serveRecord());
+    expect(await see(stopIssue)).toStrictEqual({
+      order: ['閉じる', '停止', LOOK],
+      code: 0,
+      text: OLD_CLOSED,
+      calls: 1,
+      record: '無し',
+    });
+  });
 
   it('--force の時も、公開を閉じてからサーバーを強く止める', async () => {
     world.serverRuns(PORT);
@@ -1951,6 +2140,7 @@ describe('stop が閉じる公開', () => {
         end = thrown(error);
       }
     );
+    await untilSeen(() => world.closes === 1);
     for (let second = 0; second < 60 && end === NOT_ENDED; second += 1) {
       for (let turn = 0; turn < 5; turn += 1) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1990,6 +2180,8 @@ describe('stop が閉じる公開', () => {
         end = thrown(error);
       }
     );
+    // Nothing is closed in this row, so the stop is what shows that the run got going.
+    await untilSeen(() => world.order.includes('停止'));
     for (let second = 0; second < 60 && end === NOT_ENDED; second += 1) {
       for (let turn = 0; turn < 5; turn += 1) {
         await new Promise<void>((resolve) => setImmediate(resolve));

@@ -456,8 +456,7 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
         `(recorded in ${recordPath()}). ` +
         `Run "commandmate remote stop" from the installation that opened it (${ownDir()}), ` +
         'or start it with "commandmate start --auth". ' +
-        `If that keeps failing, check ${SERVE_KEY} -> http://127.0.0.1:${port} yourself. ` +
-        `Only after you know that the session is closed, delete ${recordPath()}. ` +
+        'If that keeps failing, see "remote" in the CLI operations guide. ' +
         'Exit code: 78',
       providerCalls: 0,
       session: '元の字のまま',
@@ -492,7 +491,37 @@ describe('server.ts は、公開が残っていて認証の無いポートを開
     const port = await freePort();
     const session = leaveSession(port);
     const seen = await boot(port, latestDatabase(), REMOTE_ONLY);
-    expect({ ...seen, session: session() }).toStrictEqual({ ...REFUSED, session: '元の字のまま' });
+    expect({ ...seen, text: refusal(), session: session() }).toStrictEqual({
+      ...REFUSED,
+      text:
+        `Refusing to start: port ${port} would accept requests without authentication, and ` +
+        `port ${port} may still be published by tailscale-serve (recorded in ${recordPath()}). ` +
+        `Run "commandmate remote stop" from the installation that opened it (${ownDir()}), ` +
+        'or start it with "commandmate start --auth". ' +
+        'If that keeps failing, see "remote" in the CLI operations guide. ' +
+        'Exit code: 78',
+      session: '元の字のまま',
+    });
+  });
+
+  it('自分の置き場の記録の字が壊れている時は、読めない事と次の手を出し、記録に触れずに開かない', async () => {
+    const session = keepText(recordPath(), '{ not a record');
+    const seen = await boot(await freePort(), latestDatabase());
+    expect({
+      ...seen,
+      text: refusal(),
+      providerCalls: h.state.providerCalls,
+      session: session(),
+    }).toStrictEqual({
+      ...REFUSED,
+      text:
+        `Refusing to start without authentication: the remote session record cannot be read (${recordPath()}). ` +
+        'Check that no session is open, then delete that file, or start it with "commandmate start --auth". ' +
+        'See "remote" in the CLI operations guide. ' +
+        'Exit code: 78',
+      providerCalls: 0,
+      session: '元の字のまま',
+    });
   });
 
   const failures: ReadonlyArray<readonly [string, () => Record<string, unknown>]> = [
