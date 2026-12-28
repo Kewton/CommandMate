@@ -16,8 +16,7 @@
 
 import { dirname } from 'path';
 
-import { describeWayOut } from '@/cli/utils/remote-session';
-import { inspectRemoteRecords, inspectRemoteState } from '@/cli/utils/remote-state';
+import { inspectRemoteRecords } from '@/cli/utils/remote-state';
 import { isValidTokenHash } from '@/config/auth-config';
 import { isAuthEnabled } from '@/lib/security/auth';
 import {
@@ -63,9 +62,9 @@ function describeVerdict(verdict: Exclude<ExposureVerdict, { kind: 'safe' }>): {
     `Run "commandmate remote stop" from the installation that opened it (${dirname(path)}), or ${WITH_AUTH}.`,
   ];
   if (verdict.place === 'own') {
-    // The way out names the file to delete, which is right for this installation's record only.
-    const found = inspectRemoteState(path);
-    if (found.kind === 'record') nextSteps.push(describeWayOut(found.state.handle));
+    // Only a pointer: this text stays in the server's log, and what identifies the
+    // session (its host name, address or process) must not.
+    nextSteps.push('If that keeps failing, see "remote" in the CLI operations guide.');
   }
   return {
     reason: `port ${verdict.port} may still be published by ${verdict.provider} (recorded in ${path}).`,

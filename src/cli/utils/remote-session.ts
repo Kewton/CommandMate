@@ -291,15 +291,27 @@ function resolveMainPort(env: ExposureCheck['env']): number {
 }
 
 /**
+ * How the user goes on after a refusal: start with `--auth`, or run the named
+ * command again. `update` has no `--auth`, and the server it is about is still
+ * running, so a start would be refused as well.
+ */
+type WayOn = '--auth' | 'remote' | 'update';
+
+/** The end of a sentence that sends the user back to the refused command. */
+function runAgain(command: Exclude<WayOn, '--auth'>): string {
+  return `run "commandmate ${command}" again.`;
+}
+
+/**
  * Say why a finding that is not this installation's to close is in the way.
  *
  * @param verdict - What was found
- * @param viaRemote - Whether the way on is `commandmate remote`, not `--auth`
+ * @param wayOn - How the user goes on once it is out of the way
  * @param nothingChanged - Whether everything is as it was before the command
  */
 function describeFinding(
   verdict: Exclude<ExposureVerdict, { kind: 'safe' }>,
-  viaRemote: boolean,
+  wayOn: WayOn,
   nothingChanged: boolean
 ): Refusal {
   if (verdict.kind === 'exposed') {
@@ -309,7 +321,7 @@ function describeFinding(
         `(recorded in ${verdict.path}).`,
       nextSteps: [
         `Run "commandmate remote stop" from the installation that opened it (${dirname(verdict.path)}), ` +
-          (viaRemote ? 'then run "commandmate remote" again.' : 'or start with --auth.'),
+          (wayOn === '--auth' ? 'or start with --auth.' : `then ${runAgain(wayOn)}`),
       ],
       summary: `session of another installation in the way, provider=${verdict.provider}`,
       nothingChanged,
@@ -319,9 +331,9 @@ function describeFinding(
   const next =
     verdict.what === 'marker-list'
       ? 'Check the permissions of that directory' +
-        (viaRemote ? ', then run "commandmate remote" again.' : ', or start with --auth.')
+        (wayOn === '--auth' ? ', or start with --auth.' : `, then ${runAgain(wayOn)}`)
       : 'Check that no session is open, then delete that file' +
-        (viaRemote ? ' and run "commandmate remote" again.' : ', or start with --auth.');
+        (wayOn === '--auth' ? ', or start with --auth.' : ` and ${runAgain(wayOn)}`);
   return {
     reason: `${UNREADABLE[verdict.what]} (${verdict.path}).`,
     nextSteps: [`${next} ${GUIDE}`],
@@ -341,14 +353,14 @@ function describeFinding(
  * @param port - The port it was published on
  * @param closed - Whether closing it was confirmed
  * @param stillRecorded - Whether its record is still the one on disk
- * @param viaRemote - Whether the way on is `commandmate remote`, not `--auth`
+ * @param wayOn - How the user goes on once it is out of the way
  */
 function describeOwnSession(
   { provider, handle }: RemoteState,
   port: number,
   closed: boolean,
   stillRecorded: boolean,
-  viaRemote: boolean
+  wayOn: WayOn
 ): Refusal {
   const summary = `earlier session provider=${provider} reverted=${closed} recorded=${stillRecorded}`;
 
@@ -359,7 +371,7 @@ function describeOwnSession(
         'but its record could not be removed.',
       nextSteps: [
         `Delete ${getRemoteStatePath()} and ` +
-          (viaRemote ? 'run "commandmate remote" again.' : 'start again.'),
+          (wayOn === '--auth' ? 'start again.' : runAgain(wayOn)),
       ],
       summary,
       nothingChanged: false,
@@ -372,7 +384,7 @@ function describeOwnSession(
         'while the earlier one was being closed.',
       nextSteps: [
         'Check it with "commandmate remote status"' +
-          (viaRemote ? ' before you run "commandmate remote" again.' : ', or start with --auth.'),
+          (wayOn === '--auth' ? ', or start with --auth.' : ` before you ${runAgain(wayOn)}`),
       ],
       summary,
       nothingChanged: false,
@@ -385,7 +397,7 @@ function describeOwnSession(
   if (!stillRecorded) {
     return {
       reason: `${unconfirmed} ${describeUnrecordedSession(handle)}`,
-      nextSteps: [viaRemote ? 'Then run "commandmate remote" again.' : 'Or start with --auth.'],
+      nextSteps: [wayOn === '--auth' ? 'Or start with --auth.' : `Then ${runAgain(wayOn)}`],
       summary,
       nothingChanged: false,
     };
@@ -394,7 +406,7 @@ function describeOwnSession(
     reason: unconfirmed,
     nextSteps: [
       'Run "commandmate remote stop", ' +
-        (viaRemote ? 'then run "commandmate remote" again.' : 'or start with --auth.'),
+        (wayOn === '--auth' ? 'or start with --auth.' : `then ${runAgain(wayOn)}`),
       describeWayOut(handle),
     ],
     summary,
@@ -433,20 +445,22 @@ export async function clearExposure(check: ExposureCheck): Promise<boolean> {
   const first = judge();
   if (first.kind === 'safe') return false;
 
-  // With a usable token and still unprotected, this is `remote --auth
-  // remote-only`: the port made for the phone does ask for the token.
-  const viaRemote = command === 'start' && auth.tokenValid;
+  let wayOn: WayOn = '--auth';
   let head = 'Refusing to start without authentication: ';
   if (command === 'update') {
+    wayOn = 'update';
     head =
       'Cannot update: the restarted server would accept requests without authentication ' +
       `on port ${mainPort}, and `;
-  } else if (viaRemote) {
+  } else if (auth.tokenValid) {
+    // With a usable token and still unprotected, this is `remote --auth
+    // remote-only`: the port made for the phone does ask for the token.
+    wayOn = 'remote';
     head = `Refusing to start: port ${mainPort} would accept requests without authentication, and `;
   }
 
   if (first.kind === 'unknown' || first.place === 'other') {
-    throw new ExposureRefusedError(head, describeFinding(first, viaRemote, true));
+    throw new ExposureRefusedError(head, describeFinding(first, wayOn, true));
   }
 
   const { path, port, provider } = first;
@@ -454,7 +468,7 @@ export async function clearExposure(check: ExposureCheck): Promise<boolean> {
   if (found.kind !== 'record') {
     // Changed since it was judged a moment ago, so there is no handle to close.
     const unreadable = { kind: 'unknown', place: 'own', what: 'record', path } as const;
-    throw new ExposureRefusedError(head, describeFinding(unreadable, viaRemote, true));
+    throw new ExposureRefusedError(head, describeFinding(unreadable, wayOn, true));
   }
   const session = found.state;
 
@@ -491,11 +505,11 @@ export async function clearExposure(check: ExposureCheck): Promise<boolean> {
     if (!replaced) logger.success(`The earlier ${provider} session is no longer open.`);
     if (second.kind === 'safe') return true;
     if (!replaced) {
-      throw new ExposureRefusedError(head, describeFinding(second, viaRemote, false));
+      throw new ExposureRefusedError(head, describeFinding(second, wayOn, false));
     }
   }
   throw new ExposureRefusedError(
     head,
-    describeOwnSession(session, port, closed.ok, stillRecorded, viaRemote)
+    describeOwnSession(session, port, closed.ok, stillRecorded, wayOn)
   );
 }
