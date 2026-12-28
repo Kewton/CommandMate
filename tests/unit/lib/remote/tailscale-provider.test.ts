@@ -598,11 +598,14 @@ describe('stop(): removes only what CommandMate created (§6.3-2, U-2)', () => {
 
     await provider.stop(handle);
 
-    // Everything `stop()` ran, in order: look, remove one path, look again.
+    // Everything `stop()` ran, in order: look, remove one path, look again. Each
+    // look is followed by asking whether this is still the node it speaks for.
     expect(h.calls.slice(before).map((call) => call.args)).toEqual([
       ['serve', 'status', '--json'],
+      ['status', '--json'],
       ['serve', '--https=443', '--set-path', '/', '--yes', 'off'],
       ['serve', 'status', '--json'],
+      ['status', '--json'],
     ]);
     // The user's path must not appear anywhere in a command we ran.
     for (const argv of h.argvStrings()) {
@@ -1171,7 +1174,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
 
   it('stop: 自分のキーがもう無い時は、読むだけで済みとする', async () => {
     expect(await stopOn(serveNode(KEEP))).toStrictEqual({
-      commands: [READ],
+      commands: [READ, READ],
       reverted: true,
       warnings: 0,
       handlers: KEEP,
@@ -1229,7 +1232,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
       detail: `tailscale status exited with 1: tailscaled did not answer. ${RECONNECT}`,
     },
   ]) {
-    it(`[先に赤] stop: 設定が空に見えても、${row.label}時は、閉じたと言わず、理由と次の一手を知らせる`, async () => {
+    it(`stop: 設定が空に見えても、${row.label}時は、閉じたと言わず、理由と次の一手を知らせる`, async () => {
       const node = serveNode({ '/': UPSTREAM });
       node.onRead = nothingServed;
       node.onStatus = row.onStatus;
@@ -1250,7 +1253,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   }
 
-  it('[先に赤] stop: 前の名のキーが自分の物でも、今の node 名が違えば off を打たず、新しい名の / を残す', async () => {
+  it('stop: 前の名のキーが自分の物でも、今の node 名が違えば off を打たず、新しい名の / を残す', async () => {
     const node = serveNode();
     const upstreams: Record<string, string> = {
       [HOST]: UPSTREAM,
@@ -1297,7 +1300,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: 1 回目の読みだけ空で、確かめの後に自分のキーが見えた時は、off 1 回で消して済みとする', async () => {
+  it('stop: 1 回目の読みだけ空で、確かめの後に自分のキーが見えた時は、off 1 回で消して済みとする', async () => {
     const node = serveNode({ ...KEEP, '/': UPSTREAM });
     node.onRead = (read) => (read === 1 ? nothingServed() : null);
     expect(await stopOn(node)).toStrictEqual({
@@ -1308,7 +1311,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: off の後に切れて設定が空に見える時は、閉じたと言わない', async () => {
+  it('stop: off の後に切れて設定が空に見える時は、閉じたと言わない', async () => {
     const node = serveNode({ '/': UPSTREAM });
     let cut = false;
     // The connection goes with the command, which therefore removed nothing.
@@ -1336,7 +1339,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   });
 
-  it('[先に赤] stop: 設定の読みが空の出力の時は、設定なしと読まず、off を打たず、済みにしない', async () => {
+  it('stop: 設定の読みが空の出力の時は、設定なしと読まず、off を打たず、済みにしない', async () => {
     const node = serveNode({ '/': UPSTREAM });
     node.onRead = () => reply({ stdout: '' });
     const seen = await stopOn(node);
@@ -1348,7 +1351,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     }).toStrictEqual({ offs: 0, reverted: false, warnings: 1, handlers: { '/': UPSTREAM } });
   });
 
-  it('[先に赤] stop: 確かめの status が 1 回目だけ信号で終わった時は、読み直して済みとする', async () => {
+  it('stop: 確かめの status が 1 回目だけ信号で終わった時は、読み直して済みとする', async () => {
     const node = serveNode(KEEP);
     node.onStatus = (status) => (status === 1 ? killedBySignal() : null);
     const seen = await stopOn(node);
@@ -1368,7 +1371,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
       status: () => connectedAs(HOST),
     },
   ]) {
-    it(`[先に赤] start: ${row.label}時は、作られなかったと言わず、閉じていないと言う`, async () => {
+    it(`start: ${row.label}時は、作られなかったと言わず、閉じていないと言う`, async () => {
       const node = serveNode();
       node.onRead = () => (node.count(SERVE) > 0 ? row.read() : null);
       node.onStatus = () => (node.count(SERVE) > 0 ? row.status() : null);
@@ -1390,7 +1393,7 @@ describe('Serve の手がかり・後始末・向き先の確かめ（Issue #502
     });
   }
 
-  it('[先に赤] start: serve が失敗し、その後に切れて設定が空に見える時は、元の文で、閉じていないと言う', async () => {
+  it('start: serve が失敗し、その後に切れて設定が空に見える時は、元の文で、閉じていないと言う', async () => {
     const node = serveNode();
     node.onServe = (apply) => {
       apply();

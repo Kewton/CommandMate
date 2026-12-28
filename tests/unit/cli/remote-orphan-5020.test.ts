@@ -2136,7 +2136,7 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
     );
   });
 
-  it('[先に赤] 前の Serve の公開の後に Tailscale が切れている時は、閉じたと読まず、公開せずに 3', async () => {
+  it('前の Serve の公開の後に Tailscale が切れている時は、閉じたと読まず、公開せずに 3', async () => {
     const world = freshWorld();
     const doors = openAfterServe(world, EARLIER_UPSTREAM);
     doors.serve.connected = false;
@@ -2513,7 +2513,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
 
   // --- a node that is not connected ----------------------------------------------
 
-  it('[先に赤] Tailscale が切れている間の remote stop は、記録を残して 4、つなぎ直した後の stop は閉じて 0', async () => {
+  it('Tailscale が切れている間の remote stop は、記録を残して 4、つなぎ直した後の stop は閉じて 0', async () => {
     const world = freshWorld();
     const door = openTailscale(world, { ...NEIGHBOUR, '/': SERVER_URL });
     const text = putRecord(world, serveRecord(world));
@@ -2582,7 +2582,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
   ];
 
   for (const command of closingCommands) {
-    it(`[先に赤] ${command.name}: 口が 3 秒で閉じない時は、待っている事を 1 回だけ知らせる`, async () => {
+    it(`${command.name}: 口が 3 秒で閉じない時は、待っている事を 1 回だけ知らせる`, async () => {
       const world = freshWorld();
       const held = holdStop(world);
       putRecord(world, tunnelRecord(world, EARLIER_PID));
@@ -2694,7 +2694,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
   // --- a session that was still being opened ---------------------------------------
 
   for (const door of DOORS) {
-    it(`[先に赤] ${DOOR_LABEL[door]}: 途中の記録の remote stop は、閉じたとだけ言い、サーバーが動いているとは言わない`, async () => {
+    it(`${DOOR_LABEL[door]}: 途中の記録の remote stop は、閉じたとだけ言い、サーバーが動いているとは言わない`, async () => {
       const world = freshWorld();
       openRecorded(world, door, { opening: true });
       const end = world.end(await settle(() => runRemoteStop({})));
@@ -2712,7 +2712,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     });
   }
 
-  it('[先に赤] 途中の記録の期限切れの status は、閉じたとだけ言い、サーバーが動いているとは言わない', async () => {
+  it('途中の記録の期限切れの status は、閉じたとだけ言い、サーバーが動いているとは言わない', async () => {
     const world = freshWorld();
     openRecorded(world, 'cloudflare', { opening: true, expiresAt: Date.now() - 1_000 });
     const end = world.end(await settle(() => runRemoteStatus({})));
@@ -2725,7 +2725,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     }).toStrictEqual({ exit: 0, doorOpen: false, record: '無し', closed: 1, stillRunning: 0 });
   });
 
-  it('[先に赤] 途中の記録の pair は、status と同じ案内を出し、もう一度の remote を勧めない', async () => {
+  it('途中の記録の pair は、status と同じ案内を出し、もう一度の remote を勧めない', async () => {
     const world = freshWorld();
     openRecorded(world, 'tailscale', { opening: true });
     putKey(world);
@@ -2736,7 +2736,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     });
   });
 
-  it('[先に赤] 途中の記録の pair --json も、hint に status と同じ案内を入れる', async () => {
+  it('途中の記録の pair --json も、hint に status と同じ案内を入れる', async () => {
     const world = freshWorld();
     openRecorded(world, 'tailscale', { opening: true });
     putKey(world);
@@ -2756,7 +2756,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
   // --- `remote stop` that could not close -------------------------------------------
 
   for (const door of DOORS) {
-    it(`[先に赤] ${DOOR_LABEL[door]}: remote stop で閉じられない時は、調べる物と、消してよい記録の道も知らせて 4`, async () => {
+    it(`${DOOR_LABEL[door]}: remote stop で閉じられない時は、調べる物と、消してよい記録の道も知らせて 4`, async () => {
       const world = freshWorld();
       if (door === 'cloudflare') {
         openCloudflare(world, { exits: false }).alive = true;
@@ -2786,7 +2786,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     });
   }
 
-  it('[先に赤] remote stop で閉じられず、その間に別の記録に替わった時は、その記録を消せとは言わずに 4', async () => {
+  it('remote stop で閉じられず、その間に別の記録に替わった時は、その記録を消せとは言わずに 4', async () => {
     const world = freshWorld();
     const door = openCloudflare(world, { exits: false });
     door.alive = true;
@@ -2860,7 +2860,7 @@ describe('remote が閉じた時・閉じられない時の知らせ（Issue #50
     },
   ];
   for (const failure of closeFailures) {
-    it(`[先に赤] 公開が返った後の中断で、${failure.label}時は、その理由を終わりの知らせの前に出す`, async () => {
+    it(`公開が返った後の中断で、${failure.label}時は、その理由を終わりの知らせの前に出す`, async () => {
       const world = freshWorld();
       world.plan = { at: 'URL の字', signal: 'SIGINT' };
       openTalkingProvider(world, { stop: failure.stop });

@@ -249,13 +249,18 @@ describe('shipped Providers (both landed: cloudflare in R2, tailscale in R3)', (
       spawnSync: ((_command: string, args: readonly string[]) => {
         calls.push([...args]);
         if (args.includes('off')) handlers = { '/grafana': handlers['/grafana'] };
-        const stdout =
-          args[1] === 'status'
-            ? JSON.stringify({
-                TCP: { '443': { HTTPS: true } },
-                Web: { 'host.example.ts.net:443': { Handlers: handlers } },
-              })
-            : '';
+        let stdout = '';
+        if (args[0] === 'status') {
+          stdout = JSON.stringify({
+            BackendState: 'Running',
+            Self: { DNSName: 'host.example.ts.net.' },
+          });
+        } else if (args[1] === 'status') {
+          stdout = JSON.stringify({
+            TCP: { '443': { HTTPS: true } },
+            Web: { 'host.example.ts.net:443': { Handlers: handlers } },
+          });
+        }
         return { pid: 1, output: [], stdout, stderr: '', status: 0, signal: null };
       }) as unknown as TailscaleProviderDeps['spawnSync'],
     });
@@ -283,8 +288,10 @@ describe('shipped Providers (both landed: cloudflare in R2, tailscale in R3)', (
     // Everything that ran, in order. The one change is scoped by `--set-path`.
     expect(calls).toEqual([
       ['serve', 'status', '--json'],
+      ['status', '--json'],
       ['serve', '--https=443', '--set-path', '/', '--yes', 'off'],
       ['serve', 'status', '--json'],
+      ['status', '--json'],
     ]);
     // The protected key must never appear in anything that was run.
     expect(calls.flat().join(' ')).not.toContain('grafana');

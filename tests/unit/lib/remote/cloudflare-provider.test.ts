@@ -1459,7 +1459,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
 
   // --- how long each of the two waits -------------------------------------------
 
-  it('[先に赤] 既定の待ちの上限は、公開の途中の片付けが 10 秒、stop が 35 秒', () => {
+  it('既定の待ちの上限は、公開の途中の片付けが 10 秒、stop が 35 秒', () => {
     const shipped: ExitWait = cloudflareModule.defaultCloudflareDeps.exitWait;
     expect({
       limitMs: shipped.limitMs,
@@ -1467,7 +1467,7 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
     }).toStrictEqual({ limitMs: 10_000, stopLimitMs: 35_000 });
   });
 
-  it('[先に赤] stop: 途中の片付けの上限を過ぎても、stop の上限の前に終われば済みとする', async () => {
+  it('stop: 途中の片付けの上限を過ぎても、stop の上限の前に終われば済みとする', async () => {
     let goneAt = Number.POSITIVE_INFINITY;
     const signals: Array<[number, string]> = [];
     const provider = createCloudflareProvider(
@@ -1658,12 +1658,12 @@ describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）'
   // The second Ctrl+C reaches `ps` as well. Here it signals only itself (`$$`).
   for (const row of [
     {
-      title: '[先に赤] 既定の見方: ps が 1 回目だけ信号で終わった時は、見直して自分の物と言う',
+      title: '既定の見方: ps が 1 回目だけ信号で終わった時は、見直して自分の物と言う',
       trouble: 'if [ ! -e "$seen" ]; then : > "$seen"; kill -TERM $$; fi',
       expected: { answer: 'ours', calls: 2 },
     },
     {
-      title: '[先に赤] 既定の見方: ps がずっと信号で終わる時は、3 回で止めて、分からないと言う',
+      title: '既定の見方: ps がずっと信号で終わる時は、3 回で止めて、分からないと言う',
       trouble: 'kill -TERM $$',
       expected: { answer: 'unknown', calls: 3 },
     },

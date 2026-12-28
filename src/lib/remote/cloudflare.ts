@@ -20,9 +20,11 @@
  *    `owned.revert` is `null`; the whole teardown is one SIGTERM to `owned.pid`.
  *    A PID can be reused after a crash or a reboot, so `stop()` first checks
  *    that the process carries our own `--pidfile` argument (Issue #5020).
- *    Measured: the process is gone in about a second and the public URL then
- *    answers HTTP 530. There is no reason to reach for any command that acts on
- *    "every tunnel this machine knows about", and
+ *    Measured on an idle tunnel: the process is gone in about a second and the
+ *    public URL then answers HTTP 530. With requests still open it can take
+ *    longer: Cloudflare documents a grace period of 30 seconds by default.
+ *    There is no reason to reach for any command that acts on "every tunnel
+ *    this machine knows about", and
  *    `tests/unit/config/remote-destructive-command-guard.test.ts` forbids it.
  *    This is not hypothetical — the machine this was measured on had a named
  *    tunnel of the user's own running for nine days at the time.
@@ -152,12 +154,23 @@ export const DEFAULT_QUICK_TUNNEL_TIMING: QuickTunnelTiming = {
 
 /** How long to wait for a cloudflared that was sent SIGTERM to be gone. */
 export interface TunnelExitWait {
+  /** For a child of `start()`, whose URL was never handed out. */
   limitMs: number;
+  /**
+   * For `stop()`; `limitMs` when left out. Longer because a published tunnel may
+   * have requests open, which cloudflared is documented to wait for, 30 seconds
+   * by default. Giving up sooner would report a tunnel that is about to close.
+   */
+  stopLimitMs?: number;
   /** Gap between looks at the PID when there is no child object to listen to. */
   pollMs: number;
 }
 
-export const DEFAULT_TUNNEL_EXIT_WAIT: TunnelExitWait = { limitMs: 10_000, pollMs: 100 };
+export const DEFAULT_TUNNEL_EXIT_WAIT: TunnelExitWait = {
+  limitMs: 10_000,
+  stopLimitMs: 35_000,
+  pollMs: 100,
+};
 
 /**
  * Whose process a recorded PID is now.
@@ -589,18 +602,38 @@ function readProcCommand(pid: number, pidfile: string): ProcessCommand | null {
   };
 }
 
+/** How often `ps` is run for one look at a PID when a signal keeps ending it. */
+const PS_ATTEMPTS = 3;
+
+/**
+ * Runs `ps`, again when a signal ended it: a second Ctrl+C reaches it as well,
+ * and that says nothing about the PID. Every other failure is final, a timeout
+ * included, which arrives as an `error`.
+ */
+function runPs(pid: number): SpawnSyncReturns<string> {
+  const attempt = (): SpawnSyncReturns<string> =>
+    nodeSpawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf-8',
+      timeout: DETECT_TIMEOUT_MS,
+      // Without a UTF-8 locale `ps` mangles non-ASCII characters in the path.
+      env: { ...process.env, LC_ALL: 'C.UTF-8' },
+    });
+
+  let result = attempt();
+  for (let tried = 1; tried < PS_ATTEMPTS; tried += 1) {
+    if (result.error || result.signal === null) break;
+    result = attempt();
+  }
+  return result;
+}
+
 /**
  * `ps` joins the arguments with spaces, so where the path ends has to be
  * inferred: at the end of the line, or where another flag begins. Anything else
  * could be a longer path that merely starts like ours.
  */
 function readPsCommand(pid: number, pidfile: string): ProcessCommand | null {
-  const result = nodeSpawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
-    encoding: 'utf-8',
-    timeout: DETECT_TIMEOUT_MS,
-    // Without a UTF-8 locale `ps` mangles non-ASCII characters in the path.
-    env: { ...process.env, LC_ALL: 'C.UTF-8' },
-  });
+  const result = runPs(pid);
   if (result.error || result.status !== 0) return null;
   const text = result.stdout.trim();
   if (text.length === 0) return null;
@@ -689,7 +722,7 @@ async function endRecordedTunnel(
     return `cloudflare-quick: could not signal pid ${String(pid)}: ${messageOf(error)}`;
   }
 
-  const deadline = Date.now() + deps.exitWait.limitMs;
+  const deadline = Date.now() + (deps.exitWait.stopLimitMs ?? deps.exitWait.limitMs);
   while (!isOver(deps.inspectTunnel(pid, pidfile))) {
     if (Date.now() >= deadline) {
       return `cloudflare-quick: pid ${String(pid)} was sent SIGTERM but is not known to have exited`;
@@ -888,8 +921,10 @@ export function createCloudflareProvider(
 
       const pid = handle.owned.pid;
       if (pid !== null) {
-        // The entire teardown. Measured: cloudflared exits in about a second
-        // and the public URL immediately starts answering HTTP 530.
+        // The entire teardown. Measured on an idle tunnel: cloudflared exits in
+        // about a second and the public URL immediately starts answering HTTP
+        // 530. With requests open it may take its whole grace period, which is
+        // documented as 30 seconds by default.
         const problem = await endRecordedTunnel(deps, pid);
         if (problem !== null) warnings.push(problem);
       }

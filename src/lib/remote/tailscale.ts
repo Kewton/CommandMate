@@ -67,6 +67,12 @@
  * only a handler whose upstream is the one we installed is touched. Whether it
  * is gone is then read back rather than taken from the exit status.
  *
+ * Nor does a configuration without the key prove that the handler is gone: a
+ * node that is disconnected, or signed in to another account, does not show it
+ * either. So "not served" is believed only after `status` has named the node
+ * the key belongs to. The same is asked before an `off`, which takes no host
+ * and would remove the path of whatever name the node has by then.
+ *
  * Deliberately absent: `reset()` / `cleanupAll()` (§6.3-1), and any command
  * that operates on "the current configuration" rather than on a handle.
  *
@@ -489,6 +495,19 @@ interface HandlerClose {
   detail: string;
 }
 
+/** Why the Serve configuration cannot be taken at its word. */
+interface ServeDoubt {
+  reason: string;
+  /** The reason as a {@link HandlerClose} detail, with what a person can do about it. */
+  detail: string;
+}
+
+/** What a configuration says about one key, once it is known whose configuration it is. */
+type HandlerLookup =
+  | { state: 'served'; proxy: string | null }
+  | { state: 'not-served' }
+  | ({ state: 'in-doubt' } & ServeDoubt);
+
 /**
  * Tries again after a failure, but not after a timeout: that one has already
  * cost its whole budget, and tailscaled is likelier stuck than interrupted.
@@ -631,8 +650,98 @@ export function createTailscaleProvider(
     return { config, reason: '', timedOut: false };
   }
 
+  /**
+   * The same, where a missing handler would be taken as closed. A configuration
+   * with nothing in it is printed as `{}`, so no output at all says nothing.
+   */
+  function readServeConfigAfterServing(): ServeRead {
+    const run = runTailscale(deps, ['serve', 'status', '--json'], deps.detectTimeoutMs);
+    if (!run.ok) return { config: null, reason: run.reason, timedOut: run.timedOut };
+    if (run.stdout.trim().length === 0) {
+      return {
+        config: null,
+        reason: 'tailscale serve status --json printed nothing',
+        timedOut: false,
+      };
+    }
+    const config = parseServeConfig(run.stdout);
+    return {
+      config,
+      reason: config === null ? 'could not parse tailscale serve status --json' : '',
+      timedOut: false,
+    };
+  }
+
   const readWhileClosing = (): ServeRead =>
-    tryWhileClosing(readServeConfig, (read) => read.config !== null);
+    tryWhileClosing(readServeConfigAfterServing, (read) => read.config !== null);
+
+  const askNodeStatus = (): RunResult =>
+    runTailscale(deps, ['status', '--json'], deps.detectTimeoutMs);
+
+  /** Only a failed command is repeated: "not connected" is an answer. */
+  const askNodeStatusWhileClosing = (): RunResult =>
+    tryWhileClosing(askNodeStatus, (run) => run.ok);
+
+  /** Null when this node is connected as `host`, so that what it serves speaks for `host`. */
+  function doubtAboutNode(host: string, askStatus: () => RunResult): ServeDoubt | null {
+    const wanted = normalizeDnsName(host);
+    const doubt = (
+      reason: string,
+      nextStep = `Connect Tailscale as ${wanted} again, then try once more`,
+    ): ServeDoubt => ({
+      reason,
+      detail: `could not confirm that it is closed: ${reason}. ${nextStep}`,
+    });
+
+    const status = askStatus();
+    if (!status.ok) return doubt(status.reason);
+    const readiness = readServeReadiness(status.stdout);
+    if (!readiness.ready || readiness.dnsName === null) {
+      return doubt(readiness.reason ?? 'tailscale is not ready');
+    }
+    const current = normalizeDnsName(readiness.dnsName);
+    if (current === wanted) return null;
+    // Reconnecting would only bring the same name back.
+    return doubt(
+      `this node is now ${current}, not ${wanted}`,
+      `Switch Tailscale back to the account that has ${wanted}, then try once more. ` +
+        'If you renamed this node, check it yourself with "tailscale serve status"',
+    );
+  }
+
+  /**
+   * Looks a key up in a configuration that has just been read. The only place
+   * that may conclude that a handler is not there. `status` is asked after the
+   * read: a connection seen before it could have been lost by then.
+   *
+   * @param readAgain - Settles a missing key with one more read. The node may
+   *   have connected between the first read and `status`, which is likely right
+   *   after a person was told to reconnect and try again.
+   */
+  function lookUpHandler(
+    config: ServeConfig,
+    target: ParsedServeHandlerKey,
+    key: string,
+    askStatus: () => RunResult,
+    readAgain?: () => ServeRead,
+  ): HandlerLookup {
+    let found = findServeHandler(config, key);
+    if (found === null) {
+      const doubt = doubtAboutNode(target.host, askStatus);
+      if (doubt !== null) return { state: 'in-doubt', ...doubt };
+      if (readAgain !== undefined) {
+        const again = readAgain();
+        if (again.config === null) {
+          return { state: 'in-doubt', reason: again.reason, detail: describeUnread(again.reason) };
+        }
+        found = findServeHandler(again.config, key);
+      }
+    }
+    return found === null ? { state: 'not-served' } : { state: 'served', proxy: found.proxy };
+  }
+
+  const describeUnread = (reason: string): string =>
+    `the serve configuration could not be read, so it was left alone (${reason})`;
 
   /**
    * Removes one handler if it is still the one CommandMate installed, and reads
@@ -641,13 +750,18 @@ export function createTailscaleProvider(
   function closeHandler(target: ParsedServeHandlerKey, key: string, upstream: string): HandlerClose {
     const before = readWhileClosing();
     if (before.config === null) {
-      return {
-        outcome: 'unconfirmed',
-        detail: `the serve configuration could not be read, so it was left alone (${before.reason})`,
-      };
+      return { outcome: 'unconfirmed', detail: describeUnread(before.reason) };
     }
-    const found = findServeHandler(before.config, key);
-    if (found === null) return { outcome: 'absent', detail: 'not served' };
+    const found = lookUpHandler(
+      before.config,
+      target,
+      key,
+      askNodeStatusWhileClosing,
+      readWhileClosing,
+    );
+    if (found.state === 'in-doubt') return { outcome: 'unconfirmed', detail: found.detail };
+    if (found.state === 'not-served') return { outcome: 'absent', detail: 'not served' };
+
     const match = compareUpstreams(found.proxy, upstream);
     if (match === 'different') return pointsElsewhere(found.proxy);
     if (match === 'unreadable') {
@@ -656,6 +770,9 @@ export function createTailscaleProvider(
         detail: `its upstream (${found.proxy ?? 'none named'}) could not be matched to ${upstream}, so it was left alone`,
       };
     }
+
+    const doubt = doubtAboutNode(target.host, askNodeStatusWhileClosing);
+    if (doubt !== null) return { outcome: 'unconfirmed', detail: doubt.detail };
 
     const off = tryWhileClosing(
       () => runTailscale(deps, buildServeOffArgs(target), deps.serveTimeoutMs),
@@ -672,8 +789,9 @@ export function createTailscaleProvider(
         detail: `could not check that it was removed: ${after.reason}${offProblem}`,
       };
     }
-    const left = findServeHandler(after.config, key);
-    if (left === null) return { outcome: 'removed', detail: 'removed' };
+    const left = lookUpHandler(after.config, target, key, askNodeStatusWhileClosing);
+    if (left.state === 'in-doubt') return { outcome: 'unconfirmed', detail: left.detail };
+    if (left.state === 'not-served') return { outcome: 'removed', detail: 'removed' };
     if (compareUpstreams(left.proxy, upstream) === 'different') return pointsElsewhere(left.proxy);
     return { outcome: 'unconfirmed', detail: `could not be removed${offProblem}` };
   }
@@ -830,14 +948,20 @@ export function createTailscaleProvider(
       if (signal.aborted) return closeAndFail('tailscale-serve: aborted while serving');
 
       // Verify against tailscaled rather than trusting exit 0.
-      const after = readServeConfig();
+      const after = readServeConfigAfterServing();
       if (after.config === null) {
         return closeAndFail(
           `tailscale-serve: could not check whether ${key} is served (${after.reason})`,
         );
       }
-      const created = findServeHandler(after.config, key);
-      if (created === null) {
+      const created = lookUpHandler(after.config, target, key, askNodeStatus);
+      if (created.state === 'in-doubt') {
+        throw new ProviderStartError(
+          `tailscale-serve: could not check whether ${key} is served (${created.reason})`,
+          false,
+        );
+      }
+      if (created.state === 'not-served') {
         throw new ProviderStartError(
           `tailscale-serve: ${key} was not created (checked with serve status --json)`,
           true,
