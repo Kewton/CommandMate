@@ -17,6 +17,7 @@
 import { EventEmitter } from 'node:events';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -68,8 +69,21 @@ vi.mock('fs', async (importOriginal) => {
       throw Object.assign(new Error('EACCES: fake removal failure'), { code: 'EACCES' });
     }
   };
+  /** Thrown rather than set by a mode, which would not stop root. */
+  const refuseRead = (path: unknown): void => {
+    if (h.world?.recordReadsFail !== true) return;
+    if (typeof path === 'string' && basename(path) === 'remote.json') {
+      throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), {
+        code: 'EACCES',
+      });
+    }
+  };
   const replaced = {
     ...actual,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      refuseRead(args[0]);
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
     writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
       refuse(args[0]);
       return actual.writeFileSync(...args);
@@ -336,6 +350,8 @@ class World {
   security: Array<Record<string, unknown>> = [];
   /** While true, removing the session record fails. */
   recordRemovalFails = false;
+  /** While true, reading the session record is refused. */
+  recordReadsFail = false;
   envApplied = false;
   private envNoted = false;
 
@@ -409,6 +425,11 @@ class World {
       this.secondMade = true;
     }
     setImmediate(() => this.press(plan.signal));
+  }
+
+  /** Press before the caller goes on, where `fire` would let it finish first. */
+  pressNow(signal: WatchedSignal): void {
+    this.press(signal);
   }
 
   private press(signal: WatchedSignal): void {
@@ -1094,6 +1115,30 @@ describe('remote の中断の片付け（Issue #5020）', () => {
     openCloudflare(world, { urlFromQuery: 8 });
     expect(world.end(await runUp('cloudflare'))).toStrictEqual(cancelledAndClosed());
   });
+
+  it('Tunnel: URL を返す問い合わせの間に押された時は、URL を出さず、完成の記録も書かずに閉じる', async () => {
+    const world = freshWorld();
+    const door = openCloudflare(world);
+    door.onQuery = (query) => {
+      if (query === 1) world.pressNow('SIGINT');
+    };
+    const recordAtSignal: RecordKind[] = [];
+    door.onSignal = () => {
+      recordAtSignal.push(world.recordKind());
+    };
+    const exit = await runUp('cloudflare');
+    expect({
+      end: world.end(exit),
+      queries: door.queries,
+      signals: door.signals,
+      recordAtSignal,
+    }).toStrictEqual({
+      end: cancelledAndClosed(),
+      queries: 1,
+      signals: [[TUNNEL_PID, 'SIGTERM']],
+      recordAtSignal: ['途中'],
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1425,6 +1470,35 @@ describe('remote の前の記録と、替わった記録（Issue #5020）', () =
       signals: [[TUNNEL_PID, 'SIGTERM']],
       during: '途中',
       textKept: true,
+    });
+  });
+
+  it('前の記録が在っても、待つ間に別の記録に替わった後の失敗は、前の記録に戻さず、別の記録を残す', async () => {
+    const world = freshWorld();
+    world.onServerStart = () => {
+      putRecord(world, tunnelRecord(world, EARLIER_PID));
+    };
+    const door = openWithoutUrl(world);
+    let during: RecordKind | null = null;
+    let otherText = '替わらなかった';
+    door.onQuery = (query) => {
+      if (query !== 1) return;
+      during = world.recordKind();
+      otherText = putRecord(world, tunnelRecord(world, OTHER_PID));
+    };
+    const end = world.end(await runUp('cloudflare'));
+    expect({
+      exit: end.exit,
+      doorOpen: end.doorOpen,
+      signals: door.signals,
+      during,
+      text: world.recordText(),
+    }).toStrictEqual({
+      exit: 3,
+      doorOpen: false,
+      signals: [[TUNNEL_PID, 'SIGTERM']],
+      during: '途中',
+      text: otherText,
     });
   });
 
@@ -2129,6 +2203,64 @@ describe('remote をもう一度実行した時の前の公開（Issue #5020）'
         security: [],
       })
     );
+  });
+
+  it('前の記録を権限で読めない時は、新しい口を閉じ、記録の道と理由を知らせ、前の記録に触らずに 3', async () => {
+    const world = freshWorld();
+    const { door } = openAfterTunnel(world, 'ours');
+    const text = putTunnel(world);
+    world.recordReadsFail = true;
+    const exit = await runUp('cloudflare');
+    world.recordReadsFail = false;
+    expect({
+      end: reopenEnd(world, exit, { tunnel: door }),
+      signals: door.signals,
+      queries: door.queries,
+    }).toStrictEqual({
+      end: refused({
+        steps: [
+          'サーバーを起こす',
+          '新しい口を開く',
+          '新しい口を閉じる',
+          '起こしたサーバーを止める',
+        ],
+        serverStarts: 1,
+        opened: 1,
+        record: text,
+        said: [
+          STARTING_LINE,
+          'Failed to record the remote session: ' +
+            `EACCES: permission denied, open '${world.recordPath}'`,
+        ],
+        security: [],
+      }),
+      signals: [[TUNNEL_PID, 'SIGTERM']],
+      queries: 0,
+    });
+  });
+
+  it('記録の道がディレクトリの時は、新しい口を閉じ、記録の道と理由を知らせ、ディレクトリを残して 3', async () => {
+    const world = freshWorld();
+    const door = openCloudflare(world);
+    mkdirSync(world.recordPath);
+    const exit = await runUp('cloudflare');
+    expect({
+      end: world.end(exit),
+      signals: door.signals,
+      queries: door.queries,
+      directoryKept: statSync(world.recordPath).isDirectory(),
+    }).toStrictEqual({
+      end: failedEnd({
+        record: '読めない',
+        said: [
+          'Failed to record the remote session: ' +
+            `EISDIR: illegal operation on a directory, read '${world.recordPath}'`,
+        ],
+      }),
+      signals: [[TUNNEL_PID, 'SIGTERM']],
+      queries: 0,
+      directoryKept: true,
+    });
   });
 
   it('[対照] 認証ありのサーバーが動作中の時は、前の口に触らずに 2', async () => {
