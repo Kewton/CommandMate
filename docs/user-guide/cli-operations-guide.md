@@ -4482,12 +4482,16 @@ commandmate remote status --json                # 機械可読出力
   上の手順で片付かない時は、場面に合わせて次のようにします。
 
   - **`remote stop` が exit 4 のままの時**: 画面には、閉じられなかった理由（警告の行、または `Failed to close the <Provider> session: <理由>`）と、次にする事の行が出ます。最後の行で分かれます
-    - `If that keeps failing, check <手がかり> yourself. Only after you know that the session is closed, delete <記録の道>.` と出た時: その前の行に `The state file was kept so "commandmate remote stop" can be retried.` と出ていて、記録は残っています。警告に `could not confirm that it is closed:` が在れば、先に次の「Tailscale の警告に」の項目を見てください。ほかの時は、`commandmate remote stop` をもう一度実行します。まだ 4 なら、`check` の後の手がかり（`process <番号>`、または Serve の `<キー> -> <向き先>`）を使い、手順 3 の見方で、口が残っているかを自分で調べます。残っていて自分の物なら、手順 3 の方法で閉じて、`commandmate remote stop` をもう一度実行します。それでも 4 の時は、**口が閉じたと分かった後にだけ**、`delete` の後に出たファイル（例: `~/.commandmate/remote.json`。置き場は入れ方で変わります）を消します
+    - `If that keeps failing, check <手がかり> yourself. Only after you know that the session is closed, delete <記録の道>.` と出た時: その前の行に `The state file was kept so "commandmate remote stop" can be retried.` と出ていて、記録は残っています。Tailscale の警告が出ていて、`could not confirm that it is closed:` か `Make sure Tailscale is running and connected, then try once more` を含むなら、先に下の「Tailscale の警告に」で始まる 2 つの項目を見てください。ほかの時は、`commandmate remote stop` をもう一度実行します。まだ 4 なら、`check` の後の手がかり（`process <番号>`、または Serve の `<キー> -> <向き先>`）を使い、手順 3 の見方で、口が残っているかを自分で調べます。残っていて自分の物なら、手順 3 の方法で閉じて、`commandmate remote stop` をもう一度実行します。それでも 4 の時は、**口が閉じたと分かった後にだけ**、`delete` の後に出たファイル（例: `~/.commandmate/remote.json`。置き場は入れ方で変わります）を消します
     - `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。別の端末の公開の記録かもしれないので、**記録のファイルを消さず、`commandmate remote stop` ももう一度実行しないでください**。下の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
-  - **Tailscale の警告に `could not confirm that it is closed:` と出た時**: この PC が、公開した時の名前で Tailscale につながっていると確かめられていません。切れている時や別のアカウントの時は、口が残っていても設定に出ない事があるので、閉じたとは言わずに記録を残します。`remote stop` は exit 4、`remote` は exit 3 で終わります。警告の続きで分かれます
-    - `Connect Tailscale as <ホスト名> again, then try once more` と出た時: Tailscale がつながっていないか、状態を読めません。`<ホスト名>` の名前でつなぎ直してから、`commandmate remote stop` をもう一度実行してください
-    - `this node is now <今の名前>, not <ホスト名>. Switch Tailscale back to the account that has <ホスト名>, then try once more. If you renamed this node, check it yourself with "tailscale serve status"` と出た時: 別のアカウントに替わっているか、この PC の名前が変わっています。つなぎ直しでは直りません。元のアカウントへ戻してから、`commandmate remote stop` をもう一度実行してください。名前を変えたのなら、`tailscale serve status` で、口が残っていないかを自分で確かめてください
-    - 元の名前へ戻せない時（tailnet から抜けた、Tailscale を消した、名前を変えたなど）: 何度実行しても閉じたとは出ません。口が閉じていると自分で確かめた後にだけ、画面の `delete` の後に出たファイルを消してください
+  - **Tailscale の警告に `could not confirm that it is closed:` と出た時**: この PC が、公開した時の名前で Tailscale につながっていると確かめられていません。切れている時や別のアカウントの時は、口が残っていても設定に出ない事があるので、閉じたとは言わずに記録を残します。`remote stop` は exit 4、`remote` は exit 3 で終わります（期限切れの `remote status` が閉じる時は 0 のままです）。警告の続きで分かれます
+    - `Connect Tailscale as <ホスト名> again, then try once more` と出た時: Tailscale がつながっていないか、状態を読めないか、この PC に MagicDNS の名前がありません。警告に `this node has no MagicDNS name` と在れば、下の「MagicDNS を切った時」を見てください。ほかの時は、`<ホスト名>` の名前でつなぎ直してから、`commandmate remote stop` をもう一度実行してください
+    - `this node is now <今の名前>, not <ホスト名>. Switch Tailscale back to the account that has <ホスト名>, then try once more. If you renamed this node, check it yourself with "tailscale serve status"` と出た時: 別のアカウントに替わっているか、この PC の名前が変わっています。つなぎ直しでは直りません。元のアカウントへ戻してから、`commandmate remote stop` をもう一度実行してください。名前を変えたのなら、`tailscale serve status` で、口が残っていないかを自分で確かめてください。この時、**手順 3 の `off` は打たないでください**。元の名前ではなく、今の名前の `/` に効くためです。PC の名前を元へ戻してから、`commandmate remote stop` をもう一度実行してください
+    - MagicDNS を切った時: 元の名前が無くなるので、閉じたと確かめられません。MagicDNS を入れ直せば直る見込みです。まず入れ直して、`commandmate remote stop` をもう一度実行してください
+    - 元の名前へ戻せない時（tailnet から抜けた、Tailscale を消した、変えた名前を元に戻せない、切った MagicDNS を入れ直せないなど）: 何度実行しても閉じたとは出ません。口が閉じていると自分で確かめた後にだけ、`remote stop` の画面の `delete` の後に出たファイルを消してください
+  - **Tailscale の警告に `Make sure Tailscale is running and connected, then try once more` と出た時**: Serve の設定を読めなかったので、閉じたと確かめられていません。Tailscale のアプリが動いていて、つながっているかを見てから、`commandmate remote stop` をもう一度実行してください。記録は残っています（最後の行に `It is not recorded` か `It is no longer recorded` と出た時は別です。次の項目を見てください）。警告の前半で、どこまで進んだかが分かります
+    - `the serve configuration could not be read, so it was left alone (<理由>).`: 閉じる前に読めませんでした。設定には触っていないので、口は残っているおそれがあります
+    - `could not check that it was removed: <理由>.`: 外すコマンドを打った後に読めませんでした。口が閉じたかは分かりません。外すコマンドも失敗していれば、`<理由>` の後に、その理由が `(<理由>)` の形で付きます
   - **画面に `It is not recorded` か `It is no longer recorded` と出た時**: `remote stop` では閉じられません。手がかりは、同じ行の `Check` の後（`process <番号>`、または Serve の `<キー> -> <向き先>`）にしかありません。控えておき、手順 3 の見方で自分の物と確かめてから閉じてください
   - **記録を権限で読めない時**: `commandmate remote` は公開せず、`Failed to record the remote session:` の後に理由と記録の道を出して exit 3 で終わります。そのファイルの権限を直して手順 1 からやり直すか、手順 3 で口が閉じていると確かめてから、そのファイルを消してください
   - **記録の字が壊れている・知らない版の時**: `commandmate remote` は記録を「前の公開」と数えず、そのまま新しい公開へ進みます。前の口が残っていると、`--auth remote-only` で公開した時に、**認証なしで外から届く事があります**（Issue #5021）。先に手順 3 で、口が残っていないかを確かめてください
@@ -4617,7 +4621,14 @@ This session was still being opened when it was recorded. If no "commandmate rem
 
 #### 期限切れで閉じるのは「外への口」だけ
 
-`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider が閉じられます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider を閉じにいきます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+
+閉じられなかった時は、`The remote session expired but could not be closed:` で始まる警告と、在ればその理由の行が出ます。**外への口は、まだ開いているおそれがあります**。終了コードは 0 のままなので、最後の行を見てください。
+
+- `Run "commandmate remote stop" to try closing it again.` と出た時: 記録は残っています。`commandmate remote stop` で、もう一度閉じてください。閉じられなければ、上の「片付かない場合」を見てください
+- `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。`commandmate remote stop` は実行せず、同じ行の `Check` の後の手がかりを控えて、上の「片付かない場合」の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
+
+`--json` では、これらの行は出ません。`.remote.closed` が `false` なら、閉じられていません。
 
 認証の期限はサーバの起動から数え、画面と `remote status` に出る期限は公開の後から数えます。サーバの起動に時間が掛かると、表示の期限より最大 5 分ほど早く認証が切れます。
 
