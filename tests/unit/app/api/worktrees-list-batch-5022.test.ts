@@ -8,7 +8,7 @@
  * returns, so an answer tells which read it came from. Times are milliseconds of
  * the fake clock, which starts at 0.
  *
- * [先に赤] fails before the fix; [対照] holds before and after it.
+ * A title that begins with [対照] held before the fix too.
  *
  * @vitest-environment node
  */
@@ -166,7 +166,7 @@ afterEach(() => {
 });
 
 describe('[#5022] requests that share a read', () => {
-  it('[先に赤] S1: five requests within 3ms cause one read of the DB, of list-sessions and of each status', async () => {
+  it('S1: five requests within 3ms cause one read of the DB, of list-sessions and of each status', async () => {
     const asked: Asked[] = [];
     for (const at of [0, 1, 2, 3, 3]) {
       await until(at);
@@ -187,7 +187,7 @@ describe('[#5022] requests that share a read', () => {
     });
   });
 
-  it('[先に赤] S3: four requests that come during a read share the one after it', async () => {
+  it('S3: four requests that come during a read share the one after it', async () => {
     const asked = [ask()];
     for (const at of [500, 600, 700, 800]) {
       await until(at);
@@ -202,7 +202,7 @@ describe('[#5022] requests that share a read', () => {
     });
   });
 
-  it('[先に赤] S4: a failure reaches the two that shared the read, and the next request succeeds', async () => {
+  it('S4: a failure reaches the two that shared the read, and the next request succeeds', async () => {
     failingReads = [1];
     const asked = [ask()];
     await until(5);
@@ -217,7 +217,7 @@ describe('[#5022] requests that share a read', () => {
     });
   });
 
-  it('[先に赤] questions with the same answer share a read', async () => {
+  it('questions with the same answer share a read', async () => {
     const statusOff = ['0', 'false', 'no', 'off', '0&include=review'].map((value) => ask(`?includeStatus=${value}`));
     await until(5_000);
     const readsForStatusOff = begun.length;
@@ -237,7 +237,7 @@ describe('[#5022] requests that share a read', () => {
 });
 
 describe('[#5022] when the next read begins', () => {
-  it('[先に赤] a request that comes during a read is read for the moment that read ends', async () => {
+  it('a request that comes during a read is read for the moment that read ends', async () => {
     const asked = [ask()];
     await until(500);
     asked.push(ask());
@@ -249,7 +249,19 @@ describe('[#5022] when the next read begins', () => {
     });
   });
 
-  it('[先に赤] a request that meets a 40-second read waits 15 seconds and no longer', async () => {
+  it('a request that comes 10ms before a read ends does not wait 20ms of its own', async () => {
+    const asked = [ask()];
+    await until(1_010);
+    asked.push(ask());
+    await finish();
+
+    expect({ starts: readStarts(), answers: await answersOf(asked) }).toEqual({
+      starts: [20, 1_020],
+      answers: ['read 1', 'read 2'],
+    });
+  });
+
+  it('a request that meets a 40-second read waits 15 seconds and no longer', async () => {
     readMs = (read) => (read === 1 ? 40_000 : 1_000);
     const asked = [ask()];
     await until(500);
@@ -278,14 +290,14 @@ describe('[#5022] when the next read begins', () => {
     return { starts: readStarts(), answers: await answersOf(asked) };
   }
 
-  it('[先に赤] an overtaken read that ends well during the next one does not let a third begin early', async () => {
+  it('an overtaken read that ends well during the next one does not let a third begin early', async () => {
     expect(await endOvertakenReadDuringTheNext()).toEqual({
       starts: [20, 15_500, 45_500],
       answers: ['read 1', 'read 2', 'read 3', 'read 3'],
     });
   });
 
-  it('[先に赤] an overtaken read that fails during the next one does not let a third begin early', async () => {
+  it('an overtaken read that fails during the next one does not let a third begin early', async () => {
     failingReads = [1];
 
     expect(await endOvertakenReadDuringTheNext()).toEqual({
@@ -296,7 +308,7 @@ describe('[#5022] when the next read begins', () => {
 });
 
 describe('[#5022] the records of a read', () => {
-  it('[先に赤] list:timing and list:slow are logged once per read, without the time spent waiting', async () => {
+  it('list:timing and list:slow are logged once per read, without the time spent waiting', async () => {
     ask();
     for (const at of [500, 600]) {
       await until(at);

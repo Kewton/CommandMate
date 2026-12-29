@@ -8,7 +8,7 @@
  * list has caught up with. Times are milliseconds of the fake clock; the hook is
  * mounted at 0.
  *
- * [先に赤] fails before the fix; [対照] holds before and after it.
+ * A title that begins with [対照] held before the fix too.
  *
  * @vitest-environment jsdom
  */
@@ -94,12 +94,17 @@ function write(): void {
   version += 1;
 }
 
-/** A message is stored and pushed to the screen. */
-function pushMessage(): void {
+/** Something is stored, and `event` tells the screen. */
+function push(event: Record<string, unknown>): void {
   write();
   act(() => {
-    for (const listener of [...realtime.listeners]) listener({ type: 'message', worktreeId: 'wt-1' });
+    for (const listener of [...realtime.listeners]) listener({ worktreeId: 'wt-1', ...event });
   });
+}
+
+/** A message is stored and pushed to the screen. */
+function pushMessage(): void {
+  push({ type: 'message' });
 }
 
 /** Advance the clock in slices, so that React commits what each of them brought. */
@@ -172,7 +177,7 @@ afterEach(() => {
 });
 
 describe('[#5022] pushes that come close together', () => {
-  it('[先に赤] C1: ten messages 30ms apart cause at most two reads, one at a time, and the last one shows', async () => {
+  it('C1: ten messages 30ms apart cause at most two reads, one at a time, and the last one shows', async () => {
     replyTo = () => ({ ms: 1_500 });
     const screen = mount();
     await until(2_000);
@@ -191,7 +196,7 @@ describe('[#5022] pushes that come close together', () => {
     });
   });
 
-  it('[先に赤] C2: the list keeps moving under messages that do not stop, from 500ms after the first', async () => {
+  it('C2: the list keeps moving under messages that do not stop, from 500ms after the first', async () => {
     replyTo = () => ({ ms: 1_500 });
     const screen = mount();
     await until(2_000);
@@ -214,7 +219,22 @@ describe('[#5022] pushes that come close together', () => {
     }).toEqual({ firstReadAt: 2_500, movedMeanwhile: true, together: 1, shown: 'v50' });
   });
 
-  it('[先に赤] a refresh() right after a message reads at once, and the message adds no read of its own', async () => {
+  it('a message, an updated message and the stop of one agent within 500ms share a read', async () => {
+    const screen = mount();
+    await until(2_000);
+
+    const before = starts.length;
+    push({ type: 'message' });
+    await run(200);
+    push({ type: 'message_updated' });
+    await run(200);
+    push({ type: 'session_status_changed', isRunning: false, cliTool: 'claude', instance: 'claude' });
+    await run(5_000);
+
+    expect({ starts: starts.slice(before), shown: screen.shown() }).toEqual({ starts: [2_500], shown: 'v3' });
+  });
+
+  it('a refresh() right after a message reads at once, and the message adds no read of its own', async () => {
     const screen = mount();
     await until(2_000);
 
@@ -228,7 +248,7 @@ describe('[#5022] pushes that come close together', () => {
     expect({ starts: starts.slice(before), shown: screen.shown() }).toEqual({ starts: [2_000], shown: 'v1' });
   });
 
-  it('[先に赤] nothing is read when the cache is disabled before the messages are read for', async () => {
+  it('nothing is read when the cache is disabled before the messages are read for', async () => {
     const screen = mount();
     await until(2_000);
 
@@ -239,6 +259,20 @@ describe('[#5022] pushes that come close together', () => {
     await run(5_000);
 
     expect(starts.length - before).toBe(0);
+  });
+
+  it('a read for a message that fails once the cache is disabled is not made again', async () => {
+    replyTo = (read) => (read === 2 ? { ms: 1_000, fails: true } : { ms: 100 });
+    const screen = mount();
+    await until(2_000);
+
+    pushMessage();
+    await until(3_000);
+    const runningWhenDisabled = open;
+    screen.rerender({ enabled: false });
+    await run(40_000, 500);
+
+    expect({ runningWhenDisabled, reads: starts.length }).toEqual({ runningWhenDisabled: 1, reads: 2 });
   });
 
   it('[対照] C3: a message that comes during a read shows after a later one', async () => {
@@ -269,7 +303,7 @@ describe('[#5022] pushes that come close together', () => {
 });
 
 describe('[#5022] a message whose read brings nothing to the screen', () => {
-  it('[先に赤] C5: the read for the last message fails, and a retry shows it before the next poll', async () => {
+  it('C5: the read for the last message fails, and a retry shows it before the next poll', async () => {
     replyTo = (read) => ({ ms: 100, fails: read === 2 });
     const screen = mount();
     await until(2_000);
@@ -281,7 +315,23 @@ describe('[#5022] a message whose read brings nothing to the screen', () => {
     expect({ reads: starts.length, shown: screen.shown() }).toEqual({ reads: 3, shown: 'v1' });
   });
 
-  it('[先に赤] a message in a read that lost to a failed refresh() shows after a later read', async () => {
+  it('a message in a read that is never answered shows after 30 seconds, with no other message', async () => {
+    replyTo = (read) => ({ ms: read === 2 ? NEVER : 100 });
+    const screen = mount();
+    await until(2_000);
+
+    const before = starts.length;
+    pushMessage();
+    // The poll of an idle, connected list comes at 60 seconds.
+    await until(40_000, 500);
+
+    expect({ starts: starts.slice(before), shown: screen.shown() }).toEqual({
+      starts: [2_500, 32_500],
+      shown: 'v1',
+    });
+  });
+
+  it('a message in a read that lost to a failed refresh() shows after a later read', async () => {
     // Read 2 holds the message. The refresh() at 3 seconds overtakes it, then fails.
     replyTo = (read) => {
       if (read === 2) return { ms: 2_000 };
@@ -304,7 +354,7 @@ describe('[#5022] a message whose read brings nothing to the screen', () => {
 });
 
 describe('[#5022] reads slower than what asks for them', () => {
-  it('[先に赤] C6: with no push, reads of 6 seconds under a 5-second poll still move the list', async () => {
+  it('C6: with no push, reads of 6 seconds under a 5-second poll still move the list', async () => {
     realtime.api.connected = false;
     realtime.api.status = 'disconnected';
     sessionRunning = true;
@@ -328,7 +378,7 @@ describe('[#5022] reads slower than what asks for them', () => {
     });
   });
 
-  it('[先に赤] a read given up after 30 seconds that ends later does not let two others run together', async () => {
+  it('a read given up after 30 seconds that ends later does not let two others run together', async () => {
     // Read 2 is given up, and ends at about 38 seconds, in the middle of read 3.
     replyTo = (read) => {
       if (read === 2) return { ms: 35_500, lost: true };
@@ -350,6 +400,56 @@ describe('[#5022] reads slower than what asks for them', () => {
       runningWhenTheLastCame: 1,
       together: 1,
       shown: 'v3',
+    });
+  });
+
+  /**
+   * Two refresh() calls overlap, and the older read ends first: read 2 runs from 2
+   * to 3 seconds, read 3 from 2.5 to 7.5 seconds. Neither includes a push.
+   */
+  async function overlapTwoRefreshes(screen: ReturnType<typeof mount>): Promise<void> {
+    replyTo = (read) => ({ ms: [100, 1_000, 5_000][read - 1] ?? 100 });
+    for (const at of [2_000, 2_500]) {
+      await until(at);
+      act(() => {
+        void screen.result.current.refresh();
+      });
+    }
+  }
+
+  it('a message that comes after an overtaken read ended still waits for the one that runs', async () => {
+    const screen = mount();
+    await overlapTwoRefreshes(screen);
+
+    await until(3_500);
+    const runningWhenItCame = open;
+    pushMessage();
+    await until(10_000);
+
+    expect({ runningWhenItCame, starts: starts.slice(1), shown: screen.shown() }).toEqual({
+      runningWhenItCame: 1,
+      starts: [2_000, 2_500, 8_000],
+      shown: 'v1',
+    });
+  });
+
+  it('a poll that comes after an overtaken read ended is still skipped for the one that runs', async () => {
+    realtime.api.connected = false;
+    realtime.api.status = 'disconnected';
+    sessionRunning = true;
+    const screen = mount();
+    await overlapTwoRefreshes(screen);
+
+    // The first list came at 100ms, so the polls come at 5,100ms and 10,100ms.
+    await until(5_000);
+    const runningBeforeThePoll = open;
+    write();
+    await until(11_000);
+
+    expect({ runningBeforeThePoll, starts: starts.slice(1), shown: screen.shown() }).toEqual({
+      runningBeforeThePoll: 1,
+      starts: [2_000, 2_500, 10_100],
+      shown: 'v1',
     });
   });
 
