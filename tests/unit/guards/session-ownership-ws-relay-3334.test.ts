@@ -444,6 +444,7 @@ describe('[#3334] terminal snapshot push', () => {
   it('reads and pushes its own session (negative control)', async () => {
     const frames = await watchingTab();
     fakeTmux.addSession(SESSION, WORKTREE_PATH);
+    fakeTmux.setPane(SESSION, '• a reply\n\n› \n');
 
     await broadcastTerminalSnapshot(WORKTREE_ID, CLI_TOOL);
     await settle();

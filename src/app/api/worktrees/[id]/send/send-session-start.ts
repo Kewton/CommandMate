@@ -22,6 +22,7 @@ import {
   isSessionLaunchModelMismatchError,
   isSessionLaunchRoleMismatchError,
 } from '@/lib/session/session-launch-flight';
+import { isSessionStateUnreadableError, sessionStateUnreadableBody } from '@/lib/session/session-state-unreadable';
 import { readRoleLaunchRefusal, ROLE_LAUNCH_REFUSED_CODE } from '@/lib/agent-roles/launch-errors';
 import { recordLaunchBoundaries, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import { isPaneBackAtShell } from './pane-shell';
@@ -255,6 +256,12 @@ export function answerSessionStartFailure(
       { error: error.message, code: SESSION_START_UNAVAILABLE_CODE },
       { status: 503 }
     );
+  }
+  // Issue #5027: the session is there and its screen could not be read, so the
+  // start neither used nor replaced it. A 503 for the timeout's reason: nothing
+  // is broken, and the same request may go through in a moment.
+  if (isSessionStateUnreadableError(error)) {
+    return NextResponse.json(sessionStateUnreadableBody(error.message), { status: 503 });
   }
   return NextResponse.json(
     { error: `Failed to start ${cliTool.name} session: ${getErrorMessage(error)}` },

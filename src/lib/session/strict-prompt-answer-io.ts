@@ -82,7 +82,9 @@ export function createStrictRespondDeps(
         // Fresh, and written back to the capture cache at the width the payload
         // builder reads, so the payload below is of this capture.
         await captureSessionOutputFresh(worktreeId, cliToolId, STATUS_CAPTURE_LINES, instanceId);
-        payload = await buildCurrentOutput(db, worktreeId, cliToolId, instanceId);
+        // Issue #5027: an unread screen carries no prompt to match the token
+        // against, so the strict checks refuse it with their own reason.
+        payload = await buildCurrentOutput(db, worktreeId, cliToolId, instanceId, undefined, { acceptUnreadable: true });
       } catch (error) {
         return { ok: false, stage: 'capture', error: describeError(error) };
       }

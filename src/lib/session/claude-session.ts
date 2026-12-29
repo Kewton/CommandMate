@@ -51,6 +51,7 @@ import {
   SessionStartUnavailableError,
   isSafeSessionStartError,
 } from '@/lib/session/session-start-error';
+import { SessionStateUnreadableError } from '@/lib/session/session-state-unreadable';
 import { withLaunchScreenCleared } from '@/lib/session/launch-screen';
 import {
   answerUnderInstanceInputLock,
@@ -755,14 +756,15 @@ export async function isSessionHealthy(sessionName: string): Promise<HealthCheck
  *
  * @param sessionName - tmux session name
  * @returns true if session is healthy and can be reused, false if it was killed
- * @throws {Error} When the screen could not be read (Issue #5027): Claude may be
- *   working behind it, so the session is neither killed nor used
+ * @throws {SessionStateUnreadableError} When the screen could not be read
+ *   (Issue #5027): Claude may be working behind it, so the session is neither
+ *   killed nor used
  */
 async function ensureHealthySession(sessionName: string): Promise<boolean> {
   const result = await isSessionHealthy(sessionName);
   if (result.unreadable) {
     logger.warn('claude-session-unreadable', { sessionName, reason: result.reason });
-    throw new Error(
+    throw new SessionStateUnreadableError(
       `The screen of session '${sessionName}' could not be read, so it is not known whether Claude Code is ` +
         'running there. The session was left as it is and nothing was sent. Try again.'
     );

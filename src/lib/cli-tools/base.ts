@@ -5,7 +5,7 @@
 
 import { exec } from 'child_process';
 import { promisify } from 'util';
-import type { ICLITool, CLIToolType } from './types';
+import type { ICLITool, CLIToolType, NotRunningExplanation } from './types';
 import { resolveSessionName } from './session-name';
 import {
   capturePane,
@@ -13,6 +13,7 @@ import {
   getSessionWorkingDirectory,
   hasSession,
   killSession,
+  readSessionIdentity,
   reconcileSessionGeometry,
   sendSpecialKey,
   type SessionGeometryOptions,
@@ -240,6 +241,16 @@ export abstract class BaseCLITool implements ICLITool {
   async isRunning(worktreeId: string, instanceId?: string): Promise<boolean> {
     const sessionName = this.getSessionName(worktreeId, instanceId);
     return await hasSession(sessionName);
+  }
+
+  /**
+   * Issue #5027. Never `ended`: `isRunning` above calls a session whose tool has
+   * exited running, so a session that turns out to be there contradicts the
+   * "not running" being explained rather than explaining it.
+   */
+  async explainNotRunning(worktreeId: string, instanceId?: string): Promise<NotRunningExplanation> {
+    const { state } = await readSessionIdentity(this.getSessionName(worktreeId, instanceId));
+    return state === 'absent' ? 'absent' : 'unknown';
   }
 
   abstract sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void>;

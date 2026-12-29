@@ -121,6 +121,7 @@ import {
 } from './structured-status-merge';
 import { recordStructuredPrompt, recordUnclassifiedFrame } from './current-output-history-writers';
 import { trackDetectionDivergence } from './detection-divergence';
+import { SessionStateUnreadableError } from './session-state-unreadable';
 
 // Issue #3215: the response types live in `current-output-types`. Re-exported
 // under the same names so every existing import of this module keeps resolving.
@@ -166,6 +167,12 @@ const logger = createLogger('current-output-builder');
  *   the frame is read off the pane rather than a capture up to 5 s old
  *   (Issue #3956: `/current-output?fresh=1`, the same step as the WS streamer's
  *   `captureFreshPayload`). Absent, the cache answers as before.
+ * @param options.acceptUnreadable - Answer from whatever was read even when tmux
+ *   did not answer (Issue #5027). For the strict `respond` only, which judges
+ *   the reading itself and refuses to type on it.
+ * @throws {SessionStateUnreadableError} When tmux could not be asked, unless
+ *   `acceptUnreadable`: "not running" and an empty screen would both be read as
+ *   facts about a session that may be working.
  */
 export async function buildCurrentOutput(
   db: Database.Database,
@@ -173,12 +180,12 @@ export async function buildCurrentOutput(
   cliToolId: CLIToolType,
   instanceId?: string,
   resolution?: SessionTargetResolution,
-  options?: { freshCapture?: boolean },
+  options?: { freshCapture?: boolean; acceptUnreadable?: boolean },
 ): Promise<CurrentOutputPayload> {
   if (options?.freshCapture) {
     invalidateCache(CLIToolManager.getInstance().getTool(cliToolId).getSessionName(worktreeId, instanceId));
   }
-  const payload = await buildPayload(db, worktreeId, cliToolId, instanceId);
+  const payload = await buildPayload(db, worktreeId, cliToolId, instanceId, options?.acceptUnreadable === true);
   // Issue #3705: the payload's own writers asked after their awaits (see
   // `buildPayload`); the progress frame below is one more write, of the turn
   // the payload describes.
@@ -906,7 +913,8 @@ async function buildPayload(
   db: Database.Database,
   worktreeId: string,
   cliToolId: CLIToolType,
-  instanceId?: string,
+  instanceId: string | undefined,
+  acceptUnreadable: boolean,
 ): Promise<CurrentOutputPayload> {
   const resolvedInstanceId = instanceId ?? cliToolId;
   const manager = CLIToolManager.getInstance();
@@ -932,6 +940,12 @@ async function buildPayload(
   // Never thrown outside a poller snapshot (`maySnapshotPublish`).
   if (!maySnapshotPublish()) throw new RetiredSnapshotError();
   if (!running) {
+    // Issue #5027: `isRunning` says no for a session tmux could not be asked
+    // about, too. Asked before the latch below is dropped, because that session
+    // may be working and its last verdict is then the only one there is.
+    const why = acceptUnreadable ? undefined : await cliTool.explainNotRunning?.(worktreeId, instanceId);
+    if (!maySnapshotPublish()) throw new RetiredSnapshotError();
+    if (why === 'unknown') throw new SessionStateUnreadableError();
     // Issue #1926: the latch describes a process, and this one is gone. Dropped
     // rather than aged out so the next session on this key starts with no
     // history instead of inheriting the last one's verdict.
@@ -959,7 +973,8 @@ async function buildPayload(
       // Issue #1926: `'positive'` is not a formality here. tmux was asked and
       // answered — the absence of the session is a fact this layer observed,
       // not a pattern that failed to match, which is the whole distinction §4 D1
-      // is drawing.
+      // is drawing. (Issue #5027: with `acceptUnreadable` it may not have
+      // answered; that caller reads the frame, not this.)
       statusEvidence: 'positive',
       lastKnownStatus: null,
       lastKnownStatusAt: null,
@@ -999,10 +1014,23 @@ async function buildPayload(
   const sessionState = getSessionState(db, worktreeId, resolvedInstanceId);
   const lastCapturedLine = sessionState?.lastCapturedLine || 0;
 
-  const output = await captureSessionOutput(worktreeId, cliToolId, STATUS_CAPTURE_LINES, instanceId);
-  // Issue #3705: the last `await` of the build. Everything below it, through
-  // `observeStatusEvidence`, runs without one.
+  let output: string;
+  try {
+    output = await captureSessionOutput(worktreeId, cliToolId, STATUS_CAPTURE_LINES, instanceId);
+  } catch (error: unknown) {
+    // Issue #5027: a session that ended between the two reads fails here as well,
+    // and stays the failure it was. Only one nobody can vouch for is "not known".
+    const why = acceptUnreadable ? undefined : await cliTool.explainNotRunning?.(worktreeId, instanceId);
+    if (!maySnapshotPublish()) throw new RetiredSnapshotError();
+    if (why === 'unknown') throw new SessionStateUnreadableError();
+    throw error;
+  }
+  // Issue #3705: the last `await` of a build whose screen was read. Everything
+  // below it, through `observeStatusEvidence`, runs without one.
   if (!maySnapshotPublish()) throw new RetiredSnapshotError();
+  // Issue #5027: exactly `''` is what a capture that timed out leaves. A blank
+  // pane is not that — tmux prints a newline for each of its rows — so no trim.
+  if (output === '' && !acceptUnreadable) throw new SessionStateUnreadableError();
   const lines = output.split('\n');
   const totalLines = lines.length;
 

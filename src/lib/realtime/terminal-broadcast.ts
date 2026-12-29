@@ -19,6 +19,7 @@ import { CLIToolManager } from '@/lib/cli-tools/manager';
 import { getOrInitGlobal } from '../global-state';
 import { findTerminalSessionRefusal } from './terminal-session-ownership';
 import { RetiredSnapshotError, maySnapshotPublish } from '@/lib/polling/poller-owner';
+import { isSessionStateUnreadableError } from '@/lib/session/session-state-unreadable';
 
 const logger = createLogger('terminal-broadcast');
 
@@ -77,6 +78,11 @@ export async function broadcastTerminalSnapshot(
   } catch (error) {
     if (error instanceof RetiredSnapshotError) {
       logger.info('terminal-snapshot:retired', { worktreeId, cliToolId, instanceId });
+      return;
+    }
+    // Issue #5027: nothing was read, so the tabs keep the screen they have.
+    if (isSessionStateUnreadableError(error)) {
+      logger.info('terminal-snapshot:unreadable', { worktreeId, cliToolId, instanceId });
       return;
     }
     logger.error('terminal-snapshot:failed', {
@@ -140,7 +146,8 @@ function snapshotFingerprint(payload: Awaited<ReturnType<typeof buildCurrentOutp
  * under the same name (#2865), the next tick would capture that server's pane
  * and push it to this server's tabs. Asked before every capture, with the same
  * check the WebSocket terminal uses; a refused session is not read and nothing
- * is pushed — the HTTP poll (which answers 409) says what happened.
+ * is pushed — the HTTP poll (which answers 409, or 503 when the owner could not
+ * be asked, Issue #5027) says what happened.
  */
 async function isPushableSession(
   worktreeId: string,
@@ -241,6 +248,11 @@ export async function broadcastTerminalSnapshotAfterInteraction(
       }
     }
   } catch (error) {
+    // Issue #5027: nothing was read, so the tabs keep the screen they have.
+    if (isSessionStateUnreadableError(error)) {
+      logger.info('terminal-snapshot:unreadable', { worktreeId, cliToolId, instanceId });
+      return;
+    }
     logger.error('terminal-snapshot:interaction-refresh-failed', {
       worktreeId,
       cliToolId,

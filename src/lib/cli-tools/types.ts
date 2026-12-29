@@ -220,6 +220,15 @@ export function deriveSessionSuffix(instanceId: string, cliTool: CLIToolType): s
 }
 
 /**
+ * Why {@link ICLITool.isRunning} said no (Issue #5027).
+ *
+ * - `absent`: tmux said there is no such session.
+ * - `ended`: the session is there and its screen shows the tool has exited.
+ * - `unknown`: neither was established, so "not running" is not a fact.
+ */
+export type NotRunningExplanation = 'absent' | 'ended' | 'unknown';
+
+/**
  * SWE CLIツールの共通インターフェース
  */
 export interface ICLITool {
@@ -245,6 +254,18 @@ export interface ICLITool {
    * @returns 実行中の場合true
    */
   isRunning(worktreeId: string, instanceId?: string): Promise<boolean>;
+
+  /**
+   * Asks again after {@link isRunning} answered false, to tell a session that is
+   * gone from one tmux could not be asked about (Issue #5027): `isRunning` has
+   * only a boolean to say both with.
+   *
+   * Optional: a tool without it keeps "not running" as the whole answer.
+   *
+   * @param worktreeId - Worktree ID
+   * @param instanceId - Agent instance ID. Defaults to the primary instance.
+   */
+  explainNotRunning?(worktreeId: string, instanceId?: string): Promise<NotRunningExplanation>;
 
   /**
    * 新しいセッションを開始
