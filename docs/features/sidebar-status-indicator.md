@@ -170,8 +170,9 @@ tmux が時間内に答えない間は、**最後に確かめた状態を最長 
 - スマホのヘッダーは、道具ごとの一番古い時刻を出します。同じ道具の別名のエージェントが在ると、タブの読み上げと違う事が
   在ります。
 - `commandmate ls`・`commandmate peers` の表には印が出ません。`commandmate ls --json` の `heldSince` で見分けます。
-  `commandmate peers` は `--json` にも出ません。「不明」は、どちらの表でも `ready` と出ます。`commandmate ls` は理由の欄に
-  `default (no evidence)` と出ます（同じ道具のエージェントが 2 つ以上在ると `-`）。`commandmate peers` には理由の欄が在りません。
+  `commandmate peers` は `--json` にも出ません。「不明」は、どちらの表でも `ready` と出ます。`commandmate ls` は理由の欄に、
+  `default (no evidence)` のように、`(no evidence)` の付いた理由が出ます（同じ道具のエージェントが 2 つ以上在ると `-`）。
+  `commandmate peers` には理由の欄が在りません。
 - Review・コマンドパレット・リポジトリのタブには時刻が出ません。
 - Sessions の一覧では、「準備完了」のエージェントは「+N」に畳まれるので、時刻が見えません。
 - 待ちの知らせが届いた直後は、次の更新（最長 20 秒）まで、前の時刻が付いたままの事が在ります。

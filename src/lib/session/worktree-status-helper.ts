@@ -222,7 +222,9 @@ export interface CliToolSessionStatus {
    * **The key is omitted rather than set to null when nothing is known**, for
    * the reason {@link model} gives: these objects are compared with `toEqual` in
    * existing suites, and a session that is not running (or whose capture threw)
-   * has no frame to have read. Same per-instance rule too — see
+   * has no frame to have read. One status has the key without a frame (Issue
+   * #5027): the session is on the list, its liveness could not be read, and no
+   * earlier status is held. Same per-instance rule too — see
    * {@link mergeSessionStatus}.
    */
   statusEvidence?: StatusEvidence;
@@ -235,7 +237,8 @@ export interface CliToolSessionStatus {
    * REASON column.
    *
    * Deliberately the SCRAPER's reason, not a `hook_` one: the reason is read
-   * from `detectSessionStatus` alone, and labelling a scraper verdict with a
+   * from `detectSessionStatus` alone (but for the status without a frame that
+   * {@link statusEvidence} names, which is `default`), and labelling a scraper verdict with a
    * structured reason would misreport which layer decided. The merged reason is
    * on `CurrentOutputResponse.sessionStatusReason`. Since Issue #3377 the
    * agent's turn is folded into `isProcessing` (through `mergeStructuredStatus`,
@@ -260,7 +263,8 @@ export interface CliToolSessionStatus {
    * NOT `statusEvidence === 'none'`: an idle composer whose idle rule declined
    * to vouch for it is `'none'` and classified (Issue #2011).
    *
-   * **Present, and `true`, only for an unclassified frame; omitted otherwise** —
+   * **Present, and `true`, only for an unclassified frame and for the status
+   * without one that {@link statusEvidence} names; omitted otherwise** —
    * the key-omission rule {@link model} follows, for its reason (existing suites
    * compare these objects with `toEqual`), so every classified status object is
    * byte-identical to its pre-#2775 self. Unlike the four #1926 fields it

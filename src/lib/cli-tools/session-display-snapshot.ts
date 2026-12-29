@@ -202,8 +202,10 @@ async function readSharedLiveness(
 
   const verdict = judgeLivenessCapture(capture, spec);
   const text = 'output' in capture && typeof capture.output === 'string' ? capture.output : '';
-  // "It has ended" has to rest on a screen taken just now. A blank one may be a
-  // redraw caught half way, so it counts only when the retake is blank as well.
+  // "It has ended" has to rest on a screen taken just now. When the first one this
+  // read takes is blank, it may be a redraw caught half way, so it counts only if
+  // the retake is blank as well. A retake is not taken again: after a screen from
+  // the cache or another reader was turned down, a blank one counts as it is.
   // A failure of its own is not asked again: that could cost a second timeout.
   const isBlank = text !== '' && stripAnsi(text).trim() === '';
   const settled = own.taken ? verdict.alive || !isBlank : verdict.alive && text !== '';

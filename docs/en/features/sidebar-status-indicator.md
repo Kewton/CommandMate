@@ -94,8 +94,8 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
   the tab says to a screen reader.
 - The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
   tells it apart. `commandmate peers` does not have it in `--json` either. "Unknown" is `ready` in both tables.
-  `commandmate ls` has `default (no evidence)` in its reason column (`-` with two or more agents of the same tool);
-  `commandmate peers` has no such column.
+  The reason column of `commandmate ls` has a reason marked `(no evidence)`, such as `default (no evidence)` (`-` with two
+  or more agents of the same tool); `commandmate peers` has no such column.
 - Review, the command palette and the repository tabs do not show the time.
 - In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
 - Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).
