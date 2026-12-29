@@ -252,7 +252,7 @@ describe('Issue #5025: the lines within the deadline', () => {
     });
   });
 
-  it('[先に赤] mem の情報源の読みが投げた時は、その 1 行を項目に数えず、3 行を読めなかった事にして聞く', async () => {
+  it('mem の情報源の読みが投げた時は、その 1 行を項目に数えず、3 行を読めなかった事にして聞く', async () => {
     openPending();
     const mem: BriefSourceReader = () => {
       throw new Error('mem store gone');
@@ -304,13 +304,13 @@ describe('Issue #5025: a membership that does not return is never "nothing to as
       .filter(({ logger, args }) => logger === 'handoff/preview' && args[0] === 'start-preview-timed-out')
       .map(({ args }) => args);
 
-  it('[先に赤] 最初の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
+  it('最初の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
     openPending();
     await previewWithin({}, (nth) => nth === 1);
     expect(records()).toEqual([['start-preview-timed-out', { stage: 'first', elapsedMs: 1_100 }]]);
   });
 
-  it('[先に赤] 最後の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
+  it('最後の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
     openPending();
     let linesRead = false;
     const state: BriefSourceReader = (ctx) => {

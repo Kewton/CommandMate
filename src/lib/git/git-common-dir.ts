@@ -122,7 +122,8 @@ const MAX_REMEMBERED = 512;
 const remembered = new Map<string, { evidence: string; commonDir: string }>();
 
 type EvidenceReading =
-  | { kind: 'evidence'; evidence: string }
+  /** `commonDir`: the one the files read point at, whether or not git accepts them. */
+  | { kind: 'evidence'; evidence: string; commonDir: string }
   /** The path itself is not there. */
   | { kind: 'missing-path' }
   /** Something could not be read, or git reads a file the evidence does not cover. */
@@ -154,8 +155,12 @@ export async function probeGitCommonDirRemembered(repoPath: string): Promise<Git
   // The directory may have been replaced while git was starting, so the answer belongs to
   // this evidence only if it still holds. No await from here to the write: what is written
   // is current, and a slower, older question cannot replace a newer answer.
+  //
+  // And only if git answered the common dir the evidence points at. Past a damaged `.git`
+  // it answers with an outer repository, whose own files the evidence does not cover: that
+  // answer could change with nothing here changing.
   const after = readEvidence(key);
-  if (after.kind === 'evidence' && after.evidence === before.evidence) {
+  if (after.kind === 'evidence' && after.evidence === before.evidence && after.commonDir === probe.commonDir) {
     remembered.delete(key);
     remembered.set(key, { evidence: after.evidence, commonDir: probe.commonDir });
     if (remembered.size > MAX_REMEMBERED) {
@@ -175,11 +180,15 @@ export async function probeGitCommonDirRemembered(repoPath: string): Promise<Git
  * `objects` and `refs` carry no times, which every commit changes.
  *
  * Synchronous, so that it is one view and not several. Never throws.
+ *
+ * `realpathSync.native`, as the `realpath` of {@link probeGitCommonDir}: both give a name
+ * as it is spelled on disk, so the two common dirs compare equal when the path asked about
+ * differs in case only.
  */
 function readEvidence(dir: string): EvidenceReading {
   let real: string;
   try {
-    real = realpathSync(dir);
+    real = realpathSync.native(dir);
   } catch (error) {
     return { kind: isMissing(error) ? 'missing-path' : 'none' };
   }
@@ -195,13 +204,13 @@ function readEvidence(dir: string): EvidenceReading {
       pointer = exactText(content);
       gitDir = path.resolve(real, target[1]);
     }
-    gitDir = realpathSync(gitDir);
+    gitDir = realpathSync.native(gitDir);
 
     const commonDirFile = readIfPresent(path.join(gitDir, 'commondir'));
     const commonDir =
       commonDirFile === null
         ? gitDir
-        : realpathSync(path.resolve(gitDir, commonDirFile.toString('utf8').replace(/[\r\n]+$/, '')));
+        : realpathSync.native(path.resolve(gitDir, commonDirFile.toString('utf8').replace(/[\r\n]+$/, '')));
 
     const config = readConfigEvidence(path.join(commonDir, 'config'));
     const worktreeConfig = readConfigEvidence(path.join(gitDir, 'config.worktree'));
@@ -210,6 +219,7 @@ function readEvidence(dir: string): EvidenceReading {
 
     return {
       kind: 'evidence',
+      commonDir,
       evidence: JSON.stringify([
         real,
         identityOf(real),

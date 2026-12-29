@@ -282,7 +282,7 @@ describe('Issue #5025: what the memory must not hide', () => {
       then: 'other',
       change: () => writeFileSync(at('outer', '.git'), `gitdir: ${at('other', '.git')}\n`),
     },
-  ])('[先に赤] 内側が始めから壊れている時、外側のリポジトリの答えは覚えない。外側の .git が$howと今の答えになる', async ({ then, change }) => {
+  ])('内側が始めから壊れている時、外側のリポジトリの答えは覚えない。外側の .git が$howと今の答えになる', async ({ then, change }) => {
     const inner = at('outer', 'in');
     const start = at('outer', 'in', '.git');
     writeFileSync(path.join(start, 'HEAD'), 'garbage\n');

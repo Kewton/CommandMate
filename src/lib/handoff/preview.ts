@@ -31,8 +31,11 @@ import { memError, memList, type MemOutcome, type MemServiceDeps } from '@/lib/m
 import { createBriefDeadline, withinMs } from '@/lib/brief/deadline';
 import { briefForRoute } from '@/lib/brief/service';
 import type { BriefBuildDeps, BriefTimeBudget } from '@/lib/brief/build';
+import { createLogger } from '@/lib/logger';
 import type { BriefJson } from '@/types/brief';
 import type { MemListResponse } from '@/types/mem';
+
+const logger = createLogger('handoff/preview');
 
 /** The sources whose failure makes the question count unknown (and `omitted` when rank 1 was cut). */
 export type QuestionUnknownSource = 'state' | 'relay' | 'omitted';
@@ -196,13 +199,18 @@ function linesTimeBudget(totalMs: number): BriefTimeBudget {
     evaluateCapMs: 700,
     evaluateReserveMs: 300,
     sourceCapMs: Number.POSITIVE_INFINITY,
-    // Any reserve would turn a source that is merely slow into a status row, counted as an open item.
+    // Any reserve would give up a source that is merely slow while the lines still have time.
     sourceReserveMs: 0,
     externalQueries: 0,
   };
 }
 
-function timedOut(): MemOutcome {
+/**
+ * The 503 of a membership that did not settle in time. The screen can only say that it could
+ * not check, so which one was late is recorded here — and nothing that names whose it was.
+ */
+function timedOut(stage: 'first' | 'final', elapsedMs: number): MemOutcome {
+  logger.warn('start-preview-timed-out', { stage, elapsedMs });
   return { status: 503, body: { ok: false, code: START_PREVIEW_TIMED_OUT, message: 'The preview could not be read in time' } };
 }
 
@@ -220,6 +228,7 @@ export async function handoffStartPreview(
     return { status: 200, body: { ok: true, show: false } satisfies StartPreviewResponse };
   }
   const deadline = createBriefDeadline(Date.now, START_PREVIEW_SERVER_MS);
+  const elapsedMs = (): number => START_PREVIEW_SERVER_MS - deadline.remaining();
   const mem: MemServiceDeps = { ...REMEMBERED_GIT, ...deps.mem };
   const target = await withinMs<PreviewTarget | null, typeof TIMED_OUT>(
     withMemTarget(db, { via: 'worktree', worktreeId }, mem, (resolved) =>
@@ -228,7 +237,7 @@ export async function handoffStartPreview(
     deadline.remaining() - START_PREVIEW_FINAL_RESERVE_MS,
     () => TIMED_OUT
   );
-  if (target === TIMED_OUT) return timedOut();
+  if (target === TIMED_OUT) return timedOut('first', elapsedMs());
   if (!target || target.mode === 'off') return { status: 200, body: { ok: true, show: false } satisfies StartPreviewResponse };
   if (!target.popup) return { status: 200, body: { ok: true, show: false, attended: false } satisfies StartPreviewResponse };
   if (!target.injectOnStart) {
@@ -258,9 +267,9 @@ export async function handoffStartPreview(
       const json = briefed.body as BriefJson;
       let lines: Pick<StartPreviewLines, 'open' | 'lastUpdatedAt'> | null = null;
       if (mode === 'on') {
-        // The build's own timer can beat the one above by a tick; its status row for the list is no item.
-        const listTimedOut = json.sources.some((source) => source.id === 'mem' && source.reason === 'timeout');
-        if (!listTimedOut) lines = openLinesOfBrief(json);
+        // A list that could not be read, late or failed, leaves a status row in its place: no item, so no count.
+        const listUnavailable = json.sources.some((source) => source.id === 'mem' && source.status === 'unavailable');
+        if (!listUnavailable) lines = openLinesOfBrief(json);
       } else {
         const listed = await withinMs<MemOutcome, typeof TIMED_OUT>(
           memList(db, { via: 'worktree', worktreeId }, {}, mem),
@@ -285,7 +294,7 @@ export async function handoffStartPreview(
     deadline.remaining(),
     () => TIMED_OUT
   );
-  if (final === TIMED_OUT) return timedOut();
+  if (final === TIMED_OUT) return timedOut('final', elapsedMs());
   const after = final.boundary;
   const targetAfter: PreviewTarget | null = final.target;
   const targetSame =
