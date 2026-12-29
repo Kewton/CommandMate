@@ -527,7 +527,7 @@ describe('[#5022] reads given up as lost, one after another', () => {
     { seconds: 35, expected: [2_500, 32_500], checkedAt: 100_000 },
     { seconds: 70, expected: [2_500, 32_500, 92_500], checkedAt: 170_000 },
   ])(
-    '[先に赤] one message shows though every read after the first takes $seconds seconds',
+    'one message shows though every read after the first takes $seconds seconds',
     async ({ seconds, expected, checkedAt }) => {
       replyTo = (read) => ({ ms: read === 1 ? 100 : seconds * 1_000 });
       const screen = mount();
@@ -540,7 +540,7 @@ describe('[#5022] reads given up as lost, one after another', () => {
     },
   );
 
-  it('[先に赤] with no push, a 5-second poll moves the list though every read takes 35 seconds', async () => {
+  it('with no push, a 5-second poll moves the list though every read takes 35 seconds', async () => {
     realtime.api.connected = false;
     realtime.api.status = 'disconnected';
     sessionRunning = true;
@@ -556,7 +556,7 @@ describe('[#5022] reads given up as lost, one after another', () => {
     expect({ starts: starts.slice(1), shown: screen.shown() }).toEqual({ starts: [5_100, 35_100], shown: 'v1' });
   });
 
-  it('[先に赤] one message is read for again after 30, 60, 120 and 120 seconds while no answer comes', async () => {
+  it('one message is read for again after 30, 60, 120 and 120 seconds while no answer comes', async () => {
     replyTo = (read) => ({ ms: read === 1 ? 100 : NEVER });
     mount();
     await until(2_000);
@@ -567,7 +567,7 @@ describe('[#5022] reads given up as lost, one after another', () => {
     expect(starts.slice(1)).toEqual([2_500, 32_500, 92_500, 212_500, 332_500]);
   });
 
-  it('[先に赤] an adopted reply takes the time until a read is lost back to 30 seconds', async () => {
+  it('an adopted reply takes the time until a read is lost back to 30 seconds', async () => {
     // Read 3 overtakes read 2 and is adopted at 67,500ms. Read 4 gets no answer.
     replyTo = (read) => {
       if (read === 2 || read === 3) return { ms: 35_000 };
@@ -589,7 +589,7 @@ describe('[#5022] reads given up as lost, one after another', () => {
     });
   });
 
-  it('[先に赤] a wall clock set back during a read without an answer does not stop the next poll', async () => {
+  it('a wall clock set back during a read without an answer does not stop the next poll', async () => {
     replyTo = (read) => ({ ms: read === 2 ? NEVER : 100 });
     const screen = mount();
     await until(2_000);
