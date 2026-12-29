@@ -19,7 +19,7 @@
 
 import React from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, render, waitFor } from '@testing-library/react';
 
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
 
@@ -142,6 +142,7 @@ import { ToastProvider } from '@/components/common/Toast';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { SessionTile } from '@/components/sessions/SessionTile';
 import { BranchListItem } from '@/components/sidebar/BranchListItem';
+import { TerminalSplitPane } from '@/components/worktree/TerminalSplitPane';
 import { WorktreeDetailRefactored } from '@/components/worktree/WorktreeDetailRefactored';
 import { DesktopHeader, deriveWorktreeStatus } from '@/components/worktree/WorktreeDetailSubComponents';
 import { SidebarProvider, SIDEBAR_VIEW_MODE_STORAGE_KEY } from '@/contexts/SidebarContext';
@@ -468,5 +469,187 @@ describe('a held status says when it was confirmed (Issue #5027)', () => {
   it('[先に赤] the branch row of the sidebar shows the older time of two', async () => {
     BRANCH_ROW.draw(worktree(CONFIRMED_LATER, CONFIRMED_AT));
     expect(await read(BRANCH_ROW, seenText)).toStrictEqual({ named: true, times: ['10:21:33'], worded: true });
+  });
+});
+
+// -----------------------------------------------------------------------------
+// A PC split's title bar while it is resized
+// -----------------------------------------------------------------------------
+
+// jsdom has no layout, so the widths are made up: the row is as wide as its
+// visible parts together, and the bar as wide as the row says. Without the time
+// everything fits at 470px (410 of 424); with it, at 480px, End and the search
+// have to give way (490, then 430 of 434).
+const SPLIT_ROW_PADDING = 46;
+const TIME_WIDTH = 80;
+const PART_WIDTHS: Readonly<Record<string, number>> = {
+  'cli-selector-0': 200,
+  'surface-mode-toggle-0': 130,
+  'terminal-end-session-button-0': 30,
+  'terminal-search-button-0': 30,
+  'toggle-maximize-0': 20,
+};
+const SPLIT_OPERATIONS = ['terminal-end-session-button-0', 'terminal-search-button-0', 'toggle-maximize-0'];
+const FAKED = ['scrollWidth', 'clientWidth', 'getBoundingClientRect'] as const;
+
+describe('the title bar of a PC split makes room for the time as it is resized (Issue #5027)', () => {
+  let barWidth = 0;
+  /** In the order they were made, which is the order a browser calls them in. */
+  let observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = [];
+  const own = FAKED.map((name) => [name, Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)] as const);
+
+  class FakeResizeObserver {
+    private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+    constructor(callback: ResizeObserverCallback) {
+      this.record = { callback, targets: new Set() };
+      observers.push(this.record);
+    }
+    observe(target: Element): void {
+      this.record.targets.add(target);
+    }
+    unobserve(target: Element): void {
+      this.record.targets.delete(target);
+    }
+    disconnect(): void {
+      this.record.targets.clear();
+    }
+  }
+
+  function bar(): HTMLElement {
+    const header = byTestId('split-header-0');
+    if (header === null) throw new Error('前提: the split has no title bar');
+    return header;
+  }
+
+  function row(): HTMLElement {
+    const found = byTestId('cli-selector-0')?.parentElement;
+    if (!found) throw new Error('前提: the title bar has no row');
+    return found;
+  }
+
+  function isVisible(part: Element | null | undefined): boolean {
+    if (!part) return false;
+    for (let node: Element | null = part; node && node !== bar(); node = node.parentElement) {
+      if (node.classList.contains('hidden') || (node as HTMLElement).style.display === 'none') return false;
+    }
+    return true;
+  }
+
+  function timeIsVisible(): boolean {
+    return isVisible([...row().children].find((part) => part.textContent === '10:21:33 に確認'));
+  }
+
+  function contentWidth(): number {
+    const parts = Object.entries(PART_WIDTHS).filter(([id]) => isVisible(byTestId(id)));
+    return parts.reduce((sum, [, width]) => sum + width, timeIsVisible() ? TIME_WIDTH : 0);
+  }
+
+  function shown(): { time: boolean; operations: string[]; overflows: boolean } {
+    return {
+      time: timeIsVisible(),
+      operations: SPLIT_OPERATIONS.filter((id) => isVisible(byTestId(id))),
+      overflows: contentWidth() > barWidth - SPLIT_ROW_PADDING,
+    };
+  }
+
+  function pane(held: boolean): React.ReactElement {
+    return (
+      <TerminalSplitPane
+        worktreeId={WORKTREE_ID}
+        splitIndex={0}
+        cliToolId="claude"
+        instanceId="claude"
+        instance={CLAUDE}
+        availableInstances={[CLAUDE]}
+        onInstanceChange={vi.fn()}
+        onFocus={vi.fn()}
+        onSurfaceModeChange={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        headerExtras={<button type="button" data-testid="terminal-end-session-button-0" />}
+        status="running"
+        statusHeldSince={held ? CONFIRMED_AT : undefined}
+        terminal={<div />}
+        footer={<div />}
+      />
+    );
+  }
+
+  /** The time is there when the split opens, or comes while it is open. */
+  function open(width: number, held: 'from the start' | 'later' | 'never'): void {
+    barWidth = width;
+    const { rerender } = render(pane(held === 'from the start'));
+    if (held === 'later') rerender(pane(true));
+  }
+
+  function resize(width: number): void {
+    barWidth = width;
+    const entry = { target: bar(), contentRect: { width } } as unknown as ResizeObserverEntry;
+    act(() => {
+      for (const { callback, targets } of [...observers]) {
+        if (targets.has(bar())) callback([entry], {} as ResizeObserver);
+      }
+    });
+  }
+
+  beforeEach(() => {
+    observers = [];
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    const isRow = (element: HTMLElement): boolean =>
+      element.firstElementChild?.getAttribute('data-testid') === 'cli-selector-0';
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isRow(this) ? barWidth - SPLIT_ROW_PADDING : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isRow(this) ? Math.max(contentWidth(), barWidth - SPLIT_ROW_PADDING) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'getBoundingClientRect', {
+      configurable: true,
+      value(this: HTMLElement) {
+        // Any other part is as wide as it needs to be: no name is cut here.
+        const width = this.getAttribute('data-testid') === 'split-header-0' ? barWidth : 60;
+        return { width, height: 30, top: 0, left: 0, right: width, bottom: 30, x: 0, y: 0, toJSON: () => ({}) };
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const [name, descriptor] of own) {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+      else Reflect.deleteProperty(HTMLElement.prototype, name);
+    }
+  });
+
+  it.each(['from the start', 'later'] as const)(
+    '[先に赤] 470 → 480px draws the time and hides what no longer fits (held %s)',
+    (held) => {
+      open(470, held);
+      expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
+      resize(480);
+      expect(shown()).toStrictEqual({ time: true, operations: ['toggle-maximize-0'], overflows: false });
+    }
+  );
+
+  it.each(['from the start', 'later'] as const)(
+    '[先に赤] 480 → 470px hides the time and gives the operations back (held %s)',
+    (held) => {
+      open(480, held);
+      expect(shown()).toStrictEqual({ time: true, operations: ['toggle-maximize-0'], overflows: false });
+      resize(470);
+      expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
+    }
+  );
+
+  it('[対照] 470 → 480px changes nothing for a status that was just read', () => {
+    open(470, 'never');
+    expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
+    resize(480);
+    expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
   });
 });

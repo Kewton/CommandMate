@@ -33,7 +33,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button, Spinner } from '@/components/ui';
 import { worktreeApi } from '@/lib/api-client';
 import { truncateString } from '@/lib/utils';
-import { formatConfirmedTime } from '@/lib/utils/held-status-time';
+import { formatConfirmedTime, useDrawsHeldTime } from '@/lib/utils/held-status-time';
 import { ClipboardCopy, Check } from 'lucide-react';
 import { copyToClipboard } from '@/lib/clipboard-utils';
 import { NotificationDot } from '@/components/common/NotificationDot';
@@ -886,6 +886,9 @@ interface DesktopHeaderProps {
  * (`useSplitActionBarFit`), so both rows give way the same way.
  */
 
+/** The header's outer width (px) from which the current session's pill can hold a whole time. */
+const HEADER_HELD_TIME_MIN_PX = 860;
+
 /** Desktop header with worktree name, repository, status, and info button */
 export const DesktopHeader = memo(function DesktopHeader({
   worktreeId,
@@ -1125,7 +1128,13 @@ export const DesktopHeader = memo(function DesktopHeader({
   // is one. Issue #4218: the current session's pill sits in the identity group
   // now and is as wide as its label (up to a cap), so that label is. Issue
   // #5027: the confirmation time widens the pill too, but every such time is
-  // equally wide, so only its presence counts.
+  // equally wide, so only whether it is drawn counts.
+  const headerRef = useRef<HTMLDivElement>(null);
+  const showHeldTime = useDrawsHeldTime(
+    headerRef,
+    currentEntry?.heldTime !== undefined,
+    HEADER_HELD_TIME_MIN_PX
+  );
   const headerFitKey = [
     locale,
     worktreeName,
@@ -1138,9 +1147,8 @@ export const DesktopHeader = memo(function DesktopHeader({
     appUpdateKey,
     headerItems.length > 0 ? 'sessions' : '',
     currentEntry?.fullLabel ?? '',
-    currentEntry?.heldTime ? 'held' : '',
+    showHeldTime ? 'held' : '',
   ].join('\n');
-  const headerRef = useRef<HTMLDivElement>(null);
   const identityRef = useRef<HTMLDivElement>(null);
   // Issue #3591: the tools fold one at a time before the identity group clips.
   const headerToolCount = onActivityToggle ? HEADER_TOOLS.length : 0;
@@ -1269,6 +1277,7 @@ export const DesktopHeader = memo(function DesktopHeader({
               {currentEntry && (
                 <HeaderSessionPill
                   current={currentEntry}
+                  showHeldTime={showHeldTime}
                   onSelect={onActiveInstanceChange}
                   onDragStart={handleAgentDragStart}
                   onDragEnd={handleAgentDragEnd}

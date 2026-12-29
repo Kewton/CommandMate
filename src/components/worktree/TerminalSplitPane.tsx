@@ -65,7 +65,7 @@ import {
 } from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { dispatchTerminalSearchOpen } from '@/lib/terminal-search-event';
-import { formatConfirmedTime } from '@/lib/utils/held-status-time';
+import { formatConfirmedTime, useDrawsHeldTime } from '@/lib/utils/held-status-time';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
 import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
@@ -144,6 +144,8 @@ const BAR_NOTE_EDITOR_WIDTH = 288;
  * Issue #3631: also the floor of the name in each split's 30px title bar.
  */
 const BAR_SESSION_LABEL_MIN_WIDTH = 48;
+/** Issue #5027: the title bar's width (px) from which it draws the confirmation time. */
+const SPLIT_HEADER_HELD_TIME_MIN_PX = 480;
 /**
  * Issue #4873 r4: the title bar's own controls answer to the measured row,
  * not fixed container thresholds. In the title bar the name span stays a
@@ -1055,6 +1057,16 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const selectorTitle = heldTime
     ? [sessionTitle, `${heldTime} · ${tCommon('heldStatus.long')}`].filter(Boolean).join('\n')
     : sessionTitle;
+  // Issue #5027: the action bar always draws the time, and has no title bar to
+  // measure. In a title bar the width is measured here, not by a container
+  // query: the fit below does not hide anything when the bar only gets wider,
+  // and does not see a class change, so it has to be told through `contentKey`.
+  const heldTimeFits = useDrawsHeldTime(
+    headerFitRef,
+    heldTime !== null && !inActionBar,
+    SPLIT_HEADER_HELD_TIME_MIN_PX,
+  );
+  const drawsHeldTime = heldTime !== null && (inActionBar || heldTimeFits);
 
   // Issue #4873 r4/r6: fit the title bar's operations to the row's real width
   // (alias, stale mark, note, usage, translation and font included). Until the
@@ -1077,7 +1089,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       sessionNote?.updatedAt ?? '',
       noteStamp,
       status,
-      heldTime ?? '',
+      drawsHeldTime ? heldTime : '',
     ].join('\n'),
   });
 
@@ -1157,17 +1169,20 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       </DropdownMenu>
 
       {/* Issue #5027: this status is the last confirmed one. It never wraps or
-          shrinks: the optional operations and the "…" fold give way to it. A
-          title bar under 380px has no room for it beside the name's floor and
-          the Terminal / Chat toggle, which must stay in reach, so there it is
-          left to the selector's tooltip. Hidden from screen readers, which get
-          it from that tooltip at every width. */}
+          shrinks: the optional operations and the "…" fold give way to it. In
+          a title bar under 480px it would push the role mark onto the "…" once
+          the model's name is drawn too (measured clear from 470px; from 410px
+          without the model), so there it is left to the selector's tooltip.
+          Hidden from screen readers, which get it from that tooltip at every
+          width. */}
       {heldTime && (
         <span
           aria-hidden="true"
-          className={`flex-shrink-0 whitespace-nowrap text-[10px] leading-none tabular-nums text-muted-foreground ${
-            inActionBar ? '' : 'hidden @min-[380px]:inline'
-          }`}
+          className={
+            drawsHeldTime
+              ? 'flex-shrink-0 whitespace-nowrap text-[10px] leading-none tabular-nums text-muted-foreground'
+              : 'hidden'
+          }
         >
           {heldTime}
         </span>

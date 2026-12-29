@@ -112,6 +112,12 @@ interface SessionDragProps {
 export interface HeaderSessionPillProps extends SessionDragProps {
   /** The session the selected split shows. */
   current: HeaderSessionEntry;
+  /**
+   * Issue #5027: whether the header is wide enough to draw `current.heldTime`
+   * whole. When it is not, the pill keeps its ordinary look and only the
+   * tooltip and the list say the time.
+   */
+  showHeldTime?: boolean;
 }
 
 export interface HeaderSessionSwitcherProps extends SessionDragProps {
@@ -203,14 +209,16 @@ function focusItem(item: HTMLElement | undefined): void {
  */
 export function HeaderSessionPill({
   current,
+  showHeldTime = false,
   onSelect,
   onDragStart,
   onDragEnd,
   draggingInstanceId,
 }: HeaderSessionPillProps): React.ReactElement {
   const fitMin = { [FIT_MIN_WIDTH_ATTR]: CURRENT_PILL_LABEL_FIT_MIN_PX };
-  const maxWidth = current.heldTime ? HELD_PILL_MAX_WIDTH : CURRENT_PILL_MAX_WIDTH;
-  const minWidth = current.heldTime ? HELD_PILL_MIN_WIDTH : CURRENT_PILL_MIN_WIDTH;
+  const drawsTime = Boolean(current.heldTime) && showHeldTime;
+  const maxWidth = drawsTime ? HELD_PILL_MAX_WIDTH : CURRENT_PILL_MAX_WIDTH;
+  const minWidth = drawsTime ? HELD_PILL_MIN_WIDTH : CURRENT_PILL_MIN_WIDTH;
   return (
     /* Issue #1061: draggable instance-tab switcher (aria-pressed) with typed drag handlers — 残置 */
     <button
@@ -238,7 +246,13 @@ export function HeaderSessionPill({
         {current.fullLabel}
       </span>
       {current.heldTime && (
-        <span className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums">{current.heldTime}</span>
+        <span
+          className={
+            drawsTime ? 'flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums' : 'hidden'
+          }
+        >
+          {current.heldTime}
+        </span>
       )}
     </button>
   );

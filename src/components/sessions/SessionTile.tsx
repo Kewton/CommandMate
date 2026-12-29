@@ -924,12 +924,14 @@ function SessionTileCard({
         />
         <div className="min-w-0 flex-1">
           {/* Issue #5027: the time shares the repository's line, so the select
-              and the buttons keep their place and the header its height. */}
+              and the buttons keep their place and the header its height. A
+              line under 110px would cut the time, and a cut time misreads, so
+              there it is left to the dot's label. */}
           {heldTime ? (
-            <div className="flex items-baseline gap-1.5 text-xs text-muted-foreground">
+            <div className="@container flex items-baseline gap-1.5 text-xs text-muted-foreground">
               <span
                 aria-hidden="true"
-                className="max-w-full shrink-0 truncate whitespace-nowrap text-[10px] tabular-nums"
+                className="hidden shrink-0 whitespace-nowrap text-[10px] tabular-nums @min-[110px]:inline"
               >
                 {heldTime}
               </span>

@@ -56,7 +56,11 @@ A status without a time was just read.
   agent tabs on a phone carry it for screen readers only.
 - **A branch row** shows the oldest time among its running agents. The dot's description gives each agent's own time.
 - The dot's description also says "tmux is not answering. This is the last confirmed status."
-- In a narrow split title bar on a PC (under 380px) the time is not drawn; it is in the agent name's tooltip.
+- Where there is little room, the time is left out rather than cut short.
+  - A split title bar on a PC (under 480px): it is in the agent name's tooltip.
+  - The header on a PC (under 860px): it is not on the current session's pill, but in the pill's tooltip and in the
+    session list.
+  - A narrow tile, such as on a phone: it is only in the dot's description.
 
 **When the time disappears**:
 
@@ -75,6 +79,8 @@ A status without a time was just read.
   tmux answers.
 - Right after the server starts nothing has been confirmed yet, so the session shows as not running.
 - Review, the command palette and the repository tabs do not show the time.
+- In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
+- Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).
 - In an environment that is not UTF-8, a running session whose folder name has non-ASCII characters shows as not running.
 
 Sending, key operations and stopping do not go by this display. While tmux cannot be asked who owns the session, they

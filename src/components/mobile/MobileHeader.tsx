@@ -204,32 +204,39 @@ export function MobileHeader({
               role="heading"
               data-testid="worktree-name"
               title={worktreeName}
-              className="text-sm font-medium text-foreground truncate text-center leading-tight"
+              // Issue #5027: a centred column item is as wide as its text, so
+              // beside the time it needs a cap to truncate at all.
+              className={`text-sm font-medium text-foreground truncate text-center leading-tight${heldTime ? ' max-w-full' : ''}`}
             >
               {worktreeName}
             </h1>
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+            <div className={`flex items-center gap-1 text-xs text-muted-foreground${heldTime ? ' min-w-0 max-w-full' : ''}`}>
               {repositoryName && (
-                <span className="truncate max-w-[100px] text-center">
+                <span className={`truncate max-w-[100px] text-center${heldTime ? ' min-w-0' : ''}`}>
                   {repositoryName}
                 </span>
               )}
               {gitStatus && gitStatus.currentBranch !== '(unknown)' && (
                 <>
-                  {repositoryName && <span className="text-muted-foreground/50">/</span>}
+                  {repositoryName && <span className={`text-muted-foreground/50${heldTime ? ' flex-shrink-0' : ''}`}>/</span>}
                   <span
-                    className="truncate max-w-[80px] font-mono"
+                    className={`truncate max-w-[80px] font-mono${heldTime ? ' min-w-0' : ''}`}
                     title={gitStatus.currentBranch}
                     data-testid="mobile-branch-name"
                   >
                     {truncateString(gitStatus.currentBranch, MOBILE_BRANCH_MAX_LENGTH)}
                   </span>
                   {gitStatus.isDirty && (
-                    <span className="text-warning" title={tWorktree('git.uncommittedChanges')}>*</span>
+                    <span
+                      className={`text-warning${heldTime ? ' flex-shrink-0' : ''}`}
+                      title={tWorktree('git.uncommittedChanges')}
+                    >
+                      *
+                    </span>
                   )}
                   {gitStatus.statusUnknown && (
                     <span
-                      className="text-muted-foreground"
+                      className={`text-muted-foreground${heldTime ? ' flex-shrink-0' : ''}`}
                       title={tWorktree('git.statusUnknown')}
                       data-testid="mobile-git-status-unknown"
                     >
