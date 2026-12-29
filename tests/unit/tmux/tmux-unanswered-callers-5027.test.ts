@@ -60,6 +60,21 @@ const rig = vi.hoisted(() => {
     only: null as string | null,
     /** Commands answered here, which the stand-in below therefore never saw. */
     intercepted: [] as string[],
+    /** What `listSessions` throws, or null to let the product's own run. */
+    listFailure: null as Error | null,
+  };
+});
+
+// A child that fails only ever makes `listSessions` throw its "no answer" error,
+// so a failure of another kind has to be put in here. Everything else is real.
+vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tmux/tmux')>();
+  return {
+    ...actual,
+    listSessions: async () => {
+      if (rig.listFailure !== null) throw rig.listFailure;
+      return actual.listSessions();
+    },
   };
 });
 
@@ -150,6 +165,7 @@ import {
   registerLegacyAlias,
 } from '@/lib/tmux/legacy-session-alias';
 import { resetForeignSessionWarningsForTesting } from '@/lib/tmux/session-ownership';
+import { isTmuxUnansweredError } from '@/lib/tmux/tmux-answer';
 import { registerIsolatedAgentHooksDir } from '@tests/helpers/agent-hooks-dir';
 import { fakeTmux } from '@tests/unit/guards/fake-tmux-child-process';
 
@@ -243,6 +259,7 @@ beforeEach(() => {
   rig.fault = null;
   rig.only = null;
   rig.intercepted.length = 0;
+  rig.listFailure = null;
   fakeTmux.reset();
   vi.stubEnv('CLAUDE_PATH', '');
   clearCachedClaudePath();
@@ -303,6 +320,22 @@ describe('the two GETs answer as they do with no session (Issue #5027)', () => {
         body: (await unanswered.json()) as unknown,
         askedForTheList: rig.intercepted.includes('list-sessions'),
       }).toStrictEqual({ status: 200, body: bodyWithNone, askedForTheList: true });
+    },
+    TEST_LIMIT_MS
+  );
+
+  it(
+    '[対照] the detail is still 500 when the list fails in any other way',
+    async () => {
+      const before = await readers['the detail']();
+      const failure = new Error('the list broke');
+      rig.listFailure = failure;
+      const broken = await readers['the detail']();
+      expect({
+        before: before.status,
+        isNoAnswer: isTmuxUnansweredError(failure),
+        broken: broken.status,
+      }).toStrictEqual({ before: 200, isNoAnswer: false, broken: 500 });
     },
     TEST_LIMIT_MS
   );

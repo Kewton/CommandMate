@@ -76,7 +76,9 @@ vi.mock('child_process', async (importOriginal) => {
       return '';
     }
     // As tmux answers for a name with no session (Issue #5027): exit 0, only the server's pid filled in.
-    if (!session && verb === 'display-message' && args[args.length - 1].includes('#{session_id}')) return '\t4242\t\n';
+    if (!session && verb === 'display-message' && args[args.length - 1].includes('#{session_id}')) {
+      return `${args[args.length - 1].replace(/#\{([a-z_]+)\}/g, (_match, key: string) => (key === 'pid' ? '4242' : ''))}\n`;
+    }
     if (!session) {
       if (verb !== 'has-session') tmux.failed.push(args.join(' '));
       throw fail(`can't find session: ${target}`);

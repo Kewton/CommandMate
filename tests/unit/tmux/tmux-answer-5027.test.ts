@@ -46,6 +46,11 @@ const rig = vi.hoisted(() => {
     calls: [] as TmuxCall[],
     /** Commands the stand-in does not know. They are failed, never run. */
     unknown: [] as string[],
+    /**
+     * False = the client's locale is not UTF-8 (`LC_ALL=C`, or none at all):
+     * tmux then prints `_` for every tab (measured on tmux 3.5a).
+     */
+    utf8: true,
     /** Set per test. */
     respond: (_call: TmuxCall): Reply => null,
   };
@@ -69,7 +74,9 @@ vi.mock('child_process', async (importOriginal) => {
       rig.unknown.push(argv.join(' '));
       return rig.rejected(1, `unknown command: ${call.subcommand}`);
     }
-    return reply.ok ? rig.resolved(reply.stdout, reply.killed) : rig.rejected(1, reply.stderr);
+    if (!reply.ok) return rig.rejected(1, reply.stderr);
+    // The formats are filled in by now, as tmux does it: a tab of a value goes too.
+    return rig.resolved(rig.utf8 ? reply.stdout : reply.stdout.replace(/\t/g, '_'), reply.killed);
   };
 
   const baseExecFile = base.execFile as (...args: unknown[]) => unknown;
@@ -161,6 +168,7 @@ async function startOver(screen: Reply): Promise<{ outcome: string; kills: numbe
 beforeEach(() => {
   rig.calls.length = 0;
   rig.unknown.length = 0;
+  rig.utf8 = true;
   rig.respond = () => null;
   vi.stubEnv('CLAUDE_PATH', '');
   setActiveSessionNamespace(null);
@@ -213,6 +221,50 @@ describe('whose session it is, by the columns tmux filled in (Issue #5027)', () 
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
       verdict: 'foreign',
       sessionPath: OTHER_PATH,
+    });
+  });
+});
+
+describe('whose session it is, where the locale is not UTF-8 (Issue #5027)', () => {
+  beforeEach(() => {
+    rig.utf8 = false;
+  });
+
+  it('[先に赤] a session of this path is this worktree\'s', async () => {
+    rig.respond = sessionWith(COLUMNS);
+    expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
+      verdict: 'owned',
+      sessionPath: WORKTREE_PATH,
+    });
+  });
+
+  it('[先に赤] a session of another path is foreign, and was read', async () => {
+    rig.respond = sessionWith({ ...COLUMNS, session_path: OTHER_PATH });
+    expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
+      verdict: 'foreign',
+      sessionPath: OTHER_PATH,
+    });
+  });
+
+  it('[先に赤] a name with no session is absent', async () => {
+    // `display-message` exits 0 for an unknown name, with only the server's pid filled in.
+    const nothing = sessionWith({ pid: COLUMNS.pid });
+    rig.respond = (call) =>
+      call.subcommand === 'has-session'
+        ? { ok: false, stderr: `can't find session: ${SESSION_NAME}` }
+        : nothing(call);
+    expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
+      verdict: 'absent',
+      sessionPath: null,
+    });
+  });
+
+  it('[先に赤] keeps the colons and the spaces of the path', async () => {
+    const oddPath = '/nonexistent-5027/this:server/my repo:2/wt-5027 ';
+    rig.respond = sessionWith({ ...COLUMNS, session_path: oddPath });
+    expect(await checkSessionOwnership(SESSION_NAME, oddPath)).toStrictEqual({
+      verdict: 'owned',
+      sessionPath: oddPath,
     });
   });
 });
