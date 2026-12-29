@@ -12,8 +12,8 @@
  * matter.
  *
  * jsdom has no layout. The width of the PC header is made up here, because the
- * product measures it. The 110px of the session tile and the 17rem of the sidebar
- * row are conditions in CSS: all that can be read here is which classes are
+ * product measures it. The 110px of the session tile and the 22rem of the sidebar
+ * rows are conditions in CSS: all that can be read here is which classes are
  * there, and the evidence for what is on the screen is measured in a browser.
  *
  * Rows marked `[先に赤]` failed before the product was changed; `[対照]` rows
@@ -335,6 +335,24 @@ const BRANCH_ROW: Place = {
   time: 'seen',
 };
 
+const SESSION_ROW: Place = {
+  place: 'the session row of the sidebar',
+  draw: (payload) => {
+    window.localStorage.setItem(SIDEBAR_VIEW_MODE_STORAGE_KEY, 'sessions');
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(reply(200, { success: true, order: null }))));
+    render(
+      <SidebarProvider>
+        <WorktreeSelectionProvider externalWorktrees={[payload]} externalRepositories={[]}>
+          <Sidebar />
+        </WorktreeSelectionProvider>
+      </SidebarProvider>
+    );
+  },
+  find: () => byTestId('session-list-item'),
+  names: BRANCH,
+  time: 'seen',
+};
+
 const PC_HEADER: Place = {
   place: 'the current session in the PC header',
   draw: (payload) => drawHeader(payload, 860),
@@ -356,23 +374,7 @@ const SPLIT_BAR: Place = {
 
 const PLACES: readonly Place[] = [
   BRANCH_ROW,
-  {
-    place: 'the session row of the sidebar',
-    draw: (payload) => {
-      window.localStorage.setItem(SIDEBAR_VIEW_MODE_STORAGE_KEY, 'sessions');
-      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(reply(200, { success: true, order: null }))));
-      render(
-        <SidebarProvider>
-          <WorktreeSelectionProvider externalWorktrees={[payload]} externalRepositories={[]}>
-            <Sidebar />
-          </WorktreeSelectionProvider>
-        </SidebarProvider>
-      );
-    },
-    find: () => byTestId('session-list-item'),
-    names: BRANCH,
-    time: 'seen',
-  },
+  SESSION_ROW,
   PC_HEADER,
   SPLIT_BAR,
   {
@@ -451,12 +453,12 @@ function timeParts(part: HTMLElement): HTMLElement[] {
   );
 }
 
-/** What the times in a sidebar row read, in a row under 17rem or in one from there on. */
-function timesInRow(row: HTMLElement, width: 'under 17rem' | 'from 17rem'): string[] {
+/** What the times in a sidebar row read, in a row under 22rem or in one from there on. */
+function timesInRow(row: HTMLElement, width: 'under 22rem' | 'from 22rem'): string[] {
   const isDrawn = ({ classList }: Element): boolean => {
-    if (width === 'under 17rem') return !classList.contains('hidden');
-    if (classList.contains('@min-[17rem]:hidden')) return false;
-    return !classList.contains('hidden') || classList.contains('@min-[17rem]:inline');
+    if (width === 'under 22rem') return !classList.contains('hidden');
+    if (classList.contains('@min-[22rem]:hidden')) return false;
+    return !classList.contains('hidden') || classList.contains('@min-[22rem]:inline');
   };
   return timeParts(row)
     .filter((element) => {
@@ -575,13 +577,28 @@ describe('a held status says when it was confirmed (Issue #5027)', () => {
   it.each([
     { locale: 'ja', whole: '10:21:33 に確認' },
     { locale: 'en', whole: 'Checked at 10:21:33' },
-  ])('[先に赤] a branch row under 17rem shows the bare time ($locale)', async ({ locale, whole }) => {
+  ])('[先に赤] a branch row under 22rem shows the bare time ($locale)', async ({ locale, whole }) => {
     env.locale = locale;
     BRANCH_ROW.draw(worktree(CONFIRMED_AT));
     await read(BRANCH_ROW, seenText);
     const row = BRANCH_ROW.find();
     if (row === null) throw new Error('前提: the branch row is gone');
-    expect({ narrow: timesInRow(row, 'under 17rem'), wide: timesInRow(row, 'from 17rem') }).toStrictEqual({
+    expect({ narrow: timesInRow(row, 'under 22rem'), wide: timesInRow(row, 'from 22rem') }).toStrictEqual({
+      narrow: ['10:21:33'],
+      wide: [whole],
+    });
+  });
+
+  it.each([
+    { locale: 'ja', whole: '10:21:33 に確認' },
+    { locale: 'en', whole: 'Checked at 10:21:33' },
+  ])('[先に赤] a session row under 22rem shows the bare time ($locale)', async ({ locale, whole }) => {
+    env.locale = locale;
+    SESSION_ROW.draw(worktree(CONFIRMED_AT));
+    await read(SESSION_ROW, seenText);
+    const row = SESSION_ROW.find();
+    if (row === null) throw new Error('前提: the session row is gone');
+    expect({ narrow: timesInRow(row, 'under 22rem'), wide: timesInRow(row, 'from 22rem') }).toStrictEqual({
       narrow: ['10:21:33'],
       wide: [whole],
     });
@@ -812,13 +829,18 @@ describe('the title bar of a PC split keeps its operations while a status is hel
   it.each(['from the start', 'later'] as const)(
     '[先に赤] 470, 480 and 600px draw no time and hide no operation (held %s)',
     (held) => {
+      // The tooltip is the only place a split has for the time.
+      const shownAndTitled = (): ReturnType<typeof shown> & { titled: boolean } => ({
+        ...shown(),
+        titled: (byTestId('cli-selector-0')?.getAttribute('title') ?? '').includes('10:21:33 に確認'),
+      });
       open(470, held);
-      const at470 = shown();
+      const at470 = shownAndTitled();
       resize(480);
-      const at480 = shown();
+      const at480 = shownAndTitled();
       resize(600);
-      const at600 = shown();
-      const untouched = { time: false, operations: SPLIT_OPERATIONS, overflows: false };
+      const at600 = shownAndTitled();
+      const untouched = { time: false, operations: SPLIT_OPERATIONS, overflows: false, titled: true };
       expect({ at470, at480, at600 }).toStrictEqual({ at470: untouched, at480: untouched, at600: untouched });
     }
   );
