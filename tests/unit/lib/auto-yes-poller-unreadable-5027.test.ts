@@ -45,6 +45,7 @@ import {
   clearAllPollerStates,
   getAutoYesState,
   isPollerActive,
+  MAX_BACKOFF_MS,
   POLLING_INTERVAL_MS,
   setAutoYesEnabled,
   startAutoYesPolling,
@@ -210,5 +211,22 @@ describe('a tick that read nothing decides nothing (Issue #5027)', () => {
     premise(captures() === 3, 'the new question was not read');
 
     expect(answers()).toBe(2);
+  });
+
+  it('[対照] a poller waiting for its session does not take it for the session having come up', async () => {
+    const poller = () => globalThis.__autoYesPollerStates?.get(KEY);
+    screens(new Error('Claude session does not exist'), UNREAD);
+    vi.mocked(getSessionPresence).mockResolvedValue('absent');
+    start();
+
+    await advance(POLLING_INTERVAL_MS);
+    premise(captures() === 1 && poller()?.waitingForSession === true, 'it is not waiting for a session');
+    await advance(MAX_BACKOFF_MS);
+    premise(captures() === 2 && poller() !== undefined, 'the tick of that wait did not come');
+
+    expect({
+      waiting: poller()?.waitingForSession,
+      appearedAt: poller()?.sessionAppearedAt ?? '-',
+    }).toStrictEqual({ waiting: true, appearedAt: '-' });
   });
 });

@@ -15,7 +15,7 @@
  * @vitest-environment node
  */
 
-import { afterEach, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -280,6 +280,9 @@ afterEach(async () => {
   clearLegacyAliasesForTests();
   closeDbInstance();
   db.close();
+
+  // Last, so that a row that fails here has been cleaned up after all the same.
+  expect(rig.unknown).toStrictEqual([]);
 });
 
 defineTableTest<Observed>({

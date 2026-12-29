@@ -73,7 +73,28 @@ const rig = vi.hoisted(() => {
     intercepted: [] as string[],
     /** Commands the stand-in does not know. They are failed, never run. */
     unknown: [] as string[],
+    /** What the product logged at info and error, which still goes where it went. */
+    logged: [] as Array<{ level: 'info' | 'error'; module: string; action: string }>,
   };
+});
+
+// Loggers are made as the modules load, so they are listened to here. Nothing is
+// held back: a row that does not look at the log sees no difference.
+vi.mock('@/lib/logger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/logger')>();
+  const listened = (module: string, logger: Logger): Logger => ({
+    ...logger,
+    info: (action, data) => {
+      rig.logged.push({ level: 'info', module, action });
+      logger.info(action, data);
+    },
+    error: (action, data) => {
+      rig.logged.push({ level: 'error', module, action });
+      logger.error(action, data);
+    },
+    withContext: (context) => listened(module, logger.withContext(context)),
+  });
+  return { ...actual, createLogger: (module: string) => listened(module, actual.createLogger(module)) };
 });
 
 vi.mock('child_process', async (importOriginal) => {
@@ -201,15 +222,25 @@ import type { CLIToolType } from '@/lib/cli-tools/types';
 import { upsertWorktree } from '@/lib/db';
 import { closeDbInstance, setMockDb } from '@/lib/db/db-instance';
 import { runMigrations } from '@/lib/db/db-migrations';
+import type { Logger } from '@/lib/logger';
 import { clearAllAutoYesStates, stopAllAutoYesPolling } from '@/lib/polling/auto-yes-manager';
+import { clearStrictRespondState, respondStrictly } from '@/lib/prompt-observation/strict-respond';
+import type { StrictRespondDeps } from '@/lib/prompt-observation/strict-respond';
+import type { StrictRespondResult } from '@/lib/prompt-observation/types';
 import {
   __resetTerminalBroadcastState,
+  broadcastTerminalSnapshot,
   broadcastTerminalSnapshotAfterInteraction,
 } from '@/lib/realtime/terminal-broadcast';
+import { beginAgentEventGeneration, clearAgentStopEvents } from '@/lib/session/agent-event-state';
 import { clearCachedClaudePath } from '@/lib/session/claude-session';
 import { clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
-import { resetSessionStartingState } from '@/lib/session/session-starting-state';
+import {
+  getSessionStartingSince,
+  markSessionStarting,
+  resetSessionStartingState,
+} from '@/lib/session/session-starting-state';
 import { clearLastKnownStatuses, observeStatusEvidence, peekLastKnownStatus } from '@/lib/session/status-evidence';
 import { createStrictRespondDeps } from '@/lib/session/strict-prompt-answer-io';
 import { resetFenceForTests } from '@/lib/session/terminal-fence';
@@ -236,8 +267,20 @@ const CODEX_SCREEN = readFileSync(join(__dirname, '../../fixtures/codex-dialogs-
 const CLAUDE_SCREEN = '❯ ';
 /** What is left on the pane once the agent has exited: its shell. */
 const SHELL_SCREEN = 'maenokota@MAENOnoMac-Studio uat-repo-wt2 %';
+/** Live agy 1.1.27: a permission dialog on its first option, and the input box. */
+const AGY_PERMISSION = readFileSync(
+  join(__dirname, '../../fixtures/antigravity-live-2364/dialog-bash-oneline.txt'),
+  'utf-8'
+);
+const AGY_COMPOSER = readFileSync(join(__dirname, '../../fixtures/antigravity-live-2364/boot-idle.txt'), 'utf-8');
 
 const TIMEOUTS: readonly Fault[] = ['exit 0 and killed', 'SIGTERM'];
+
+/** The two ways a session that is there cannot be read: is it there, and what does it show. */
+const UNREAD_SESSION: ReadonlyArray<{ fault: Fault; only: string }> = [
+  { fault: 'SIGTERM', only: 'has-session' },
+  { fault: 'exit 0 and killed', only: 'capture-pane' },
+];
 
 type IdHandler = (request: NextRequest, context: { params: Promise<{ id: string }> }) => Promise<Response>;
 
@@ -345,12 +388,25 @@ function count(...subcommands: string[]): number {
   return asked.filter((subcommand) => subcommands.includes(subcommand)).length;
 }
 
+/** Stop a row whose fault was never met: it would say nothing about the fault. */
+function mustHaveGoneUnanswered(subcommand: string): void {
+  if (!rig.intercepted.includes(subcommand)) throw new Error(`前提: ${subcommand} was never left unanswered`);
+}
+
+/** How often `module` logged `action` (anything, when it is not given) at `level`. */
+function logged(level: 'info' | 'error', module: string, action?: string): number {
+  return rig.logged.filter(
+    (entry) => entry.level === level && entry.module === module && (action === undefined || entry.action === action)
+  ).length;
+}
+
 beforeEach(() => {
   rig.fault = null;
   rig.only = null;
   rig.nextCapture = null;
   rig.intercepted.length = 0;
   rig.unknown.length = 0;
+  rig.logged.length = 0;
   fakeTmux.reset();
   vi.stubEnv('CLAUDE_PATH', '');
   clearCachedClaudePath();
@@ -382,9 +438,15 @@ afterEach(async () => {
   setActiveSessionNamespace(null);
   clearLegacyAliasesForTests();
   clearCachedClaudePath();
+  clearStrictRespondState();
+  clearAgentStopEvents();
+  resetSessionStartingState();
   closeDbInstance();
   db.close();
   vi.unstubAllEnvs();
+
+  // Last, so that a row that fails here has been cleaned up after all the same.
+  expect(rig.unknown).toStrictEqual([]);
 });
 
 describe('what is still an answer (Issue #5027)', () => {
@@ -495,13 +557,32 @@ describe('what is not known is answered with a 503 of its own (Issue #5027)', ()
   );
 
   it(
-    '[先に赤] a read past the capture cache answers alike',
+    '[対照] a read past the capture cache answers alike',
     async () => {
       const worktreeId = 'wt-5027-fresh';
       sessionIsThere(worktreeId, 'codex');
+      await read(worktreeId, 'codex');
       tmuxDoesNotAnswer('exit 0 and killed', 'capture-pane');
+      const cached = await read(worktreeId, 'codex');
+      if (cached.status !== 200 || rig.intercepted.includes('capture-pane')) {
+        throw new Error(`前提: the screen was not in the cache (status=${cached.status})`);
+      }
 
       expect(await read(worktreeId, 'codex', '&fresh=1')).toStrictEqual(UNREADABLE);
+    },
+    TEST_LIMIT_MS
+  );
+
+  it(
+    '[対照] and it is not logged as an error',
+    async () => {
+      const worktreeId = 'wt-5027-route-log';
+      sessionIsThere(worktreeId, 'codex');
+      tmuxDoesNotAnswer('SIGTERM', 'has-session');
+
+      const { status } = await read(worktreeId, 'codex');
+
+      expect({ status, errors: logged('error', 'api/current-output') }).toStrictEqual({ status: 503, errors: 0 });
     },
     TEST_LIMIT_MS
   );
@@ -543,6 +624,35 @@ describe('the push after a key says nothing it does not know (Issue #5027)', () 
 
       if (!rig.intercepted.includes('capture-pane')) throw new Error('前提: the screen was not read a second time');
       expect(frames()).toStrictEqual([{ isRunning: true, blank: false }]);
+    },
+    TEST_LIMIT_MS
+  );
+
+  it.each([
+    {
+      sender: 'broadcastTerminalSnapshot',
+      push: (worktreeId: string) => broadcastTerminalSnapshot(worktreeId, 'codex'),
+    },
+    {
+      sender: 'broadcastTerminalSnapshotAfterInteraction',
+      push: (worktreeId: string) => broadcastTerminalSnapshotAfterInteraction(worktreeId, 'codex', undefined, [0]),
+    },
+  ])(
+    '[対照] a push that could not be read is logged as that, not as an error ($sender)',
+    async ({ sender, push }) => {
+      const worktreeId = `wt-5027-log-${sender}`;
+      sessionIsThere(worktreeId, 'codex');
+      watchingTab(worktreeId);
+      tmuxDoesNotAnswer('SIGTERM', 'has-session');
+
+      await push(worktreeId);
+      await settle();
+
+      mustHaveGoneUnanswered('has-session');
+      expect({
+        unreadable: logged('info', 'terminal-broadcast', 'terminal-snapshot:unreadable') >= 1,
+        errors: logged('error', 'terminal-broadcast'),
+      }).toStrictEqual({ unreadable: true, errors: 0 });
     },
     TEST_LIMIT_MS
   );
@@ -673,23 +783,245 @@ describe('an operation that needs the screen (Issue #5027)', () => {
     },
     TEST_LIMIT_MS
   );
+});
+
+describe('the strict answer, which reads the screen before and after its key (Issue #5027)', () => {
+  type Answered = Pick<StrictRespondResult, 'code' | 'reason' | 'outcome' | 'keysSent'> & {
+    /** The keys tmux was given, whatever the result says about them. */
+    keysAtTmux: string[];
+  };
+
+  function strictDeps(worktreeId: string, tool: CLIToolType, sessionName: string): StrictRespondDeps {
+    return createStrictRespondDeps(db, {
+      worktreeId,
+      cliToolId: tool,
+      instanceId: undefined,
+      sessionName,
+      resolvedBy: null,
+    });
+  }
+
+  /**
+   * Answer "Yes" on agy's permission dialog, where it is highlighted already: one
+   * Enter. The token is the one the first read published. The clock is the
+   * answer's own, so its three seconds of reading take no time.
+   */
+  async function answerYes(
+    worktreeId: string,
+    when: {
+      /** The token is held; nothing has been typed. */
+      beforeAnswer?: () => void;
+      /** The Enter has reached tmux. */
+      afterEnter?: (sessionName: string) => void;
+      /** Read number `nth` (from 1) after the Enter is about to be made. */
+      beforeReadAfterEnter?: (nth: number) => void;
+    }
+  ): Promise<Answered> {
+    const sessionName = sessionIsThere(worktreeId, 'antigravity', AGY_PERMISSION);
+    // A token is only given out for a process whose start is known.
+    beginAgentEventGeneration(worktreeId, 'antigravity');
+    const real = strictDeps(worktreeId, 'antigravity', sessionName);
+
+    const first = await real.read();
+    const screen = first.ok ? first.observation.screen : null;
+    if (screen?.kind !== 'antigravity-permission' || screen.token === null) {
+      throw new Error(`前提: the permission dialog gave no token (kind=${screen?.kind ?? '-'})`);
+    }
+
+    let clock = Date.now();
+    let entered = false;
+    let readsAfterEnter = 0;
+    const deps: StrictRespondDeps = {
+      ...real,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        // The answer sleeps once before each of these reads.
+        if (!entered) return;
+        readsAfterEnter += 1;
+        when.beforeReadAfterEnter?.(readsAfterEnter);
+      },
+      sendKey: async (key) => {
+        await real.sendKey(key);
+        if (key !== 'Enter') return;
+        entered = true;
+        when.afterEnter?.(sessionName);
+      },
+    };
+
+    when.beforeAnswer?.();
+    const result = await respondStrictly(
+      {
+        worktreeId,
+        sessionName,
+        expectScreen: 'antigravity-permission',
+        observationToken: screen.token,
+        answer: 'Yes',
+        expectTarget: null,
+        operationId: `op-${worktreeId}`,
+      },
+      deps
+    );
+    return {
+      code: result.code,
+      reason: result.reason,
+      outcome: result.outcome,
+      keysSent: result.keysSent,
+      keysAtTmux: fakeTmux
+        .all()
+        .filter((invocation) => invocation.subcommand === 'send-keys')
+        .map((invocation) => invocation.argv[invocation.argv.length - 1]),
+    };
+  }
+
+  function mustHaveEnteredOnce(answered: Answered): void {
+    if (answered.keysAtTmux.join() !== 'Enter') {
+      throw new Error(`前提: tmux was given [${answered.keysAtTmux.join()}], not one Enter (${answered.reason ?? '-'})`);
+    }
+  }
+
+  it.each(UNREAD_SESSION)(
+    '[先に赤] it types nothing, and says that the screen was not read, when $only is not answered before the key ($fault)',
+    async ({ fault, only }) => {
+      const answered = await answerYes(`wt-5027-strict-before-${only}`, {
+        beforeAnswer: () => tmuxDoesNotAnswer(fault, only),
+      });
+
+      mustHaveGoneUnanswered(only);
+      expect(answered).toStrictEqual({
+        code: 40,
+        reason: 'capture_failed',
+        outcome: null,
+        keysSent: 0,
+        keysAtTmux: [],
+      });
+    },
+    TEST_LIMIT_MS
+  );
+
+  async function isNotConfirmedWhileUnread({ fault, only }: { fault: Fault; only: string }): Promise<void> {
+    const answered = await answerYes(`wt-5027-strict-after-${only}`, {
+      afterEnter: () => tmuxDoesNotAnswer(fault, only),
+    });
+
+    mustHaveEnteredOnce(answered);
+    mustHaveGoneUnanswered(only);
+    expect(answered).toStrictEqual({
+      code: 41,
+      reason: 'outcome_indeterminate',
+      outcome: 'indeterminate',
+      keysSent: 1,
+      keysAtTmux: ['Enter'],
+    });
+  }
+
+  it.each(UNREAD_SESSION.filter(({ only }) => only === 'has-session'))(
+    '[先に赤] it does not say that the answer went through while $only is not answered after the key ($fault)',
+    isNotConfirmedWhileUnread,
+    TEST_LIMIT_MS
+  );
+
+  it.each(UNREAD_SESSION.filter(({ only }) => only === 'capture-pane'))(
+    '[対照] it does not say that the answer went through while $only is not answered after the key ($fault)',
+    isNotConfirmedWhileUnread,
+    TEST_LIMIT_MS
+  );
+
+  // During a launch a screen that nothing can name is not published as
+  // unclassified, so an empty one reads as "nothing asks any more".
+  it(
+    '[先に赤] nor while the session is still starting and its screen is not read after the key',
+    async () => {
+      const worktreeId = 'wt-5027-strict-starting';
+      const isStarting = () => getSessionStartingSince(worktreeId, 'antigravity') !== null;
+      // Kept and looked at afterwards: what is thrown while a key is sent is
+      // taken for a failed send.
+      const starting = { afterFirstRead: false, atEnter: false };
+      markSessionStarting(worktreeId, 'antigravity');
+
+      const answered = await answerYes(worktreeId, {
+        beforeAnswer: () => {
+          starting.afterFirstRead = isStarting();
+        },
+        afterEnter: () => {
+          starting.atEnter = isStarting();
+          tmuxDoesNotAnswer('exit 0 and killed', 'capture-pane');
+        },
+      });
+
+      mustHaveEnteredOnce(answered);
+      mustHaveGoneUnanswered('capture-pane');
+      if (!starting.afterFirstRead || !starting.atEnter) {
+        throw new Error(`前提: the session did not stay starting (${JSON.stringify(starting)})`);
+      }
+      expect(answered).toStrictEqual({
+        code: 41,
+        reason: 'outcome_indeterminate',
+        outcome: 'indeterminate',
+        keysSent: 1,
+        keysAtTmux: ['Enter'],
+      });
+    },
+    TEST_LIMIT_MS
+  );
 
   it(
-    '[対照] the strict answer reads an empty screen as it did before',
+    '[先に赤] one read after the key that is not answered does not decide it: the next one does',
     async () => {
-      const worktreeId = 'wt-5027-strict';
-      const sessionName = sessionIsThere(worktreeId, 'codex');
-      tmuxDoesNotAnswer('exit 0 and killed', 'capture-pane');
+      const answered = await answerYes('wt-5027-strict-once', {
+        afterEnter: (sessionName) => {
+          fakeTmux.setPane(sessionName, AGY_COMPOSER);
+          tmuxDoesNotAnswer('SIGTERM', 'has-session');
+        },
+        beforeReadAfterEnter: (nth) => {
+          if (nth === 2) rig.fault = null;
+        },
+      });
 
-      const seen = await createStrictRespondDeps(db, {
-        worktreeId,
-        cliToolId: 'codex',
-        instanceId: undefined,
-        sessionName,
-        resolvedBy: null,
-      }).read();
+      mustHaveEnteredOnce(answered);
+      mustHaveGoneUnanswered('has-session');
+      expect(answered).toStrictEqual({
+        code: 0,
+        reason: null,
+        outcome: 'advanced',
+        keysSent: 1,
+        keysAtTmux: ['Enter'],
+      });
+    },
+    TEST_LIMIT_MS
+  );
 
-      expect({ ok: seen.ok, frame: seen.ok ? seen.frame : '-' }).toStrictEqual({ ok: true, frame: '' });
+  it(
+    '[対照] an input box read after the key is an answer that went through',
+    async () => {
+      const answered = await answerYes('wt-5027-strict-read', {
+        afterEnter: (sessionName) => fakeTmux.setPane(sessionName, AGY_COMPOSER),
+      });
+
+      mustHaveEnteredOnce(answered);
+      expect(answered).toStrictEqual({
+        code: 0,
+        reason: null,
+        outcome: 'advanced',
+        keysSent: 1,
+        keysAtTmux: ['Enter'],
+      });
+    },
+    TEST_LIMIT_MS
+  );
+
+  // No screen of claude's is answered this way, so only its read can be looked at.
+  it.each(UNREAD_SESSION)(
+    '[先に赤] its read of a claude is a failed one while $only is not answered ($fault)',
+    async ({ fault, only }) => {
+      const worktreeId = `wt-5027-strict-claude-${only}`;
+      const sessionName = sessionIsThere(worktreeId, 'claude');
+      tmuxDoesNotAnswer(fault, only);
+
+      const seen = await strictDeps(worktreeId, 'claude', sessionName).read();
+
+      mustHaveGoneUnanswered(only);
+      expect({ ok: seen.ok, stage: seen.ok ? '-' : seen.stage }).toStrictEqual({ ok: false, stage: 'capture' });
     },
     TEST_LIMIT_MS
   );
