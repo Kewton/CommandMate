@@ -75,8 +75,8 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
 
 **Remaining limits**:
 
-- The lists and the opened screen can disagree: the dot is green with a time, while the opened terminal says that
-  the session is not running.
+- The lists and an opened terminal can seem to disagree. While tmux is not answering, the terminal keeps the last screen
+  that was read. It stays there after the 60 seconds as well, when the lists go back to "not running".
 - A session that was stopped outside CommandMate, or that ended by itself, keeps its dot for up to 60 seconds after
   the last confirmation while tmux is not answering. With the screen's refresh interval added, that can look like about
   85 seconds.
