@@ -581,11 +581,13 @@ interface InstanceFrameState {
   // Issue #1926: what the frame said and whether it said it positively. Both
   // stay null when there was no frame to read — the session is not running, or
   // the capture threw — and the keys are then omitted from the result, which is
-  // the same rule `model` follows and for the same reason.
+  // the same rule `model` follows and for the same reason. One case without a
+  // frame sets these two and `isUnclassified` (Issue #5027): the session is on
+  // the list, its liveness could not be read, and no earlier status is held.
   statusEvidence: StatusEvidence | null;
   sessionStatusReason: string | null;
-  // Issue #2775: whether no rule could read the frame. False when there was no
-  // frame to read, like the two above, and published only when true.
+  // Issue #2775: whether no rule could read the frame. Without a frame it is
+  // false, but for the case above, and it is published only when true.
   isUnclassified: boolean;
   // Issue #3798: the frame as the waiting episodes read it (whether only a
   // person can end the wait, and which prompt it shows). Null when there was no
@@ -986,7 +988,11 @@ async function detectInstanceSessionStatus(
           const kept = held();
           if (kept !== null) return kept;
           // The list said that the session is there; what it does is not known.
+          // The reason says so where there is no word for it: `commandmate ls`
+          // prints `ready`, which alone would read as "finished".
           frame.isUnclassified = true;
+          frame.statusEvidence = 'none';
+          frame.sessionStatusReason = STATUS_REASON.DEFAULT;
           return unreadInstanceStatus(frame, instance, true);
         }
         forgetEndedSession(sessionName, listReading);
@@ -1011,7 +1017,7 @@ async function detectInstanceSessionStatus(
       // status poll does not instantiate all seven tools for one number.
       const captureLines = resolveCaptureSpec(cliToolId).statusLines;
       // Issue #2060: counted BEFORE the await, so a capture that throws is still
-      // counted as a tmux round-trip that was paid for.
+      // counted. It is what was asked for: one the cache answers does not go to tmux.
       if (metrics) metrics.captureCount++;
       const captured = await captureObservedFrame(() =>
         captureSessionOutput(worktreeId, cliToolId, captureLines, instanceId),

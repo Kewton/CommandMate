@@ -85,14 +85,17 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
 - A new wait may not show until tmux answers.
 - Right after the server starts nothing has been confirmed yet, so the display is the same as after the 60 seconds.
 - An agent that has ended can stay "running" for as long as its screen is cached, even while tmux is answering. That is up
-  to 5 seconds; when capturing the screen is slow, that time (up to 5 seconds) is added. What `commandmate wait`,
-  `commandmate send` and stopping go by is read on the spot, so they are not late.
+  to 5 seconds; when capturing the screen is slow, that time (up to 5 seconds) is added. On the screen, the refresh
+  interval is added to this. What `commandmate wait`, `commandmate send` and stopping go by is read on the spot, so they
+  are not late.
 - When the clock is set back by a lot, the time shown can be later than the real one.
 - The large dot at the left end of the header on a PC has neither the time nor the explanation.
 - The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what
   the tab says to a screen reader.
 - The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
-  tells it apart. `commandmate peers` does not have it in `--json` either.
+  tells it apart. `commandmate peers` does not have it in `--json` either. "Unknown" is `ready` in both tables.
+  `commandmate ls` has `default (no evidence)` in its reason column (`-` with two or more agents of the same tool);
+  `commandmate peers` has no such column.
 - Review, the command palette and the repository tabs do not show the time.
 - In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
 - Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).

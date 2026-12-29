@@ -24,7 +24,6 @@ import { stripAnsi } from '../detection/ansi';
 import { resolveLivenessSpec } from './liveness-spec';
 import {
   judgeLivenessCapture,
-  probeSessionLiveness,
   probeToolSessionLiveness,
   type LivenessCapture,
 } from './session-liveness';
@@ -175,7 +174,8 @@ export interface DisplayLiveness {
 async function readSharedLiveness(
   sessionName: string,
   cliToolId: CLIToolType,
-  paneHeight: number
+  paneHeight: number,
+  isRetake = false
 ): Promise<DisplayLiveness> {
   const spec = resolveLivenessSpec(cliToolId);
   const own = { taken: false, at: null as number | null };
@@ -202,14 +202,17 @@ async function readSharedLiveness(
 
   const verdict = judgeLivenessCapture(capture, spec);
   const text = 'output' in capture && typeof capture.output === 'string' ? capture.output : '';
-  // "It has ended" has to rest on a screen taken just now, with something on it.
+  // "It has ended" has to rest on a screen taken just now. A blank one may be a
+  // redraw caught half way, so it counts only when the retake is blank as well.
   // A failure of its own is not asked again: that could cost a second timeout.
   const isBlank = text !== '' && stripAnsi(text).trim() === '';
   const settled = own.taken ? verdict.alive || !isBlank : verdict.alive && text !== '';
-  return {
-    verdict: settled ? verdict : await probeSessionLiveness(sessionName, spec),
-    ownFrameAt: own.at,
-  };
+  if (settled || isRetake) return { verdict, ownFrameAt: own.at };
+  // Dropped, or the status and the next readers would go by the screen turned
+  // down here. With no `await` before the retake begins, nothing can be cached or
+  // joined in between, so the retake is a capture of its own.
+  invalidateCache(sessionName);
+  return readSharedLiveness(sessionName, cliToolId, paneHeight, true);
 }
 
 /**
