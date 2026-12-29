@@ -1078,7 +1078,8 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                     status: statusLabel,
                   });
                   // Issue #5027: said, not shown — a tab has no room for the
-                  // time, and the header above shows it for the open one.
+                  // time. The header above shows the oldest of the open tool,
+                  // so beside a second agent of that tool the two can differ.
                   const heldSince = toolEntry?.heldSince;
                   const dotLabel =
                     heldSince === undefined

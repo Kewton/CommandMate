@@ -65,6 +65,7 @@ import {
 } from '@/components/worktree/WorktreeBreadcrumb';
 import { AppUpdateButton } from '@/components/common/AppUpdateButton';
 import { useAppUpdate } from '@/contexts/AppUpdateContext';
+import { usePcDisplaySizeContext } from '@/contexts/PcDisplaySizeContext';
 import { useDesktopHeaderFit } from '@/hooks/useDesktopHeaderFit';
 import { HeaderToolBar } from '@/components/worktree/HeaderToolBar';
 import { HEADER_TOOLS, type ActivityId } from '@/config/activity-bar-config';
@@ -886,7 +887,10 @@ interface DesktopHeaderProps {
  * (`useSplitActionBarFit`), so both rows give way the same way.
  */
 
-/** The header's outer width (px) from which the current session's pill can hold a whole time. */
+/**
+ * The header's outer width (px) from which the current session's pill can hold a
+ * whole time, at the medium display size (Issue #5027).
+ */
 const HEADER_HELD_TIME_MIN_PX = 860;
 
 /** Desktop header with worktree name, repository, status, and info button */
@@ -1130,10 +1134,13 @@ export const DesktopHeader = memo(function DesktopHeader({
   // #5027: the confirmation time widens the pill too, but every such time is
   // equally wide, so only whether it is drawn counts.
   const headerRef = useRef<HTMLDivElement>(null);
+  // Issue #5027: the large display size widens what is around the time, which was
+  // then cut. A small one asks for no less: the time's own text stays 10px.
+  const { factor: displaySizeFactor } = usePcDisplaySizeContext();
   const showHeldTime = useDrawsHeldTime(
     headerRef,
     currentEntry?.heldTime !== undefined,
-    HEADER_HELD_TIME_MIN_PX
+    HEADER_HELD_TIME_MIN_PX * Math.max(1, displaySizeFactor)
   );
   const headerFitKey = [
     locale,

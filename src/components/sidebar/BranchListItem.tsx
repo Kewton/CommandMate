@@ -485,14 +485,25 @@ export const BranchListItem = memo(function BranchListItem({
           <p className="flex-1 min-w-0 text-left text-sm text-sidebar-foreground truncate">
             {branch.name}
           </p>
-          {/* Issue #5027: hidden from screen readers, which get each agent's time from the dot's label. */}
+          {/* Issue #5027: the bare time while the row is narrower than 17rem, as
+              the words would leave the branch name too short to tell apart.
+              Hidden from screen readers, which get each agent's time from the
+              dot's label. */}
           {branch.heldSince !== undefined && (
-            <span
-              aria-hidden="true"
-              className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted"
-            >
-              {t('heldStatus.short', { time: formatConfirmedTime(branch.heldSince) })}
-            </span>
+            <>
+              <span
+                aria-hidden="true"
+                className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[17rem]:hidden"
+              >
+                {formatConfirmedTime(branch.heldSince)}
+              </span>
+              <span
+                aria-hidden="true"
+                className="hidden flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[17rem]:inline"
+              >
+                {t('heldStatus.short', { time: formatConfirmedTime(branch.heldSince) })}
+              </span>
+            </>
           )}
           {showRepositoryName && (
             <p className="flex-shrink min-w-0 max-w-[40%] text-xs text-sidebar-muted truncate">

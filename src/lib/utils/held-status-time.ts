@@ -1,6 +1,6 @@
 /**
  * The clock time shown beside a status that tmux has not re-confirmed, and
- * whether a header has room for it (Issue #5027).
+ * whether the PC header has room for it (Issue #5027).
  *
  * @module lib/utils/held-status-time
  */
@@ -28,22 +28,16 @@ export function formatConfirmedTime(epochMs: number): string {
 }
 
 /**
- * Whether a header is wide enough to draw the time whole. Narrower, the time
- * would be cut or push the controls over each other, and a cut time misreads.
+ * Whether the PC header is wide enough to draw the time whole. Narrower, the
+ * time would be cut, and a cut time misreads.
  *
- * Measured rather than a container query. A query changes only which class
- * applies, and the headers' own fitting does not see that: it would leave the
- * row overflowing once a wider header brought the time in. It also makes the
- * header a stacking context in some browsers, putting a list that opens inside
- * it under the terminal. Nor the window's width: what is beside a header can be
- * resized.
- *
- * Nothing is measured while `active` is false. It has to turn false whenever
- * the header is not in the DOM: only its change makes this look at `headerRef`
- * again.
+ * Measured rather than a container query: a query container can be a stacking
+ * context, which would put the folded tools' list (`HeaderToolBar`, drawn inside
+ * the header) under the terminal. Nor the window's width: the sidebar beside the
+ * header can be resized.
  *
  * @param headerRef - The header, whose outer width counts
- * @param active - There is a time to draw, and the header is there
+ * @param active - There is a time to draw. Nothing is measured while there is none
  * @param minWidthPx - The narrowest header that has room for it
  */
 export function useDrawsHeldTime(

@@ -36,7 +36,7 @@ export interface SessionListReading {
   answered: boolean;
   /** Epoch ms at which the list was asked for. */
   readonly startedAt: number;
-  /** The place of this read among the others, and among kills, creates and renames. */
+  /** The place of this read among the others, and among kills, creates, renames and agent starts. */
   readonly token: number;
   /** Session name -> identity, for the sessions tmux told all three parts of. */
   readonly identities: Map<string, ListedIdentity>;
@@ -82,9 +82,14 @@ export function heldStatus<S extends object>(
     const listed = reading.identities.get(sessionName);
     if (listed === undefined || !isSameSession(listed, record)) return null;
   }
-  // Below 0 the clock was set back, and how old the status is cannot be told.
   const age = now - record.confirmedAt;
-  if (age < 0 || age > HOLD_LIMIT_MS) return null;
+  if (age < 0) {
+    // The clock was set back, and how old the status is cannot be told. Dropped,
+    // or it would be shown again once the clock has caught up.
+    dropDisplayRecordAsRead(sessionName, reading.token);
+    return null;
+  }
+  if (age > HOLD_LIMIT_MS) return null;
   return { ...(structuredClone(record.status) as S), heldSince: record.confirmedAt };
 }
 

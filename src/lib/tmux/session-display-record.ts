@@ -6,9 +6,10 @@
  * for which session, is decided in `lib/cli-tools/session-display-snapshot`.
  *
  * Every read takes a number when it begins, and so does every kill, create and
- * rename. For each name the highest number that has had its say is kept, and a
- * read with a lower one changes nothing: a slow read can neither bring back what
- * was killed after it began, nor undo a newer read. Numbers rather than times,
+ * rename, and every start of an agent, which can be in the pane it had before.
+ * For each name the highest number that has had its say is kept, and a read with
+ * a lower one changes nothing: a slow read can neither bring back what was killed
+ * or replaced after it began, nor undo a newer read. Numbers rather than times,
  * so that two reads begun in the same millisecond still have an order (the one
  * that asked later wins), and a clock set back does not reverse it.
  *
@@ -109,7 +110,8 @@ export function dropDisplayRecordAsRead(sessionName: string, token: number): boo
 }
 
 /**
- * Drop the record because the app is changing the session, whatever comes of it.
+ * Drop the record because the app is changing the session, or starting an agent
+ * in it, whatever comes of it.
  * Every read that has begun by now is late from here on.
  */
 export function dropDisplayRecord(sessionName: string): void {

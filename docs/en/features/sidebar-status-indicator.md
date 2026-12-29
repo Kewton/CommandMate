@@ -49,24 +49,29 @@ revealed on hover/focus.
 
 While tmux does not answer in time, the **last confirmed status stays on screen for up to 60 seconds**.
 It then carries the time it was confirmed, as in "Checked at 10:21:33" (your device's local time, 24-hour clock).
-A status without a time was just read.
+A status without a time was either just read, or is what is shown when tmux does not answer and there is no confirmed
+status to show (after the 60 seconds, or right after the server starts, for example).
 
-- **Where the time appears**: branch rows and session rows in the sidebar, the header and the split title bars of
-  the worktree screen on a PC, the header of the worktree screen on a phone, and the Sessions list and tiles. The
-  agent tabs on a phone carry it for screen readers only.
+- **Where the time appears**: branch rows and session rows in the sidebar, the header of the worktree screen on a PC,
+  the header of the worktree screen on a phone, and the Sessions list and tiles.
+- **Where it is only in a tooltip or for screen readers**: a split title bar on a PC has it in the agent name's tooltip
+  only, however wide the split is. The agent tabs on a phone carry it for screen readers only.
 - **A branch row** shows the oldest time among its running agents. The dot's description gives each agent's own time.
 - The dot's description also says "tmux is not answering. This is the last confirmed status."
-- Where there is little room, the time is left out rather than cut short.
-  - A split title bar on a PC (under 480px): it is in the agent name's tooltip.
-  - The header on a PC (under 860px): it is not on the current session's pill, but in the pill's tooltip and in the
-    session list.
+- Where there is little room, the time is shortened or left out rather than cut off.
+  - A branch row in the sidebar: it is just "10:21:33".
+  - The header on a PC (under 860px, or under about 968px with the "Large" display size): it is not on the current
+    session's pill, but in the pill's tooltip and in the session list.
   - A narrow tile, such as on a phone: it is only in the dot's description.
 
 **When the time disappears**:
 
 - tmux answers. The new status takes its place.
-- 60 seconds have passed since the last confirmation. The dot goes back to "not running".
-- The session was stopped, recreated or renamed, or tmux says that there is no such session. The old status is not shown.
+- 60 seconds have passed since the last confirmation. When tmux cannot be asked for the list of sessions, or whether the
+  agent is running, the dot goes back to "not running". When it can, and only the screen cannot be read, the status
+  becomes "Running" or "Unknown", without a time.
+- The session was stopped, recreated or renamed, its agent was started again, or tmux says that there is no such session.
+  The old status is not shown.
 
 **Remaining limits**:
 
@@ -77,7 +82,14 @@ A status without a time was just read.
   85 seconds.
 - What is shown is the status at the last confirmation. If you answer a question meanwhile, it stays "waiting" until
   tmux answers.
-- Right after the server starts nothing has been confirmed yet, so the session shows as not running.
+- A new wait may not show until tmux answers.
+- Right after the server starts nothing has been confirmed yet, so the display is the same as after the 60 seconds.
+- When the clock is set back by a lot, the time shown can be later than the real one.
+- The large dot at the left end of the header on a PC has neither the time nor the explanation.
+- The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what
+  the tab says to a screen reader.
+- The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
+  tells it apart.
 - Review, the command palette and the repository tabs do not show the time.
 - In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
 - Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).

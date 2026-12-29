@@ -65,7 +65,7 @@ import {
 } from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { dispatchTerminalSearchOpen } from '@/lib/terminal-search-event';
-import { formatConfirmedTime, useDrawsHeldTime } from '@/lib/utils/held-status-time';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
 import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
@@ -144,8 +144,6 @@ const BAR_NOTE_EDITOR_WIDTH = 288;
  * Issue #3631: also the floor of the name in each split's 30px title bar.
  */
 const BAR_SESSION_LABEL_MIN_WIDTH = 48;
-/** Issue #5027: the title bar's width (px) from which it draws the confirmation time. */
-const SPLIT_HEADER_HELD_TIME_MIN_PX = 480;
 /**
  * Issue #4873 r4: the title bar's own controls answer to the measured row,
  * not fixed container thresholds. In the title bar the name span stays a
@@ -714,7 +712,7 @@ export interface TerminalSplitPaneProps {
   statusUnclassified?: boolean;
   /**
    * Issue #5027: when `status` was last confirmed (epoch ms) while tmux does not
-   * answer. The time is then drawn beside the selector, whose tooltip says why.
+   * answer. The selector's tooltip then says the time and why; nothing is drawn.
    * Undefined for a status that was just read.
    */
   statusHeldSince?: number;
@@ -1048,8 +1046,9 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // far as the bar's width allows, so the selector carries them as its tooltip
   // — the same strings the two chips' own tooltips use.
   const sessionTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
-  // Issue #5027: the tooltip carries the time as well as the reason, because a
-  // narrow title bar has no room to draw the time.
+  // Issue #5027: the time is in the tooltip only, however wide the split is.
+  // Beside the model and the cost it pushed the row onto the "…"; the PC header
+  // draws it for the selected split.
   const heldTime =
     statusHeldSince === undefined
       ? null
@@ -1057,16 +1056,6 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const selectorTitle = heldTime
     ? [sessionTitle, `${heldTime} · ${tCommon('heldStatus.long')}`].filter(Boolean).join('\n')
     : sessionTitle;
-  // Issue #5027: the action bar always draws the time, and has no title bar to
-  // measure. In a title bar the width is measured here, not by a container
-  // query: the fit below does not hide anything when the bar only gets wider,
-  // and does not see a class change, so it has to be told through `contentKey`.
-  const heldTimeFits = useDrawsHeldTime(
-    headerFitRef,
-    heldTime !== null && !inActionBar,
-    SPLIT_HEADER_HELD_TIME_MIN_PX,
-  );
-  const drawsHeldTime = heldTime !== null && (inActionBar || heldTimeFits);
 
   // Issue #4873 r4/r6: fit the title bar's operations to the row's real width
   // (alias, stale mark, note, usage, translation and font included). Until the
@@ -1089,7 +1078,6 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       sessionNote?.updatedAt ?? '',
       noteStamp,
       status,
-      drawsHeldTime ? heldTime : '',
     ].join('\n'),
   });
 
@@ -1167,26 +1155,6 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-
-      {/* Issue #5027: this status is the last confirmed one. It never wraps or
-          shrinks: the optional operations and the "…" fold give way to it. In
-          a title bar under 480px it would push the role mark onto the "…" once
-          the model's name is drawn too (measured clear from 470px; from 410px
-          without the model), so there it is left to the selector's tooltip.
-          Hidden from screen readers, which get it from that tooltip at every
-          width. */}
-      {heldTime && (
-        <span
-          aria-hidden="true"
-          className={
-            drawsHeldTime
-              ? 'flex-shrink-0 whitespace-nowrap text-[10px] leading-none tabular-nums text-muted-foreground'
-              : 'hidden'
-          }
-        >
-          {heldTime}
-        </span>
-      )}
 
       <SplitSessionChips
         splitIndex={splitIndex}
