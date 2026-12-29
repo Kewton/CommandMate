@@ -805,17 +805,22 @@ describe('the strict answer, which reads the screen before and after its key (Is
    * Answer "Yes" on agy's permission dialog, where it is highlighted already: one
    * Enter. The token is the one the first read published. The clock is the
    * answer's own, so its three seconds of reading take no time.
+   *
+   * Another `answer` is reached by its arrows first.
    */
   async function answerYes(
     worktreeId: string,
     when: {
       /** The token is held; nothing has been typed. */
       beforeAnswer?: () => void;
+      /** A Down has reached tmux. */
+      afterDown?: () => void;
       /** The Enter has reached tmux. */
       afterEnter?: (sessionName: string) => void;
       /** Read number `nth` (from 1) after the Enter is about to be made. */
       beforeReadAfterEnter?: (nth: number) => void;
-    }
+    },
+    answer = 'Yes'
   ): Promise<Answered> {
     const sessionName = sessionIsThere(worktreeId, 'antigravity', AGY_PERMISSION);
     // A token is only given out for a process whose start is known.
@@ -843,6 +848,7 @@ describe('the strict answer, which reads the screen before and after its key (Is
       },
       sendKey: async (key) => {
         await real.sendKey(key);
+        if (key === 'Down') when.afterDown?.();
         if (key !== 'Enter') return;
         entered = true;
         when.afterEnter?.(sessionName);
@@ -856,7 +862,7 @@ describe('the strict answer, which reads the screen before and after its key (Is
         sessionName,
         expectScreen: 'antigravity-permission',
         observationToken: screen.token,
-        answer: 'Yes',
+        answer,
         expectTarget: null,
         operationId: `op-${worktreeId}`,
       },
@@ -966,7 +972,7 @@ describe('the strict answer, which reads the screen before and after its key (Is
   );
 
   it(
-    '[先に赤] one read after the key that is not answered does not decide it: the next one does',
+    '[先に赤] one read after the key that is not answered, and fails at once, does not decide it: the next one does',
     async () => {
       const answered = await answerYes('wt-5027-strict-once', {
         afterEnter: (sessionName) => {
@@ -1005,6 +1011,32 @@ describe('the strict answer, which reads the screen before and after its key (Is
         outcome: 'advanced',
         keysSent: 1,
         keysAtTmux: ['Enter'],
+      });
+    },
+    TEST_LIMIT_MS
+  );
+
+  it.each(UNREAD_SESSION)(
+    '[対照] it does not type the Enter when $only is not answered after an arrow ($fault)',
+    async ({ fault, only }) => {
+      const answered = await answerYes(
+        `wt-5027-strict-arrow-${only}`,
+        { afterDown: () => tmuxDoesNotAnswer(fault, only) },
+        // The start of the second option, one Down away; no other option starts so.
+        'Yes, and always allow in this conversation'
+      );
+
+      // Only the first key is a premise: an Enter after it is what this row is for.
+      if (answered.keysAtTmux[0] !== 'Down') {
+        throw new Error(`前提: tmux was given [${answered.keysAtTmux.join()}], not a Down first (${answered.reason ?? '-'})`);
+      }
+      mustHaveGoneUnanswered(only);
+      expect(answered).toStrictEqual({
+        code: 41,
+        reason: 'highlight_not_reached',
+        outcome: null,
+        keysSent: 1,
+        keysAtTmux: ['Down'],
       });
     },
     TEST_LIMIT_MS

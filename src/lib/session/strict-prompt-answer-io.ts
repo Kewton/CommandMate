@@ -82,9 +82,11 @@ export function createStrictRespondDeps(
         // Fresh, and written back to the capture cache at the width the payload
         // builder reads, so the payload below is of this capture.
         await captureSessionOutputFresh(worktreeId, cliToolId, STATUS_CAPTURE_LINES, instanceId);
-        // Issue #5027: this throws when tmux could not be asked, which makes the
-        // read a failed one: refused before a key, read again after one — never
-        // "the session ended" or "the screen moved on".
+        // Issue #5027: this throws when tmux could not be asked: a failed read,
+        // never "the session ended" or "the screen moved on". Before a key it is
+        // refused; after one the next read is made if the wait's deadline has not
+        // passed. A tmux timeout (5 s) outlasts that deadline, so only a failure
+        // that comes back at once is read again.
         payload = await buildCurrentOutput(db, worktreeId, cliToolId, instanceId);
       } catch (error) {
         return { ok: false, stage: 'capture', error: describeError(error) };

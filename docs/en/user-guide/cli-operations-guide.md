@@ -1420,7 +1420,7 @@ the same appearance (`screen.token` of [`commandmate prompt`](#commandmate-promp
 | 33 | The guard refused an answer to antigravity (plain and strict alike; checked before strict mode's 40 and 41). **Nothing was typed**. Strict mode's `--json` has `sent: false` and `refusal` ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result (`auto-yes --enable` refusals also exit 33) |
 | 40 | Strict mode: the screen did not match or could not be checked. **Nothing was sent** (kind, token, folder or label mismatch, capture failure, an older server, …). Observe again with `commandmate prompt` |
 | 41 | Strict mode: keys were sent (or may have been) and the result is not confirmed. **Do not send again**; look at the pane. Even at 41, when `reason` is `operation_in_progress` / `operation_id_conflict` nothing was sent (`keysSent` is 0; `delivery` reads `indeterminate` but nothing was sent); fetch the result again under a different ID |
-| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) |
+| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) / the session's state could not be read (`session_state_unreadable`, Issue #5027; the answer was not sent) |
 
 #### An answer not delivered, and one stopped part-way (Issue #3975)
 
@@ -2321,8 +2321,10 @@ nothing was sent (the wait for a reply in `ask` comes after its send, so there t
 - `send --new-conversation` exits 99 without waiting too, when the read that checks the session is stopped gets this 503. Nothing was
   sent (before, the session was taken for stopped and the send went ahead)
 - The strict `respond` (`--expect-screen`) ends with 40 or 41, not 99. When tmux does not answer before a key, it exits 40
-  (`capture_failed`; not one key was typed). When it still does not answer by the deadline after the keys, it exits 41 (whether the
-  answer arrived is not known; look at the screen before typing it again)
+  (`capture_failed`; not one key was typed). When it still does not answer by the deadline after the Enter, it exits 41 (whether the
+  answer arrived is not known; look at the screen before typing it again). When it still does not answer by the deadline after an
+  arrow key, it exits 41 without typing the Enter (`highlight_not_reached`; the answer was not confirmed, and only the highlight may
+  have moved)
 - A terminal pane just opened in the browser stays on its connecting display until a read works (it does not say "not running")
 - When tmux does not answer the **ownership check** made before a send and the like, the answer is still the 409 above. `send`,
   `capture --pane`, a stop, and `attach` (which checks the owner through the `capture` API) can then say "another CommandMate server"

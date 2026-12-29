@@ -1652,7 +1652,7 @@ server.log（`strict-prompt-answered` / `strict-prompt-response-refused`）と�
 | 33 | antigravity への回答を柵が断った（通常・厳格モードのどちらも。厳格モードの 40・41 より先に判定）。**何も打っていない**。厳格モードの `--json` は `sent: false` と `refusal`（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`auto-yes --enable` の拒否も 33 |
 | 40 | 厳格モード: 照合不成立・照合不能。**何も送っていない**（kind・トークン・フォルダ・label の不一致、capture 失敗、古いサーバ 等）。`commandmate prompt` で観測し直す |
 | 41 | 厳格モード: 送信を始めた後の部分送信・結果不確定。**再送してはいけない**。pane を確かめる。ただし 41 でも `reason` が `operation_in_progress` / `operation_id_conflict` のときは何も送っていない（`keysSent` は 0。`delivery` は `indeterminate` と出るが送信はしていない）。結果の取り直しは別の ID で |
-| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）|
+| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）/ セッションの状態を読めない（`session_state_unreadable`、Issue #5027。答えは送っていない）|
 
 #### 届かなかった回答と、途中で止まった回答（Issue #3975）
 
@@ -3120,7 +3120,8 @@ tmux が答えず、セッションの状態が分からないだけのときは
 - `send --new-conversation` も、止まっているかを確かめる読みがこの 503 なら、待たずに exit 99 で終わります。何も送っていません
   （今までは「止まっている」と読んで送信へ進みました）
 - 厳格モードの `respond`（`--expect-screen`）は 99 ではなく 40・41 で終わります。打つ前に聞けなければ exit 40（`capture_failed`。1 キーも打っていません）、
-  打った後に聞けないまま期限が来れば exit 41 です（答えが届いたか分かりません。打ち直す前に画面を見てください）
+  Enter の後に聞けないまま期限が来れば exit 41 です（答えが届いたか分かりません。打ち直す前に画面を見てください）。
+  矢印キーの後に聞けないまま期限が来れば、Enter を打たずに exit 41 です（`highlight_not_reached`。答えは確定していません。選択の位置だけ動いていることがあります）
 - ブラウザで開いたばかりの端末の枠は、読めるまで接続中の表示のままです（「動いていない」とは出ません）
 - 送信の前などの**持ち主の確認**に tmux が答えないときは、上の 409 のままです。`send`・`capture --pane`・停止などと、`capture` の API で
   持ち主を確かめる `attach` では、自分のサーバーのセッションでも「別の CommandMate サーバのもの」と出ることがあります
