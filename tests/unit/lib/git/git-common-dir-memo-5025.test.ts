@@ -256,7 +256,7 @@ describe('Issue #5025: what the memory must not hide', () => {
     expect({ first: first.answer, second }).toEqual({ first: 'not-repository', second: { answer: 'same', asked: 1 } });
   });
 
-  it('[先に赤] 無い path は、git を起こさずに failed', async () => {
+  it('無い path は、git を起こさずに failed', async () => {
     expect(await read(at('missing'), at('missing', '.git'))).toEqual({ answer: 'failed', asked: 0 });
   });
 });

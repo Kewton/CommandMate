@@ -157,18 +157,18 @@ async function secondPreview(): Promise<{ show: boolean; heads: number; commonDi
 }
 
 describe('Issue #5025: the gits of the second start preview, thirty roots registered', () => {
-  it('[先に赤] 開いた境界が無い時は 0 回', async () => {
+  it('開いた境界が無い時は 0 回', async () => {
     setMode('on');
     expect(await secondPreview()).toEqual({ show: false, heads: 0, commonDirs: 0 });
   });
 
-  it('[先に赤] mode on は、HEAD の読み 12 回と「リポジトリでない」root の 6 回だけ', async () => {
+  it('mode on は、HEAD の読み 12 回と「リポジトリでない」root の 6 回だけ', async () => {
     setMode('on');
     openPending();
     expect(await secondPreview()).toEqual({ show: true, heads: 12, commonDirs: 6 });
   });
 
-  it('[先に赤] mode derived は、HEAD の読み 16 回と「リポジトリでない」root の 8 回だけ', async () => {
+  it('mode derived は、HEAD の読み 16 回と「リポジトリでない」root の 8 回だけ', async () => {
     setMode('derived');
     openPending();
     expect(await secondPreview()).toEqual({ show: true, heads: 16, commonDirs: 8 });

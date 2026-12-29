@@ -21,7 +21,7 @@ vi.mock('@/lib/logger', () => ({
 
 // Loaded before the clock is replaced: a module the preview loads on its way takes no fake time.
 import '@/lib/mem/git-observe';
-import type { BriefBuildDeps } from '@/lib/brief/build';
+import type { BriefBuildDeps, BriefTimeBudget } from '@/lib/brief/build';
 import { readMemSource, readStateSource, type BriefSourceReader } from '@/lib/brief/sources';
 import { getMemSettings, saveMemSettings } from '@/lib/db/mem-db';
 import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
@@ -107,10 +107,12 @@ function openPending(): string {
  * Start the preview and move the clock 1,500 ms at most, 50 ms at a time.
  *
  * @param holdObserve - Whether this observation of HEAD (counted from 1) never returns
+ * @param time - The build's share-out of its time, in place of the preview's own
  */
 async function previewWithin(
   readers: BriefBuildDeps['readers'] = {},
-  holdObserve: (nth: number) => boolean = () => false
+  holdObserve: (nth: number) => boolean = () => false,
+  time?: BriefTimeBudget
 ): Promise<Answer | typeof NO_ANSWER> {
   const deps = world.deps();
   const mem: MemServiceDeps = {
@@ -123,7 +125,7 @@ async function previewWithin(
   };
   const seen: { answer: Answer | null } = { answer: null };
   running = previewModule
-    .handoffStartPreview(world.db, 'wt-1', 'claude', { mem, brief: world.briefDeps({ target: mem, readers }) })
+    .handoffStartPreview(world.db, 'wt-1', 'claude', { mem, brief: world.briefDeps({ target: mem, readers, ...(time ? { time } : {}) }) })
     .then(
       (outcome) => {
         seen.answer = { status: outcome.status, body: outcome.body };
@@ -158,7 +160,7 @@ function shown(answer: Answer | typeof NO_ANSWER) {
 
 describe('Issue #5025: no pending boundary, nothing is asked', () => {
   it.each(['none', 'claimed', 'sent', 'unknown', 'superseded', 'skipped'])(
-    '[先に赤] 境界が %s なら、所属を 1 回も聞かずに show:false だけを答える',
+    '境界が %s なら、所属を 1 回も聞かずに show:false だけを答える',
     async (state) => {
       if (state !== 'none') {
         const id = openPending();
@@ -171,7 +173,7 @@ describe('Issue #5025: no pending boundary, nothing is asked', () => {
 });
 
 describe('Issue #5025: the lines within the deadline', () => {
-  it('[先に赤] gh が返らない Issue の条件が在っても、gh に聞かずに 3 行を出す', async () => {
+  it('gh が返らない Issue の条件が在っても、gh に聞かずに 3 行を出す', async () => {
     await world.add('next', 'issue:#1');
     openPending();
     world.fake.handler = async () => {
@@ -196,7 +198,7 @@ describe('Issue #5025: the lines within the deadline', () => {
     });
   });
 
-  it('[先に赤] 情報源が返らない時は、3 行を読めなかった事にして聞く', async () => {
+  it('情報源が返らない時は、3 行を読めなかった事にして聞く', async () => {
     openPending();
     const state: BriefSourceReader = async (ctx) => {
       await held();
@@ -219,6 +221,30 @@ describe('Issue #5025: the lines within the deadline', () => {
       lines: { open: 2, questions: { count: 0, unknownSources: [] }, updated: true },
     });
   });
+
+  it('mem の情報源だけが build の内側で時間切れになった時は、その 1 行を項目に数えず、3 行を読めなかった事にする', async () => {
+    openPending();
+    const mem: BriefSourceReader = async (ctx) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 600));
+      return readMemSource(ctx);
+    };
+    const startedAt = Date.now();
+    const answer = await previewWithin({ mem }, undefined, {
+      totalMs: 1_100,
+      membershipReserveMs: 0,
+      evaluateMinMs: 400,
+      evaluateCapMs: 700,
+      evaluateReserveMs: 300,
+      sourceCapMs: 200,
+      sourceReserveMs: 0,
+      externalQueries: 0,
+    });
+    // Answered before the lines' own deadline: it is not that one which made them null.
+    expect({ answer: shown(answer), beforeTheLinesDeadline: Date.now() - startedAt < 1_100 }).toEqual({
+      answer: { status: 200, show: true, lines: null },
+      beforeTheLinesDeadline: true,
+    });
+  });
 });
 
 describe('Issue #5025: a membership that does not return is never "nothing to ask"', () => {
@@ -231,13 +257,13 @@ describe('Issue #5025: a membership that does not return is never "nothing to as
           saysShow: JSON.stringify(answer.body).includes('"show"'),
         };
 
-  it('[先に赤] 最初の所属が返らない時は 503 preview_timeout', async () => {
+  it('最初の所属が返らない時は 503 preview_timeout', async () => {
     openPending();
     const answer = await previewWithin({}, (nth) => nth === 1);
     expect(refusal(answer)).toEqual({ status: 503, code: 'preview_timeout', saysShow: false });
   });
 
-  it('[先に赤] 最後の所属が返らない時は 503 preview_timeout', async () => {
+  it('最後の所属が返らない時は 503 preview_timeout', async () => {
     openPending();
     let linesRead = false;
     const state: BriefSourceReader = (ctx) => {
@@ -251,7 +277,7 @@ describe('Issue #5025: a membership that does not return is never "nothing to as
 });
 
 describe('Issue #5025: one deadline for the whole preview', () => {
-  it('[先に赤] mode が変わって作り直した 2 回目が返らなくても、全体で 1,500 ms の内に答える', async () => {
+  it('mode が変わって作り直した 2 回目が返らなくても、全体で 1,500 ms の内に答える', async () => {
     openPending();
     let builds = 0;
     const state: BriefSourceReader = async (ctx) => {
@@ -270,7 +296,7 @@ describe('Issue #5025: one deadline for the whole preview', () => {
     expect({ builds, answer: allowed ? 'preview:null か 409' : answer }).toEqual({ builds: 2, answer: 'preview:null か 409' });
   });
 
-  it('[先に赤] サーバーの締め切りは 1,500 ms で画面の締め切りより短く、最後の確かめに 400 ms を残す', () => {
+  it('サーバーの締め切りは 1,500 ms で画面の締め切りより短く、最後の確かめに 400 ms を残す', () => {
     const server: {
       START_PREVIEW_BOUNDARY_CHANGED: string;
       START_PREVIEW_SERVER_MS?: number;
