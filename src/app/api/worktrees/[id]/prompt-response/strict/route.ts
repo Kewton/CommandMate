@@ -181,7 +181,7 @@ export async function POST(
     const ownership = await checkSessionOwnership(sessionName, worktree.path);
     if (ownership.verdict === 'foreign') {
       return NextResponse.json(
-        { strictRespond: 1, ...foreignSessionErrorBody(sessionName, ownership.sessionPath) },
+        { strictRespond: 1, ...foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable) },
         { status: 409 }
       );
     }

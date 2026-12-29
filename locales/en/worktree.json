@@ -780,6 +780,7 @@
     "clearError": {
       "dismiss": "Dismiss",
       "otherServer": "Could not clear: this session is owned by another server.",
+      "ownerUnknown": "Could not confirm which server this session belongs to, so it was not cleared. Try again in a moment.",
       "busy": "Could not clear: a send is in progress. Wait a moment and try again.",
       "notCleared": "The text is still in the input box; it could not be cleared.",
       "failed": "Failed to clear. Please try again."

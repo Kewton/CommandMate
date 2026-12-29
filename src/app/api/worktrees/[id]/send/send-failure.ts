@@ -40,6 +40,8 @@ export interface FailedSendResult {
   code?: string;
   /** Issue #4534: the classified refusal of the send's fence, when there was one. */
   fence?: SendFenceOutcome;
+  /** Issue #5027: a `foreign_session` refusal made because the owner could not be read. */
+  unreadable?: true;
 }
 
 /** What {@link answerSendFailure} answers from (Issue #4055). */
@@ -83,10 +85,10 @@ export function answerSendFailure(
     return answerSendTargetChanged(result.fence, { db: input.db, worktreeId: id, instanceId, cliToolId: input.cliToolId ?? cliTool.id });
   }
   // Issue #2865: checked in route.ts (handleSend) as well; this is the send service's own
-  // refusal (the session changed hands in between, or the row vanished).
+  // refusal (the session changed hands in between, the row vanished, or tmux stopped answering).
   if (result.stage === 'foreign_session') {
     return NextResponse.json(
-      { error: result.error, code: FOREIGN_SESSION_ERROR_CODE },
+      { error: result.error, code: FOREIGN_SESSION_ERROR_CODE, ...(result.unreadable ? { unreadable: true } : {}) },
       { status: 409 }
     );
   }

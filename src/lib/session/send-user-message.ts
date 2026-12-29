@@ -69,6 +69,7 @@ import { savePendingAssistantResponse } from '@/lib/assistant-response-saver';
 import { broadcastMessage } from '@/lib/ws-server';
 import { MESSAGES_INVALIDATED_EVENT_TYPE } from '@/lib/realtime/types';
 import { createLogger } from '@/lib/logger';
+import { unconfirmedOwnerMessage } from '@/lib/cli-tools/session-ownership';
 import { checkWorktreeSessionOwnership } from '@/lib/cli-tools/worktree-session-ownership';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { isPromptWaiting, promptWaitingMessage } from '@/lib/session/prompt-waiting-guard';
@@ -277,6 +278,9 @@ export type SendUserMessageResult =
    * kind `target-changed` with its 409 `SEND_TARGET_CHANGED`; the relay delivery
    * settles by its state, the timer puts `[target_changed]` at the head of its
    * reason; the attempt (`lastSend`) already carries its reason (`fenceAttemptReason`).
+   *
+   * `unreadable` (Issue #5027): with `foreign_session` only, when it was refused
+   * because tmux could not be asked who owns the session.
    */
   | {
       ok: false;
@@ -284,6 +288,7 @@ export type SendUserMessageResult =
       error: string;
       code?: typeof SESSION_STARTING_CODE;
       fence?: SendFenceOutcome;
+      unreadable?: true;
     }
   /**
    * Issue #4227 (S-B, design §3.2): a `full` / `decline` send stopped before any key — the
@@ -539,9 +544,12 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     return {
       ok: false,
       stage: 'foreign_session',
-      error: ownership
-        ? `tmux session "${sessionName}" belongs to another CommandMate server`
-        : `Worktree '${worktreeId}' not found; cannot confirm tmux session "${sessionName}" is this server's`,
+      error: ownership?.unreadable
+        ? unconfirmedOwnerMessage(sessionName)
+        : ownership
+          ? `tmux session "${sessionName}" belongs to another CommandMate server`
+          : `Worktree '${worktreeId}' not found; cannot confirm tmux session "${sessionName}" is this server's`,
+      ...(ownership?.unreadable ? { unreadable: true as const } : {}),
     };
   }
 

@@ -41,7 +41,16 @@ export interface SessionOwnership {
 export const FOREIGN_SESSION_ERROR_CODE = 'session_owned_by_other_server';
 
 /**
- * Thrown when a code path would adopt / drive a session another server owns.
+ * What a refusal says when tmux could not be asked who owns the session (Issue
+ * #5027): naming another server would send the operator to one that may not exist.
+ */
+export function unconfirmedOwnerMessage(sessionName: string): string {
+  return `Could not confirm which CommandMate server session "${sessionName}" belongs to (no answer from tmux)`;
+}
+
+/**
+ * Thrown when a code path would adopt / drive a session another server owns, or
+ * one whose owner could not be read (`unreadable`, Issue #5027).
  */
 export class ForeignSessionError extends Error {
   readonly code = FOREIGN_SESSION_ERROR_CODE;
@@ -49,11 +58,14 @@ export class ForeignSessionError extends Error {
   constructor(
     readonly sessionName: string,
     readonly sessionPath: string | null,
-    readonly worktreePath: string
+    readonly worktreePath: string,
+    unreadable?: boolean
   ) {
     super(
-      `tmux session "${sessionName}" belongs to another server ` +
-        `(session_path=${sessionPath ?? 'unknown'}, worktree=${worktreePath})`
+      unreadable
+        ? unconfirmedOwnerMessage(sessionName)
+        : `tmux session "${sessionName}" belongs to another server ` +
+            `(session_path=${sessionPath ?? 'unknown'}, worktree=${worktreePath})`
     );
     this.name = 'ForeignSessionError';
   }
@@ -143,8 +155,8 @@ export function resetForeignSessionWarningsForTesting(): void {
 export async function checkSessionOwnership(sessionName: string, worktreePath: string): Promise<SessionOwnership> {
   const identity = await readSessionIdentity(sessionName);
   if (identity.state === 'unreadable') {
-    // A warning, because the refusal that follows names another server; the log
-    // is where the real reason can be found. Once until it can be read again.
+    // A warning, because not every refusal that follows says why: a held relay
+    // only gives `foreign_session`. Once until it can be read again.
     if (!warnedUnreadableSessions.has(sessionName)) {
       warnedUnreadableSessions.add(sessionName);
       logger.warn('session:ownership-unreadable', { sessionName });
@@ -170,18 +182,38 @@ export async function checkSessionOwnership(sessionName: string, worktreePath: s
 export async function assertSessionNotForeign(sessionName: string, worktreePath: string): Promise<SessionOwnership> {
   const ownership = await checkSessionOwnership(sessionName, worktreePath);
   if (ownership.verdict === 'foreign') {
-    throw new ForeignSessionError(sessionName, ownership.sessionPath, worktreePath);
+    throw new ForeignSessionError(sessionName, ownership.sessionPath, worktreePath, ownership.unreadable);
   }
   return ownership;
 }
 
 /**
  * JSON body for the HTTP 409 an API route returns for a foreign session.
+ *
+ * @param unreadable - {@link SessionOwnership.unreadable}. The `code` stays the
+ *   same with it (Issue #5027), so that an older CLI or screen still reads the
+ *   refusal; the field is there only when it is true.
  */
 export function foreignSessionErrorBody(
   sessionName: string,
-  sessionPath: string | null
-): { error: string; code: typeof FOREIGN_SESSION_ERROR_CODE; sessionName: string; sessionPath: string | null } {
+  sessionPath: string | null,
+  unreadable?: boolean
+): {
+  error: string;
+  code: typeof FOREIGN_SESSION_ERROR_CODE;
+  sessionName: string;
+  sessionPath: string | null;
+  unreadable?: true;
+} {
+  if (unreadable) {
+    return {
+      error: unconfirmedOwnerMessage(sessionName),
+      code: FOREIGN_SESSION_ERROR_CODE,
+      sessionName,
+      sessionPath,
+      unreadable: true,
+    };
+  }
   return {
     error: `tmux session "${sessionName}" belongs to another CommandMate server`,
     code: FOREIGN_SESSION_ERROR_CODE,

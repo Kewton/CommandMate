@@ -167,7 +167,7 @@ export async function POST(
       const ownedSessionName = cliTool.getSessionName(id, instanceId);
       const ownership = await checkSessionOwnership(ownedSessionName, worktree.path);
       if (ownership.verdict === 'foreign') {
-        return NextResponse.json(foreignSessionErrorBody(ownedSessionName, ownership.sessionPath), { status: 409 });
+        return NextResponse.json(foreignSessionErrorBody(ownedSessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
       }
 
       // Check if session is running (Issue #868: per-instance)

@@ -886,7 +886,8 @@ before). Why it is stopped is now readable, as what the **last delivery attempt*
 - **The field**: every relay in `GET /api/relays` (`owed`, `awaiting`, `open`, `held`) and `GET /api/relays/:id`
   carries `lastDeliveryBlock` (`{ reason, kind, payloadId, observedAt }`). `reason` is `prompt_waiting` (A's
   confirmation dialog), `generating` (A is mid-turn), `session_stopped` (A's session is not running) or
-  `foreign_session` (a session of that name belongs to another server). It is not a current state but what the
+  `foreign_session` (a session of that name belongs to another server; the value is the same when tmux does not
+  answer and which server it belongs to cannot be confirmed, Issue #5027). It is not a current state but what the
   attempt at `observedAt` saw. Once the dialog is closed, the next delivery pass (about every 15 s) delivers
   and it goes away; the screens follow with their 20-second re-read
 - **The payload it is for**: only an observation of the current payload (`kind`, `payloadId`) is shown. It is
@@ -2327,9 +2328,13 @@ nothing was sent (the wait for a reply in `ask` comes after its send, so there t
   arrow key, it exits 41 without typing the Enter (`highlight_not_reached`; the answer was not confirmed, and only the highlight may
   have moved)
 - A terminal pane just opened in the browser stays on its connecting display until a read works (it does not say "not running")
-- When tmux does not answer the **ownership check** made before a send and the like, the answer is still the 409 above. `send`,
-  `capture --pane`, a stop, and `attach` (which checks the owner through the `capture` API) can then say "another CommandMate server"
-  about a session of this very server
+- When tmux does not answer the **ownership check** made before a send and the like, the refusal is not a 503 but the same 409 as
+  above (with the same `code`, `session_owned_by_other_server`). Its body then carries `unreadable: true`, and `send`,
+  `capture --pane`, a stop and the like do not say "another CommandMate server": they say that there was no answer from tmux and it
+  could not be confirmed which server the session belongs to (still exit 99). The refused request sent nothing to that session, read
+  nothing from it and did not stop it. Run the command again a little later. `attach` gives the same reason, and does what it does
+  above when ownership is not confirmed: the attach is made read-only, and `--live` and the switch from inside tmux are refused.
+  When either the CLI or the server is older than this version, the message is still "another CommandMate server"
 
 ### Finding the session name
 
