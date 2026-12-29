@@ -144,6 +144,7 @@ import { useComposerMaxHeight } from '@/hooks/useComposerHeight';
 import { SESSION_TILE_COMPOSER_HEIGHT_SCOPE } from '@/config/composer-height';
 import { worktreeApi } from '@/lib/api-client';
 import { buildSessionRowHref } from '@/lib/sidebar-utils';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import {
   appendToStoredDraft,
   getInstanceDraftKey,
@@ -898,6 +899,12 @@ function SessionTileCard({
   // Issue #2775: a `ready` no rule actually read is drawn as "cannot tell" —
   // the same ring and word as the sidebar, header and split title bar.
   const statusUnclassified = resolveUnclassifiedDot(status, isUnclassifiedCliStatus(statusEntry));
+  const statusLabel = t(statusUnclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${status}`);
+  // Issue #5027: this status is the last confirmed one; null when it was just read.
+  const heldTime =
+    statusEntry?.heldSince === undefined
+      ? null
+      : t('heldStatus.short', { time: formatConfirmedTime(statusEntry.heldSince) });
 
   return (
     <section
@@ -911,12 +918,26 @@ function SessionTileCard({
         <StatusDot
           status={status}
           size="sm"
-          label={t(statusUnclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${status}`)}
+          label={heldTime ? `${statusLabel} (${heldTime}) · ${t('heldStatus.long')}` : statusLabel}
           className={statusUnclassified ? UNCLASSIFIED_STATUS_DOT_CLASS : undefined}
           data-unclassified={statusUnclassified ? 'true' : undefined}
         />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-xs text-muted-foreground">{repositoryLabel}</div>
+          {/* Issue #5027: the time shares the repository's line, so the select
+              and the buttons keep their place and the header its height. */}
+          {heldTime ? (
+            <div className="flex items-baseline gap-1.5 text-xs text-muted-foreground">
+              <span
+                aria-hidden="true"
+                className="max-w-full shrink-0 truncate whitespace-nowrap text-[10px] tabular-nums"
+              >
+                {heldTime}
+              </span>
+              <span className="min-w-0 truncate">{repositoryLabel}</span>
+            </div>
+          ) : (
+            <div className="truncate text-xs text-muted-foreground">{repositoryLabel}</div>
+          )}
           <Link
             href={headerHref}
             className="block truncate text-sm font-medium text-foreground underline-offset-2 hover:text-accent-600 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:text-accent-400"

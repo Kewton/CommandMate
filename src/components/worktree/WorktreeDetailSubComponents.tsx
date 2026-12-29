@@ -33,6 +33,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button, Spinner } from '@/components/ui';
 import { worktreeApi } from '@/lib/api-client';
 import { truncateString } from '@/lib/utils';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { ClipboardCopy, Check } from 'lucide-react';
 import { copyToClipboard } from '@/lib/clipboard-utils';
 import { NotificationDot } from '@/components/common/NotificationDot';
@@ -1090,13 +1091,22 @@ export const DesktopHeader = memo(function DesktopHeader({
     const statusWord = instanceStatusWord(inst.id, it.status);
     const fullLabel = tWorktree('detail.statusPill', { label: getInstanceLabel(inst), status: statusWord });
     const splitIndex = splitInstanceIds ? splitInstanceIds.indexOf(inst.id) : -1;
+    const tooltip = instanceTooltip(inst, fullLabel, statusWord);
+    // Issue #5027: tmux does not answer, so this status is the last confirmed one.
+    const heldSince = (sessionStatusByInstance?.[inst.id] ?? sessionStatusByCli?.[inst.cliTool])
+      ?.heldSince;
+    const heldTime =
+      heldSince === undefined
+        ? undefined
+        : tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) });
     return {
       id: inst.id,
       status: it.status,
       fullLabel,
       name: getInstanceLabel(inst),
       statusWord,
-      tooltip: instanceTooltip(inst, fullLabel, statusWord),
+      tooltip: heldTime ? `${tooltip} · ${heldTime} · ${tCommon('heldStatus.long')}` : tooltip,
+      heldTime,
       dotClass: instanceDotClass(inst.id, it.status),
       splitIndex: splitIndex === -1 ? null : splitIndex,
       isActive: it.isActive,
@@ -1113,7 +1123,9 @@ export const DesktopHeader = memo(function DesktopHeader({
   // Issue #3593: the sessions trigger has a fixed width, so the sessions —
   // their number, names and states — are not part of it; only whether there
   // is one. Issue #4218: the current session's pill sits in the identity group
-  // now and is as wide as its label (up to `max-w-44`), so that label is.
+  // now and is as wide as its label (up to a cap), so that label is. Issue
+  // #5027: the confirmation time widens the pill too, but every such time is
+  // equally wide, so only its presence counts.
   const headerFitKey = [
     locale,
     worktreeName,
@@ -1126,6 +1138,7 @@ export const DesktopHeader = memo(function DesktopHeader({
     appUpdateKey,
     headerItems.length > 0 ? 'sessions' : '',
     currentEntry?.fullLabel ?? '',
+    currentEntry?.heldTime ? 'held' : '',
   ].join('\n');
   const headerRef = useRef<HTMLDivElement>(null);
   const identityRef = useRef<HTMLDivElement>(null);

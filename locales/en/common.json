@@ -206,6 +206,10 @@
     "error": "Error",
     "unknown": "Unknown"
   },
+  "heldStatus": {
+    "short": "Checked at {time}",
+    "long": "tmux is not answering. This is the last confirmed status."
+  },
   "sort": {
     "options": "Sort options",
     "updatedAt": "Updated",

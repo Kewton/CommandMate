@@ -79,6 +79,7 @@ import { useToast } from '@/components/common/Toast';
 import { ATTENTION_REVIEW_HREF } from '@/config/review-config';
 import { useAttentionCount, selectAttentionWorktrees } from '@/hooks/useAttentionCount';
 import { repositoryApi, ApiError } from '@/lib/api-client';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { toBranchItem } from '@/types/sidebar';
 import type { SidebarBranchItem } from '@/types/sidebar';
 import {
@@ -1073,6 +1074,14 @@ const SessionListItem = memo(function SessionListItem({
   const t = useTranslations('common');
   const unclassified = resolveUnclassifiedDot(row.status, row.unclassified);
   const statusLabel = t(unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${row.status}`);
+  // Issue #5027: this status is the last confirmed one; null when it was just read.
+  const heldTime =
+    row.heldSince === undefined
+      ? null
+      : t('heldStatus.short', { time: formatConfirmedTime(row.heldSince) });
+  let dotLabel = statusLabel;
+  if (row.exited) dotLabel = `${statusLabel} (${t('branchItem.agentExited')})`;
+  else if (heldTime) dotLabel = `${statusLabel} (${heldTime}) · ${t('heldStatus.long')}`;
 
   // Issue #3576: the same inset card and 8px dot as the branch rows.
   return (
@@ -1090,11 +1099,19 @@ const SessionListItem = memo(function SessionListItem({
         <StatusDot
           status={row.status}
           size="sm"
-          label={row.exited ? `${statusLabel} (${t('branchItem.agentExited')})` : statusLabel}
+          label={dotLabel}
           className={unclassified ? UNCLASSIFIED_STATUS_DOT_CLASS : undefined}
         />
         {/* Issue #3509: one line — the agent first, then where it runs, muted. */}
-        <span className="flex-shrink-0 max-w-[45%] truncate text-sm font-semibold text-sidebar-foreground">{row.label}</span>
+        <span className={`${heldTime ? '' : 'flex-shrink-0 '}max-w-[45%] truncate text-sm font-semibold text-sidebar-foreground`}>{row.label}</span>
+        {heldTime && (
+          <span
+            aria-hidden="true"
+            className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted"
+          >
+            {heldTime}
+          </span>
+        )}
         <span className="min-w-0 flex-1 truncate text-xs text-sidebar-muted">
           {row.branchName} · {row.repositoryName}
         </span>

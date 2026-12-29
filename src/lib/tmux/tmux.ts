@@ -9,6 +9,7 @@ import { invalidateCache } from './tmux-capture-cache';
 import { hasHumanClientAttached } from './geometry-delegation';
 import { dropLegacyAliasByLegacyName } from './legacy-session-alias';
 import { notifyTmuxSessionCreated } from './session-created-signal';
+import { dropDisplayRecord } from './session-display-record';
 import { classifyTmuxAnswer, TmuxUnansweredError, type TmuxAnswer } from './tmux-answer';
 import { validateSessionName } from '@/lib/cli-tools/validation';
 import { TMUX_HISTORY_LIMIT, TUI_PANE_HEIGHT, TUI_PANE_WIDTH } from '@/config/tmux-pane-config';
@@ -83,6 +84,14 @@ export interface TmuxSession {
    * apart from a same-named session another CommandMate server created.
    */
   path: string;
+  /**
+   * `#{session_id}`: `$` and digits. With {@link serverPid} it tells the session
+   * from one that had the same name before (Issue #5027). Both are absent when
+   * the list did not say.
+   */
+  sessionId?: string;
+  /** `#{pid}` of the tmux server; IDs start again with a new server. */
+  serverPid?: number;
 }
 
 /**
@@ -479,6 +488,41 @@ export async function readPaneForeground(sessionName: string): Promise<PaneForeg
 }
 
 /**
+ * What {@link listSessions} asks for. `:` and not a tab, for the reason
+ * {@link readSessionIdentity} gives. Only the path may hold a `:` (tmux allows
+ * none in a session name), so it is the last column (Issue #2865, #5027).
+ */
+const SESSION_LIST_FORMAT =
+  '#{session_id}:#{pid}:#{session_windows}:#{session_attached}:#{session_name}:#{session_path}';
+
+/** A line of {@link SESSION_LIST_FORMAT}. No session name begins like one. */
+const SESSION_LIST_LINE = /^(\$\d+):(\d+):(\d+):(\d+):([^:]*):?([\s\S]*)$/;
+
+function parseSessionLine(line: string): TmuxSession {
+  const match = SESSION_LIST_LINE.exec(line);
+  if (match !== null) {
+    const [, sessionId, pid, windows, attached, name, path] = match;
+    return {
+      name,
+      windows: parseInt(windows, 10) || 0,
+      attached: attached === '1',
+      path,
+      sessionId,
+      serverPid: Number(pid),
+    };
+  }
+  // Four tab-separated columns with the path last: what stands in for tmux may
+  // answer in these whatever it is asked for.
+  const [name, windows, attached, ...rest] = line.split('\t');
+  return {
+    name,
+    windows: parseInt(windows, 10) || 0,
+    attached: attached === '1',
+    path: rest.join('\t'),
+  };
+}
+
+/**
  * List all tmux sessions
  *
  * @returns Array of tmux session information; empty when there is no session, no
@@ -493,14 +537,7 @@ export async function readPaneForeground(sessionName: string): Promise<PaneForeg
  * ```
  */
 export async function listSessions(): Promise<TmuxSession[]> {
-  // Issue #2865: `#{session_path}` is the LAST column and tab-separated, so a
-  // path containing `|` or spaces survives intact (everything after the third
-  // tab is the path).
-  const { answer, stdout } = await askTmux([
-    'list-sessions',
-    '-F',
-    '#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_path}',
-  ]);
+  const { answer, stdout } = await askTmux(['list-sessions', '-F', SESSION_LIST_FORMAT]);
   if (answer === 'unanswered') throw new TmuxUnansweredError('list-sessions');
 
   if (!stdout || stdout.trim() === '') {
@@ -510,15 +547,7 @@ export async function listSessions(): Promise<TmuxSession[]> {
   return stdout
     .split('\n')
     .filter(line => line.trim() !== '')
-    .map(line => {
-      const [name, windows, attached, ...rest] = line.split('\t');
-      return {
-        name,
-        windows: parseInt(windows, 10) || 0,
-        attached: attached === '1',
-        path: rest.join('\t'),
-      };
-    });
+    .map(parseSessionLine);
 }
 
 /**
@@ -623,6 +652,8 @@ export async function createSession(
   // `new-session`, then finished, so a refusal never leaves a placeholder-only
   // session behind (a later send would type its launch line into `sleep`).
   let batch: FenceBatch | undefined;
+  // Issue #5027: see killSession.
+  dropDisplayRecord(sessionName);
   try {
     // Create session with explicit window size to avoid 80x24 default
     // This is critical for TUI tools (Copilot, OpenCode) that use alternate screen
@@ -727,6 +758,7 @@ export async function createSession(
     const errorMessage = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to create tmux session: ${errorMessage}`);
   } finally {
+    dropDisplayRecord(sessionName);
     fenceBatchEnd(batch);
   }
   // Issue #3796: an Auto-Yes poller waiting for this session ticks now rather
@@ -1118,6 +1150,10 @@ export async function capturePane(
  */
 export async function killSession(sessionName: string): Promise<boolean> {
   fenceGate('kill');
+  // Issue #5027: the status last confirmed must not be shown again, however this
+  // ends. Dropped here for the reads that have begun, and once more at the end
+  // for those that begin, and see the session still there, while it is under way.
+  dropDisplayRecord(sessionName);
   try {
     await execFileAsync('tmux', ['kill-session', '-t', exactTarget(sessionName)], {
       timeout: DEFAULT_TIMEOUT,
@@ -1136,6 +1172,8 @@ export async function killSession(sessionName: string): Promise<boolean> {
     }
     // Re-throw unexpected errors
     throw new Error(`Failed to kill tmux session: ${errorMessage}`);
+  } finally {
+    dropDisplayRecord(sessionName);
   }
 }
 
@@ -1176,6 +1214,9 @@ export async function renameSession(oldName: string, newName: string): Promise<b
 
   if (oldName === newName) return false;
 
+  // Issue #5027: see killSession. Neither name stands for what it did before.
+  dropDisplayRecord(oldName);
+  dropDisplayRecord(newName);
   try {
     await execFileAsync('tmux', ['rename-session', '-t', exactTarget(oldName), newName], {
       timeout: DEFAULT_TIMEOUT,
@@ -1189,6 +1230,9 @@ export async function renameSession(oldName: string, newName: string): Promise<b
       return false;
     }
     throw new Error(`Failed to rename tmux session: ${errorMessage}`);
+  } finally {
+    dropDisplayRecord(oldName);
+    dropDisplayRecord(newName);
   }
 
   // Capture output is cached per session NAME (TTL 5s). Both keys are now lies:

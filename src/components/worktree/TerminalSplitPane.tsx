@@ -65,6 +65,7 @@ import {
 } from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { dispatchTerminalSearchOpen } from '@/lib/terminal-search-event';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
 import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
@@ -710,6 +711,12 @@ export interface TerminalSplitPaneProps {
    */
   statusUnclassified?: boolean;
   /**
+   * Issue #5027: when `status` was last confirmed (epoch ms) while tmux does not
+   * answer. The time is then drawn beside the selector, whose tooltip says why.
+   * Undefined for a status that was just read.
+   */
+  statusHeldSince?: number;
+  /**
    * Issue #1783: the model this split's agent last reported running, from the
    * structured hook events (`sessionStatusByInstance[instanceId].model`).
    *
@@ -839,6 +846,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   onInstanceChange,
   status = 'idle',
   statusUnclassified = false,
+  statusHeldSince,
   agentModel,
   agentUsage,
   agentUsageDetail,
@@ -1037,7 +1045,16 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // Issue #3592: in the action bar the model and the cost are drawn only as
   // far as the bar's width allows, so the selector carries them as its tooltip
   // — the same strings the two chips' own tooltips use.
-  const selectorTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
+  const sessionTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
+  // Issue #5027: the tooltip carries the time as well as the reason, because a
+  // narrow title bar has no room to draw the time.
+  const heldTime =
+    statusHeldSince === undefined
+      ? null
+      : tCommon('heldStatus.short', { time: formatConfirmedTime(statusHeldSince) });
+  const selectorTitle = heldTime
+    ? [sessionTitle, `${heldTime} · ${tCommon('heldStatus.long')}`].filter(Boolean).join('\n')
+    : sessionTitle;
 
   // Issue #4873 r4/r6: fit the title bar's operations to the row's real width
   // (alias, stale mark, note, usage, translation and font included). Until the
@@ -1060,6 +1077,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       sessionNote?.updatedAt ?? '',
       noteStamp,
       status,
+      heldTime ?? '',
     ].join('\n'),
   });
 
@@ -1137,6 +1155,23 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      {/* Issue #5027: this status is the last confirmed one. It never wraps or
+          shrinks: the optional operations and the "…" fold give way to it. A
+          title bar under 380px has no room for it beside the name's floor and
+          the Terminal / Chat toggle, which must stay in reach, so there it is
+          left to the selector's tooltip. Hidden from screen readers, which get
+          it from that tooltip at every width. */}
+      {heldTime && (
+        <span
+          aria-hidden="true"
+          className={`flex-shrink-0 whitespace-nowrap text-[10px] leading-none tabular-nums text-muted-foreground ${
+            inActionBar ? '' : 'hidden @min-[380px]:inline'
+          }`}
+        >
+          {heldTime}
+        </span>
+      )}
 
       <SplitSessionChips
         splitIndex={splitIndex}

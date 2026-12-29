@@ -24,6 +24,7 @@ import {
   isBranchUnclassified,
   UNCLASSIFIED_STATUS_WORD,
 } from '@/types/sidebar';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { BranchStatusIndicator } from '@/components/sidebar/BranchStatusIndicator';
 import { BranchRowActions } from '@/components/sidebar/BranchRowActions';
 import { WorktreeStatusPill } from '@/components/sidebar/branch-list-item/WorktreeStatusPill';
@@ -316,6 +317,24 @@ export const BranchListItem = memo(function BranchListItem({
     [branch.unclassifiedInstanceIds]
   );
   const isUnclassified = isBranchUnclassified(branch.cliStatus, branch.unclassifiedInstanceIds);
+  // The dot's per-agent wording. Issue #2070: annotate the instances whose tmux
+  // session outlived their agent. The dot itself does not change — `idle` is
+  // the honest status — but the breakdown distinguishes "never started" from
+  // "died under you", which is the difference between "start it" and "something
+  // went wrong". Issue #5027: a held status says when it was last confirmed.
+  const statusBreakdown = formatCliStatusBreakdown(
+    branch.cliStatus,
+    branch.cliStatusLabels,
+    (instanceId) => {
+      if (exitedInstanceIds.has(instanceId)) return t('branchItem.agentExited');
+      const heldSince = branch.heldSinceByInstance?.[instanceId];
+      return heldSince === undefined
+        ? null
+        : t('heldStatus.short', { time: formatConfirmedTime(heldSince) });
+    },
+    // Issue #2775: `Codex: unknown`, not `Codex: ready`.
+    unclassifiedInstanceIds
+  );
   // The next action is rendered INLINE (never hover-only) for the two states
   // that need one, because a hover tooltip is permanently invisible on touch.
   // Every other status keeps it in the tooltip alone: "Running…" on every row
@@ -452,21 +471,11 @@ export const BranchListItem = memo(function BranchListItem({
             <div className="flex items-center justify-center flex-shrink-0 w-4" aria-label={t('branchItem.cliToolStatus')}>
               <BranchStatusIndicator
                 status={aggregatedStatus}
-                label={formatCliStatusBreakdown(
-                  branch.cliStatus,
-                  branch.cliStatusLabels,
-                  // Issue #2070: annotate the instances whose tmux session
-                  // outlived their agent. The dot itself does not change — `idle`
-                  // is the honest status — but the breakdown now distinguishes
-                  // "never started" from "died under you", which is the
-                  // difference between "start it" and "something went wrong".
-                  exitedInstanceIds.size > 0
-                    ? (instanceId) =>
-                        exitedInstanceIds.has(instanceId) ? t('branchItem.agentExited') : null
-                    : undefined,
-                  // Issue #2775: `Codex: unknown`, not `Codex: ready`.
-                  unclassifiedInstanceIds
-                )}
+                label={
+                  branch.heldSince === undefined
+                    ? statusBreakdown
+                    : `${statusBreakdown} · ${t('heldStatus.long')}`
+                }
                 waitingKind={branch.waitingKind}
                 unclassified={isUnclassified}
               />
@@ -476,6 +485,15 @@ export const BranchListItem = memo(function BranchListItem({
           <p className="flex-1 min-w-0 text-left text-sm text-sidebar-foreground truncate">
             {branch.name}
           </p>
+          {/* Issue #5027: hidden from screen readers, which get each agent's time from the dot's label. */}
+          {branch.heldSince !== undefined && (
+            <span
+              aria-hidden="true"
+              className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted"
+            >
+              {t('heldStatus.short', { time: formatConfirmedTime(branch.heldSince) })}
+            </span>
+          )}
           {showRepositoryName && (
             <p className="flex-shrink min-w-0 max-w-[40%] text-xs text-sidebar-muted truncate">
               {branch.repositoryName}

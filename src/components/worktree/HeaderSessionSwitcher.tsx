@@ -84,6 +84,11 @@ export interface HeaderSessionEntry {
   statusWord: string;
   /** The tooltip and accessible name: the visible text plus model, cost and source. */
   tooltip: string;
+  /**
+   * When the status was last confirmed, in words, while tmux does not answer
+   * (Issue #5027). `tooltip` already says it; absent for a status just read.
+   */
+  heldTime?: string;
   /** The "cannot tell" ring (#2775), when it applies. */
   dotClass?: string;
   /** The split (0-based) that shows this session, or null when none does. */
@@ -132,6 +137,9 @@ export interface HeaderSessionSwitcherProps extends SessionDragProps {
  */
 const CURRENT_PILL_MAX_WIDTH = 'max-w-44';
 const CURRENT_PILL_MIN_WIDTH = 'min-w-[4.5rem]';
+/** Issue #5027: the same two limits plus the confirmation time, which never shrinks. */
+const HELD_PILL_MAX_WIDTH = 'max-w-72';
+const HELD_PILL_MIN_WIDTH = 'min-w-[10rem]';
 export const CURRENT_PILL_LABEL_FIT_MIN_PX = 64;
 /** The trigger keeps one width whatever the count, so the controls group never changes width. */
 const SESSIONS_TRIGGER_WIDTH = 'w-44';
@@ -201,6 +209,8 @@ export function HeaderSessionPill({
   draggingInstanceId,
 }: HeaderSessionPillProps): React.ReactElement {
   const fitMin = { [FIT_MIN_WIDTH_ATTR]: CURRENT_PILL_LABEL_FIT_MIN_PX };
+  const maxWidth = current.heldTime ? HELD_PILL_MAX_WIDTH : CURRENT_PILL_MAX_WIDTH;
+  const minWidth = current.heldTime ? HELD_PILL_MIN_WIDTH : CURRENT_PILL_MIN_WIDTH;
   return (
     /* Issue #1061: draggable instance-tab switcher (aria-pressed) with typed drag handlers — 残置 */
     <button
@@ -216,7 +226,7 @@ export function HeaderSessionPill({
       // truncated pill. Same string as the accessible name.
       title={current.tooltip}
       aria-pressed={current.isActive}
-      className={`flex ${CURRENT_PILL_MAX_WIDTH} ${CURRENT_PILL_MIN_WIDTH} shrink items-center gap-1.5 overflow-hidden px-2 py-1 rounded text-xs transition-colors ${
+      className={`flex ${maxWidth} ${minWidth} shrink items-center gap-1.5 overflow-hidden px-2 py-1 rounded text-xs transition-colors ${
         current.isActive
           ? 'bg-accent-100 dark:bg-accent-900/30 text-accent-900 dark:text-accent-100'
           : 'hover:bg-muted text-foreground'
@@ -227,6 +237,9 @@ export function HeaderSessionPill({
       <span className="min-w-0 truncate whitespace-nowrap" {...fitMin}>
         {current.fullLabel}
       </span>
+      {current.heldTime && (
+        <span className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums">{current.heldTime}</span>
+      )}
     </button>
   );
 }
@@ -495,6 +508,11 @@ export function HeaderSessionSwitcher({
       >
         <StatusDot status={entry.status} size="sm" aria-hidden title={undefined} className={entry.dotClass} />
         <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+        {entry.heldTime && (
+          <span className={`flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums ${LIST_SECONDARY_TEXT_CLASS}`}>
+            {entry.heldTime}
+          </span>
+        )}
         <span data-session-secondary="" className={`flex-shrink-0 text-xs ${LIST_SECONDARY_TEXT_CLASS}`}>
           {entry.statusWord}
         </span>
@@ -536,7 +554,9 @@ export function HeaderSessionSwitcher({
         right: position?.right ?? 0,
         ...(position ? { maxHeight: `${position.maxHeight}px` } : {}),
       }}
-      className={`fixed flex w-72 overflow-y-auto overscroll-contain max-w-[calc(100vw-8px)] flex-col gap-0.5 rounded-md border p-1 shadow-lg transition-opacity ${LIST_SURFACE_CLASS}${
+      // Issue #5027: wider while a row carries its confirmation time, which
+      // would otherwise come out of the names.
+      className={`fixed flex ${rows.some((row) => row.heldTime) ? 'w-96' : 'w-72'} overflow-y-auto overscroll-contain max-w-[calc(100vw-8px)] flex-col gap-0.5 rounded-md border p-1 shadow-lg transition-opacity ${LIST_SURFACE_CLASS}${
         listInert ? ' pointer-events-none opacity-40' : ''
       }`}
     >

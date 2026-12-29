@@ -127,13 +127,13 @@ export function aggregateCliStatus(
  * @param cliStatus - Per-instance status map, keyed by agent-instance id
  * @param labels - Optional instance-id → display-label map (Issue #878). When a
  *   key is absent, falls back to the CLI tool display name for that id.
- * @param exitedSuffix - Optional annotation for an instance whose session is
- *   still there and whose AGENT is not (Issue #2070). Returning a string
- *   appends it in parentheses — `Codex: idle (exited)` — and returning null
- *   leaves the row exactly as it was. A callback rather than a boolean map
- *   because the word is user-facing and therefore localized, and this module
- *   runs on the server where `t()` cannot be called (the same rule
- *   `NEXT_ACTION_KEYS` follows).
+ * @param suffixFor - Optional annotation for an instance: its session is still
+ *   there and its AGENT is not (Issue #2070), or its status is the last
+ *   confirmed one (Issue #5027). Returning a string appends it in parentheses —
+ *   `Codex: idle (exited)` — and returning null leaves the row exactly as it
+ *   was. A callback rather than a boolean map because the word is user-facing
+ *   and therefore localized, and this module runs on the server where `t()`
+ *   cannot be called (the same rule `NEXT_ACTION_KEYS` follows).
  * @param unclassifiedInstanceIds - Instances whose `ready` is a fallback for a
  *   frame nothing could read (Issue #2775). Their status word becomes
  *   {@link UNCLASSIFIED_STATUS_WORD} — `Codex: unknown` — because the `ready`
@@ -144,14 +144,14 @@ export function aggregateCliStatus(
 export function formatCliStatusBreakdown(
   cliStatus?: Partial<Record<string, BranchStatus>>,
   labels?: Record<string, string>,
-  exitedSuffix?: (instanceId: string) => string | null,
+  suffixFor?: (instanceId: string) => string | null,
   unclassifiedInstanceIds?: ReadonlySet<string>
 ): string {
   if (!cliStatus) return '';
   return Object.entries(cliStatus)
     .map(([instanceId, status]) => {
       const label = labels?.[instanceId] ?? getCliToolDisplayNameSafe(instanceId, instanceId);
-      const suffix = exitedSuffix?.(instanceId);
+      const suffix = suffixFor?.(instanceId);
       const word =
         status === 'ready' && unclassifiedInstanceIds?.has(instanceId)
           ? UNCLASSIFIED_STATUS_WORD
@@ -313,6 +313,17 @@ export interface SidebarBranchItem {
    */
   unclassifiedInstanceIds?: string[];
   /**
+   * When each status in `cliStatus` was last confirmed, in epoch ms, for the
+   * instances whose status is only being held while tmux does not answer
+   * (Issue #5027). The key is absent altogether when nothing is held.
+   */
+  heldSinceByInstance?: Partial<Record<string, number>>;
+  /**
+   * The oldest of {@link heldSinceByInstance} (Issue #5027): one row shows one
+   * time, and the oldest is the only one true of every agent behind the dot.
+   */
+  heldSince?: number;
+  /**
    * How far along the branch is, as the user set it (Issue #3594): Ready /
    * In Progress / In Review / Done, or null for "Not set". A separate field
    * from {@link status}, which is what the CLI is doing right now.
@@ -383,11 +394,16 @@ function deriveSidebarCliStatus(worktree: Worktree): {
   cliStatusLabels: Record<string, string>;
   exitedInstanceIds: string[];
   unclassifiedInstanceIds: string[];
+  heldSinceByInstance: Partial<Record<string, number>>;
 } {
   const cliStatus: Partial<Record<string, BranchStatus>> = {};
   const cliStatusLabels: Record<string, string> = {};
   const exitedInstanceIds: string[] = [];
   const unclassifiedInstanceIds: string[] = [];
+  const heldSinceByInstance: Partial<Record<string, number>> = {};
+  const noteHeld = (id: string, heldSince: number | undefined): void => {
+    if (heldSince !== undefined && cliStatus[id] !== 'idle') heldSinceByInstance[id] = heldSince;
+  };
 
   const byInstance = worktree.sessionStatusByInstance;
 
@@ -403,8 +419,15 @@ function deriveSidebarCliStatus(worktree: Worktree): {
       if (isUnclassifiedCliStatus(worktree.sessionStatusByCli?.[agent])) {
         unclassifiedInstanceIds.push(agent);
       }
+      noteHeld(agent, worktree.sessionStatusByCli?.[agent]?.heldSince);
     }
-    return { cliStatus, cliStatusLabels, exitedInstanceIds, unclassifiedInstanceIds };
+    return {
+      cliStatus,
+      cliStatusLabels,
+      exitedInstanceIds,
+      unclassifiedInstanceIds,
+      heldSinceByInstance,
+    };
   }
 
   // Configured roster: explicit agentInstances, else primaries per selectedAgents.
@@ -426,6 +449,7 @@ function deriveSidebarCliStatus(worktree: Worktree): {
     if (isUnclassifiedCliStatus(byInstance[instance.id])) {
       unclassifiedInstanceIds.push(instance.id);
     }
+    noteHeld(instance.id, byInstance[instance.id]?.heldSince);
   }
 
   // Surface any RUNNING instance missing from the roster (e.g. a `claude`
@@ -440,9 +464,16 @@ function deriveSidebarCliStatus(worktree: Worktree): {
     if (isUnclassifiedCliStatus(status)) {
       unclassifiedInstanceIds.push(instanceId);
     }
+    noteHeld(instanceId, status?.heldSince);
   }
 
-  return { cliStatus, cliStatusLabels, exitedInstanceIds, unclassifiedInstanceIds };
+  return {
+    cliStatus,
+    cliStatusLabels,
+    exitedInstanceIds,
+    unclassifiedInstanceIds,
+    heldSinceByInstance,
+  };
 }
 
 /**
@@ -470,8 +501,16 @@ export function toBranchItem(worktree: Worktree): SidebarBranchItem {
   // agentInstances) so instances outside selectedAgents and alias instances are
   // reflected. Falls back to the legacy selectedAgents path when no per-instance
   // data is present.
-  const { cliStatus, cliStatusLabels, exitedInstanceIds, unclassifiedInstanceIds } =
-    deriveSidebarCliStatus(worktree);
+  const {
+    cliStatus,
+    cliStatusLabels,
+    exitedInstanceIds,
+    unclassifiedInstanceIds,
+    heldSinceByInstance,
+  } = deriveSidebarCliStatus(worktree);
+  const heldTimes = Object.values(heldSinceByInstance).filter(
+    (time): time is number => time !== undefined
+  );
 
   // Issue #1787: the row's emphasis and its "what do I do next" label both come
   // from the AGGREGATED status, matching the single dot the row renders.
@@ -495,6 +534,7 @@ export function toBranchItem(worktree: Worktree): SidebarBranchItem {
     cliStatusLabels,
     exitedInstanceIds,
     unclassifiedInstanceIds,
+    ...(heldTimes.length > 0 && { heldSinceByInstance, heldSince: Math.min(...heldTimes) }),
     worktreePath: worktree.path,
     worktreeStatus: worktree.status ?? null,
     waitingKind,

@@ -735,6 +735,9 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
           cliStatus={paneCliStatus}
           // Issue #2775: draw that dot as "cannot tell" when it is a fallback.
           cliStatusUnclassified={paneCliUnclassified}
+          // Issue #5027: when that status was last confirmed, while it is held.
+          // A number, so the child's memo holds until the time itself changes.
+          cliStatusHeldSince={paneCliEntry?.heldSince}
           // Issue #1783: the model this pane's agent reported. Per-INSTANCE
           // only — `sessionStatusByCli` is an aggregate over every instance of
           // the tool, so it has no model to speak of. Undefined (no entry, no

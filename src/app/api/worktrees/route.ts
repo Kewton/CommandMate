@@ -23,6 +23,7 @@ import { getWorktrees, getRepositories, getMessages, markPendingPromptsAsAnswere
 import { listSessions } from '@/lib/tmux/tmux';
 import { isTmuxUnansweredError } from '@/lib/tmux/tmux-answer';
 import { createCachedOwnershipMatcher, ownedSessionNameSet } from '@/lib/cli-tools/session-ownership';
+import { closeSessionListReading, startSessionListReading } from '@/lib/cli-tools/session-display-snapshot';
 import {
   createStatusDetectionMetrics,
   detectWorktreeSessionStatus,
@@ -185,11 +186,14 @@ async function readWorktreesList({
         worktrees.map((worktree) => [worktree.id, startWorktreeWaitingObservations(worktree.id)])
       );
       // Issue #405: Batch query all tmux sessions once (N+1 elimination)
-      // Issue #5027: with no answer the list is still served, as with no session.
+      // Issue #5027: with no answer the list is still served, with the statuses
+      // last confirmed (the reading stays open, which tells the detection so).
       // Only for that: any other failure is this read's failure.
+      const listReading = startSessionListReading();
       let tmuxSessions: Awaited<ReturnType<typeof listSessions>> = [];
       try {
         tmuxSessions = await listSessions();
+        closeSessionListReading(listReading, tmuxSessions);
       } catch (error: unknown) {
         if (!isTmuxUnansweredError(error)) throw error;
         logger.warn('list:sessions-unanswered', { error: error.message });
@@ -213,6 +217,7 @@ async function readWorktreesList({
             getAgentInstances,
             metrics,
             observationStarts.get(worktree.id),
+            listReading,
           );
           statusByWorktree.set(worktree.id, status);
         })

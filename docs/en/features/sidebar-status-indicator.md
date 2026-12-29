@@ -45,6 +45,41 @@ revealed on hover/focus.
 > Sorting (`STATUS_PRIORITY`, `waiting` first) operates on the per-branch `status`, so this
 > aggregated icon does not change existing sort behavior.
 
+## While tmux is not answering (Issue #5027)
+
+While tmux does not answer in time, the **last confirmed status stays on screen for up to 60 seconds**.
+It then carries the time it was confirmed, as in "Checked at 10:21:33" (your device's local time, 24-hour clock).
+A status without a time was just read.
+
+- **Where the time appears**: branch rows and session rows in the sidebar, the header and the split title bars of
+  the worktree screen on a PC, the header of the worktree screen on a phone, and the Sessions list and tiles. The
+  agent tabs on a phone carry it for screen readers only.
+- **A branch row** shows the oldest time among its running agents. The dot's description gives each agent's own time.
+- The dot's description also says "tmux is not answering. This is the last confirmed status."
+- In a narrow split title bar on a PC (under 380px) the time is not drawn; it is in the agent name's tooltip.
+
+**When the time disappears**:
+
+- tmux answers. The new status takes its place.
+- 60 seconds have passed since the last confirmation. The dot goes back to "not running".
+- The session was stopped, recreated or renamed, or tmux says that there is no such session. The old status is not shown.
+
+**Remaining limits**:
+
+- The lists and the opened screen can disagree: the dot is green with a time, while the opened terminal says that
+  the session is not running.
+- A session that was stopped outside CommandMate, or that ended by itself, keeps its dot for up to 60 seconds after
+  the last confirmation while tmux is not answering. With the screen's refresh interval added, that can look like about
+  85 seconds.
+- What is shown is the status at the last confirmation. If you answer a question meanwhile, it stays "waiting" until
+  tmux answers.
+- Right after the server starts nothing has been confirmed yet, so the session shows as not running.
+- Review, the command palette and the repository tabs do not show the time.
+- In an environment that is not UTF-8, a running session whose folder name has non-ASCII characters shows as not running.
+
+Sending, key operations and stopping do not go by this display. While tmux cannot be asked who owns the session, they
+are refused even if a time is shown.
+
 ## Detection Logic
 
 ### Thinking Indicator Detection

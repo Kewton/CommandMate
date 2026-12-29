@@ -155,6 +155,12 @@ export interface SessionStatusReadingDetail {
    * instead. Present only when true, and absent from a server older than #2775.
    */
   isUnclassified?: boolean;
+  /**
+   * tmux does not answer, and this is the last confirmed status rather than a
+   * reading (Issue #5027): epoch ms at which it was confirmed. Present only
+   * then. The per-tool entry has the oldest time of its instances.
+   */
+  heldSince?: number;
 }
 
 /**

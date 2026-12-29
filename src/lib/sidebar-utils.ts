@@ -568,6 +568,11 @@ export interface SessionRow {
    * other instance keep exactly the shape they had.
    */
   unclassified?: true;
+  /**
+   * When this instance's status was last confirmed, in epoch ms, while tmux
+   * does not answer (Issue #5027). Absent for a status that was just read.
+   */
+  heldSince?: number;
 }
 
 /**
@@ -588,6 +593,7 @@ export function buildSessionRows(items: ReadonlyArray<SidebarBranchItem>): Sessi
     const exitedIds = new Set(item.exitedInstanceIds ?? []);
     const unclassifiedIds = new Set(item.unclassifiedInstanceIds ?? []);
     for (const [instanceId, status] of Object.entries(item.cliStatus ?? {})) {
+      const heldSince = item.heldSinceByInstance?.[instanceId];
       rows.push({
         key: `${item.id}:${instanceId}`,
         worktreeId: item.id,
@@ -600,6 +606,7 @@ export function buildSessionRows(items: ReadonlyArray<SidebarBranchItem>): Sessi
         exited: exitedIds.has(instanceId),
         // Issue #2775: only a `ready` can be a fallback (see isBranchUnclassified).
         ...(status === 'ready' && unclassifiedIds.has(instanceId) ? { unclassified: true as const } : {}),
+        ...(heldSince !== undefined && { heldSince }),
       });
     }
   }
