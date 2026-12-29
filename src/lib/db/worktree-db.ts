@@ -39,9 +39,11 @@ function getLastMessagesByCliBatch(
 
   // Single query to get latest user message for each worktree/cli_tool combination
   // Uses window function to rank messages and filter to only the latest per group.
-  // Issue #5024: the ranking carries rowids only, so that the text of every message
-  // is not read and sorted to keep one per group. Among equal times the first stored
-  // wins, and the outer ORDER BY is the order of the keys in the API response.
+  // Issue #5024: the ranking carries rowids only, so that the text of the messages
+  // does not go through the sort. What is read still grows with the number of user
+  // rows and the length of their text: `cli_tool_id` is not in the index, and is
+  // stored after the text in the row. Among equal times the first stored wins, and
+  // the outer ORDER BY is the order of the keys in the API response.
   const placeholders = worktreeIds.map(() => '?').join(',');
   const stmt = db.prepare(`
     WITH ranked_messages AS (
