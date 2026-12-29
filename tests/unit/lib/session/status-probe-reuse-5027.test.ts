@@ -154,10 +154,11 @@ vi.mock('@/lib/db/db-instance', () => {
   };
 });
 
+import { createLsCommand } from '@/cli/commands/ls';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
 import { resolveSessionName, setActiveSessionNamespace } from '@/lib/cli-tools/session-name';
 import { CLI_TOOL_IDS, type CLIToolType } from '@/lib/cli-tools/types';
-import { upsertWorktree } from '@/lib/db';
+import { createMessage, getMessageById, upsertWorktree } from '@/lib/db';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { closeDbInstance, setMockDb } from '@/lib/db/db-instance';
 import { runMigrations } from '@/lib/db/db-migrations';
@@ -165,6 +166,7 @@ import { clearAllAutoYesStates, stopAllAutoYesPolling } from '@/lib/polling/auto
 import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
 import { clearCachedClaudePath, startClaudeSession } from '@/lib/session/claude-session';
 import { captureSessionOutput, captureSessionOutputFresh } from '@/lib/session/cli-session';
+import { isPromptWaiting } from '@/lib/session/prompt-waiting-guard';
 import { clearSessionStarting, resetSessionStartingState } from '@/lib/session/session-starting-state';
 import { clearLastKnownStatuses } from '@/lib/session/status-evidence';
 import { resetFenceForTests } from '@/lib/session/terminal-fence';
@@ -174,8 +176,9 @@ import { resetGeometryDelegationState } from '@/lib/tmux/geometry-delegation';
 import { clearLegacyAliasesForTests } from '@/lib/tmux/legacy-session-alias';
 import { resetForeignSessionWarningsForTesting } from '@/lib/tmux/session-ownership';
 import { createSession, killSession, listSessions, renameSession } from '@/lib/tmux/tmux';
-import { getCachedCapture, resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
+import { CACHE_MAX_CAPTURE_LINES, getCachedCapture, resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { registerIsolatedAgentHooksDir } from '@tests/helpers/agent-hooks-dir';
+import { mockFetchResponse, restoreFetch } from '@tests/helpers/mock-api';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 
 registerIsolatedAgentHooksDir('status-probe-reuse-5027');
@@ -419,6 +422,7 @@ interface Entry {
   isProcessing: boolean;
   isUnclassified?: boolean;
   sessionStatusReason?: string;
+  statusEvidence?: string;
 }
 
 type Statuses = Record<string, Entry>;
@@ -804,6 +808,127 @@ describe('when an agent has ended (Issue #5027)', () => {
   });
 });
 
+describe('a screen that was turned down is not used for anything else (Issue #5027)', () => {
+  const FIRST_ROW = 'the first row of a long conversation';
+  /** claude in a pane whose history is far longer than what liveness looks at. */
+  const LONG_CLAUDE = [
+    FIRST_ROW,
+    ...Array.from({ length: 199 }, (_unused, index) => `conversation row ${index + 2}`),
+    CLAUDE_READY,
+  ].join('\n');
+
+  /** What a capture from `start` would print now, without counting as one. */
+  const paneFrom = (start: number): string => {
+    const session = world.sessions.get(claudeName);
+    if (session === undefined) throw new Error('前提: there is no session');
+    return capture(session, start);
+  };
+  const assumeBlank = (): void =>
+    assume(/^\n+$/.test(paneFrom(-CACHE_MAX_CAPTURE_LINES)), 'the pane is not one of blank rows');
+
+  /** The detail, and then a reader that wants all of the history. */
+  const readThenAskForAll = async (): Promise<Seen & { hasFirstRow: boolean; moreCaptures: number }> => {
+    const { claude } = await readDetail();
+    // In reach of a shallow capture, the row would be there however it was taken.
+    assume(paneFrom(-CACHE_MAX_CAPTURE_LINES).includes(FIRST_ROW), 'the first row is not in the pane');
+    assume(!paneFrom(-50).includes(FIRST_ROW), 'the first row is within 50 rows of the visible ones');
+    const { result, captures } = await counting(claudeName, () =>
+      captureSessionOutput(worktreeId, 'claude', CACHE_MAX_CAPTURE_LINES)
+    );
+    return { ...seen(claude), hasFirstRow: result.includes(FIRST_ROW), moreCaptures: captures };
+  };
+
+  it('[先に赤] a question drawn right after a blank screen goes on waiting for its answer', async () => {
+    addSession(claudeName, CLAUDE_ASKING);
+    assume((await confirm()).isWaitingForResponse, 'claude was not waiting to begin with');
+    const { id } = createMessage(db, {
+      worktreeId,
+      role: 'assistant',
+      content: 'Do you want to proceed?',
+      messageType: 'prompt',
+      promptData: { type: 'yes_no', question: 'Do you want to proceed?', status: 'pending', options: ['yes', 'no'] },
+      timestamp: new Date(),
+      cliToolId: 'claude',
+      instanceId: 'claude',
+    });
+    at(6_000);
+    show(claudeName, '');
+    world.drawnNext = { name: claudeName, text: CLAUDE_ASKING };
+    const { result, captures } = await counting(claudeName, readDetail);
+    assume(world.blankBeforeDrawn, 'the first screen was not one of blank rows');
+    const since = getWaitingEpisode(worktreeId, 'claude', 'claude')?.since;
+    at(7_000);
+    // Asked before a message is typed, which must not go into the question.
+    const { waiting } = await isPromptWaiting(worktreeId, 'claude');
+    expect({
+      isWaitingForResponse: result.claude.isWaitingForResponse,
+      captures,
+      question: getMessageById(db, id)?.promptData?.status,
+      waitingSince: since === undefined ? 'none' : since - START,
+      refusesMessage: waiting,
+    }).toStrictEqual({
+      isWaitingForResponse: true,
+      captures: 2,
+      question: 'pending',
+      waitingSince: 0,
+      refusesMessage: true,
+    });
+  });
+
+  it('[先に赤] a claude that is back with a question is not read from the shell another reader cached', async () => {
+    addSession(claudeName, CLAUDE_READY);
+    await confirm();
+    at(6_000);
+    show(claudeName, CLAUDE_EXITED);
+    const cached = await captureSessionOutputFresh(worktreeId, 'claude');
+    assume(cached.includes('work-cl %'), 'the other reader did not see the shell');
+    assumeCached(claudeName);
+    at(7_000);
+    show(claudeName, CLAUDE_ASKING);
+    const { claude } = await readDetail();
+    expect({ ...seen(claude), isWaitingForResponse: claude.isWaitingForResponse }).toStrictEqual({
+      ...RUNNING,
+      isWaitingForResponse: true,
+    });
+  });
+
+  it('[先に赤] the screen taken in place of a blank one has all of the history the cache promises', async () => {
+    addSession(claudeName, '');
+    world.drawnNext = { name: claudeName, text: LONG_CLAUDE };
+    const read = await readThenAskForAll();
+    assume(world.blankBeforeDrawn, 'the first screen was not one of blank rows');
+    expect(read).toStrictEqual({ ...RUNNING, hasFirstRow: true, moreCaptures: 0 });
+  });
+
+  it('[対照] so has a screen that was good the first time', async () => {
+    addSession(claudeName, LONG_CLAUDE);
+    expect(await readThenAskForAll()).toStrictEqual({ ...RUNNING, hasFirstRow: true, moreCaptures: 0 });
+  });
+
+  // Before the change one blank screen was enough, so it is the count that failed.
+  it('[先に赤] a pane that is still blank the second time has ended, and is not asked a third', async () => {
+    addSession(claudeName, '');
+    assumeBlank();
+    expect(await readCounted('claude', claudeName)).toStrictEqual({ ...EXITED, captures: 2 });
+  });
+
+  it.each(SHAPES)('[先に赤] a second screen that does not come leaves what was confirmed (%s)', async (shape) => {
+    addSession(claudeName, CLAUDE_READY);
+    await confirm();
+    at(6_000);
+    show(claudeName, '');
+    // Held back, so that the fault can be set for the capture after this one.
+    const hold = holdCapture(claudeName, null);
+    const reading = readCounted('claude', claudeName);
+    await untilHeld(hold, reading);
+    assumeBlank();
+    world.captureFault = { name: claudeName, shape };
+    hold.release();
+    expect(await reading).toStrictEqual({ state: 'running', heldSince: 0, captures: 2 });
+    assume(world.faults === 1, `${world.faults} captures went unanswered instead of one`);
+  });
+});
+
 describe('a session that took the place of another within the 5 s (Issue #5027)', () => {
   it('[先に赤] a codex started again in the same pane is read from a new screen', async () => {
     // tmux neither kills nor creates anything, so only the start itself tells.
@@ -993,6 +1118,42 @@ describe('a session that is there, with nothing left to hold (Issue #5027)', () 
       isUnclassified: claude.isUnclassified ?? false,
       isProcessing: claude.isProcessing,
       heldSince: seen(claude).heldSince,
-    }).toStrictEqual({ isRunning: true, isUnclassified: true, isProcessing: false, heldSince: 'none' });
+      sessionStatusReason: claude.sessionStatusReason,
+      statusEvidence: claude.statusEvidence,
+    }).toStrictEqual({
+      isRunning: true,
+      isUnclassified: true,
+      isProcessing: false,
+      heldSince: 'none',
+      sessionStatusReason: 'default',
+      statusEvidence: 'none',
+    });
+  });
+
+  it('[先に赤] `commandmate ls` says that its `ready` rests on nothing', async () => {
+    addSession(claudeName, CLAUDE_READY);
+    await confirm();
+    at(60_001);
+    world.captureFault = { name: claudeName, shape: 'exit 0 and killed' };
+    const response = await getList(new NextRequest('http://localhost:3000/api/worktrees', { method: 'GET' }));
+    assume(response.status === 200, `the list answered ${response.status}`);
+    const body: unknown = await response.json();
+    assume(world.faults === 1, `${world.faults} captures went unanswered instead of one`);
+
+    const printed = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    let table: string;
+    try {
+      mockFetchResponse(body);
+      await createLsCommand().parseAsync(['node', 'ls']);
+      table = printed.mock.calls.map(([text]) => String(text)).join('\n');
+    } finally {
+      restoreFetch();
+      printed.mockRestore();
+    }
+    const row = table.split('\n').find((line) => line.startsWith(`${worktreeId} `));
+    if (row === undefined) throw new Error('前提: the branch is not in the table');
+    // Two spaces or more part the columns; the reason has single ones in it.
+    const [, , status, reason] = row.split(/ {2,}/);
+    expect({ status, reason }).toStrictEqual({ status: 'ready', reason: 'default (no evidence)' });
   });
 });
