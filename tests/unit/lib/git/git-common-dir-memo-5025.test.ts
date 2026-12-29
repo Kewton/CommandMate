@@ -19,6 +19,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -62,6 +63,19 @@ type Probe = (repoPath: string) => Promise<GitCommonDirProbe>;
 const product: { probeGitCommonDir: Probe; probeGitCommonDirRemembered?: Probe } = commonDirModule;
 /** Without the remembered reading: the plain one, which asks git every time. */
 const probe: Probe = (dir) => (product.probeGitCommonDirRemembered ?? product.probeGitCommonDir)(dir);
+
+const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+/** Whether the temp directory shows one entry under another spelling of its name (macOS does by default). */
+const ignoresCase = ((): boolean => {
+  const dir = makeTempDir('git-common-dir-case-5025-');
+  try {
+    mkdirSync(path.join(dir, 'spelling'));
+    return existsSync(path.join(dir, 'SPELLING'));
+  } finally {
+    removeTempDir(dir);
+  }
+})();
 
 let base = '';
 /** Directories a test closed, opened again before the removal. */
@@ -173,7 +187,8 @@ defineTableTest({
   axes: {
     form: { values: FORMS, neutral: 'main' },
     change: {
-      values: CHANGES,
+      // Root enters a directory of mode 0, so there the change is none; the table refuses a value with every row excluded.
+      values: isRoot ? CHANGES.filter((change) => change !== 'objects-noaccess') : CHANGES,
       neutral: 'none',
       alike: [{ value: 'new-commit', reason: 'コミットは所属を変えないので、覚えたまま使う' }],
     },
@@ -258,5 +273,80 @@ describe('Issue #5025: what the memory must not hide', () => {
 
   it('無い path は、git を起こさずに failed', async () => {
     expect(await read(at('missing'), at('missing', '.git'))).toEqual({ answer: 'failed', asked: 0 });
+  });
+
+  it.each([
+    { how: '消える', then: 'not-repository', change: () => undefined },
+    {
+      how: '別のリポジトリを指す file に替わる',
+      then: 'other',
+      change: () => writeFileSync(at('outer', '.git'), `gitdir: ${at('other', '.git')}\n`),
+    },
+  ])('[先に赤] 内側が始めから壊れている時、外側のリポジトリの答えは覚えない。外側の .git が$howと今の答えになる', async ({ then, change }) => {
+    const inner = at('outer', 'in');
+    const start = at('outer', 'in', '.git');
+    writeFileSync(path.join(start, 'HEAD'), 'garbage\n');
+    const first = await read(inner, start);
+    const second = await read(inner, start);
+    // Only the outer repository changes: nothing under the inner directory does.
+    rmSync(at('outer', '.git'), { recursive: true });
+    change();
+    const third = await read(inner, start);
+    expect({ first, second, third }).toEqual({
+      first: { answer: 'outer', asked: 1 },
+      second: { answer: 'outer', asked: 1 },
+      third: { answer: then, asked: 1 },
+    });
+  });
+
+  it.skipIf(!ignoresCase)('[対照] 大小違いの綴りの path でも、2 回目は覚えた答えを使う（大小を区別しない置き場だけ）', async () => {
+    const first = await read(at('PLAIN'), at('plain', '.git'));
+    const second = await read(at('PLAIN'), at('plain', '.git'));
+    expect({ first: first.answer, second }).toEqual({ first: 'same', second: { answer: 'same', asked: 0 } });
+  });
+
+  it('[対照] config が同じ大きさのまま壊れても、git に聞き直して failed', async () => {
+    const config = at('plain', '.git', 'config');
+    const first = await read(at('plain'), at('plain', '.git'));
+    const sizeBefore = statSync(config).size;
+    writeFileSync(config, readFileSync(config, 'utf8').replace('repositoryformatversion = 0', 'repositoryformatversion = 9'));
+    const second = await read(at('plain'), at('plain', '.git'));
+    expect({ first: first.answer, sameSize: statSync(config).size === sizeBefore, second }).toEqual({
+      first: 'same',
+      sameSize: true,
+      second: { answer: 'failed', asked: 1 },
+    });
+  });
+
+  it('[対照] config.worktree の include でも覚えず、毎回 git に聞く。include の先が壊れたら failed', async () => {
+    run(at('plain'), 'config', 'core.repositoryformatversion', '1');
+    run(at('plain'), 'config', 'extensions.worktreeConfig', 'true');
+    const included = at('plain', '.git', 'extra.inc');
+    writeFileSync(included, '[user]\n\tname = included\n');
+    writeFileSync(at('plain', '.git', 'config.worktree'), '[include]\n\tpath = extra.inc\n');
+    const first = await read(at('plain'), at('plain', '.git'));
+    const second = await read(at('plain'), at('plain', '.git'));
+    writeFileSync(included, '[core\n');
+    const broken = await read(at('plain'), at('plain', '.git'));
+    expect({ first: first.answer, second, broken }).toEqual({
+      first: 'same',
+      second: { answer: 'same', asked: 1 },
+      broken: { answer: 'failed', asked: 1 },
+    });
+  });
+
+  it('[対照] 当てはまる includeIf でも覚えず、毎回 git に聞く。その先が壊れたら failed', async () => {
+    const included = at('plain', '.git', 'extra.inc');
+    writeFileSync(included, '[user]\n\tname = included\n');
+    appendFileSync(at('plain', '.git', 'config'), `[includeIf "gitdir:${at('plain')}/"]\n\tpath = extra.inc\n`);
+    const first = await read(at('plain'), at('plain', '.git'));
+    const second = await read(at('plain'), at('plain', '.git'));
+    writeFileSync(included, '[core\n');
+    const broken = await read(at('plain'), at('plain', '.git'));
+    expect({ first: first.answer, second, broken }).toEqual({
+      first: 'same',
+      second: { answer: 'same', asked: 1 },
+      broken: { answer: 'failed', asked: 1 },
+    });
   });
 });

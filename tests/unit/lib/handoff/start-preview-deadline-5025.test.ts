@@ -12,10 +12,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+/** Every warning, with the name its logger was made under. */
+const logged = vi.hoisted(() => ({ warnings: [] as Array<{ logger: string; args: unknown[] }> }));
 vi.mock('@/lib/logger', () => ({
-  createLogger: () => {
+  createLogger: (logger: string) => {
     const quiet = () => undefined;
-    return { info: quiet, warn: quiet, error: quiet, debug: quiet, withContext: () => ({}) };
+    const warn = (...args: unknown[]): void => {
+      logged.warnings.push({ logger, args });
+    };
+    return { info: quiet, warn, error: quiet, debug: quiet, withContext: () => ({}) };
   },
 }));
 
@@ -65,6 +70,7 @@ beforeEach(() => {
   over = false;
   running = null;
   observed = 0;
+  logged.warnings = [];
   resetBriefMemory();
   world.open('start-preview-deadline-5025-');
   world.worktree('wt-1', [{ id: 'claude', cliTool: 'claude' }]);
@@ -245,6 +251,23 @@ describe('Issue #5025: the lines within the deadline', () => {
       beforeTheLinesDeadline: true,
     });
   });
+
+  it('[先に赤] mem の情報源の読みが投げた時は、その 1 行を項目に数えず、3 行を読めなかった事にして聞く', async () => {
+    openPending();
+    const mem: BriefSourceReader = () => {
+      throw new Error('mem store gone');
+    };
+    expect(shown(await previewWithin({ mem }))).toEqual({ status: 200, show: true, lines: null });
+  });
+
+  it('[対照] derived で項目の一覧の所属が返らない時は、3 行を読めなかった事にして聞く', async () => {
+    world.setMode('derived');
+    openPending();
+    // Two observations a membership: the first one, the build's, then the list's (the 5th).
+    const answer = shown(await previewWithin({}, (nth) => nth === 5));
+    // Seven: the list's held one, and the two of the final membership after it.
+    expect({ answer, observed }).toEqual({ answer: { status: 200, show: true, lines: null }, observed: 7 });
+  });
 });
 
 describe('Issue #5025: a membership that does not return is never "nothing to ask"', () => {
@@ -273,6 +296,29 @@ describe('Issue #5025: a membership that does not return is never "nothing to as
     // The first observation after the sources were read is the final membership's.
     const answer = await previewWithin({ state }, () => linesRead);
     expect(refusal(answer)).toEqual({ status: 503, code: 'preview_timeout', saysShow: false });
+  });
+
+  /** All the arguments of each record of a timed-out preview: a field too many is seen. */
+  const records = (): unknown[][] =>
+    logged.warnings
+      .filter(({ logger, args }) => logger === 'handoff/preview' && args[0] === 'start-preview-timed-out')
+      .map(({ args }) => args);
+
+  it('[先に赤] 最初の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
+    openPending();
+    await previewWithin({}, (nth) => nth === 1);
+    expect(records()).toEqual([['start-preview-timed-out', { stage: 'first', elapsedMs: 1_100 }]]);
+  });
+
+  it('[先に赤] 最後の所属の 503 は、段と経過 ms だけを 1 行記録する', async () => {
+    openPending();
+    let linesRead = false;
+    const state: BriefSourceReader = (ctx) => {
+      linesRead = true;
+      return readStateSource(ctx);
+    };
+    await previewWithin({ state }, () => linesRead);
+    expect(records()).toEqual([['start-preview-timed-out', { stage: 'final', elapsedMs: 1_500 }]]);
   });
 });
 

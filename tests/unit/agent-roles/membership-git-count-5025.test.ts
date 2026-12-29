@@ -6,6 +6,10 @@
  * product's test seams used. The wrapper only counts: `heads` are the branch and HEAD
  * reads, `commonDirs` the reads of which repository a path belongs to.
  *
+ * The clock (`setTimeout`, `clearTimeout`, `Date`) is vitest's and never moves: the number
+ * of gits is what is asked here, and on a busy machine real ones could lose to the
+ * preview's own 1,500 ms deadline.
+ *
  * @vitest-environment node
  */
 import type Database from 'better-sqlite3';
@@ -139,9 +143,11 @@ beforeEach(() => {
   setAgentInstances(db, WT, [{ id: 'claude', cliTool: 'claude', alias: '', order: 0 }]);
   git.heads = 0;
   git.commonDirs = 0;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   db.close();
   removeTempDir(base);
   vi.unstubAllEnvs();
