@@ -603,6 +603,24 @@ completion is `ready`/`input_prompt` (the agent is back at the composer), which 
 flag and therefore still exits 0 on the first poll. A session that disappeared entirely still exits 0
 as before.
 
+#### While the session's state cannot be read, `wait` keeps asking for up to 60 seconds (Issue #5027)
+
+When tmux does not answer in time, the server cannot tell whether the session is running. It does not say "not running" then:
+it answers 503 with the `code` `session_state_unreadable`. The session was not stopped. `wait` keeps waiting on this 503 only.
+
+- It asks again every 5 seconds for up to **60 seconds** from the first 503. It prints one line on stderr,
+  `Note: the state of the session on <id> cannot be read right now ...`, and nothing on stdout. Meanwhile it reports no completion and
+  starts no `--verify` run
+- One read that works puts it back to its usual judgement. If the state becomes unreadable again later, the 60 seconds start over
+  (with another line)
+- Past 60 seconds it exits **99**. Look with `capture` or at the screen, then `wait` again
+- A `--timeout` / `--stall-timeout` that comes first wins (exit **124**)
+- The 60 seconds are fixed; there is no flag. A 503 with another `code`, and any other error, still ends the wait at once
+- `ask` waits for its reply the same way (it uses the same wait). When the send of the `ask` itself is refused with a 503, it exits 99
+  without waiting
+- When `ask`'s **wait for the reply** runs past the 60 seconds and exits 99, **the request was delivered**. Do not ask again (it would
+  arrive twice); follow it with `wait` or `capture`
+
 #### A turn that stops with background work left is held (Issues #2614 / #3430 / #3451)
 
 An agent can close its turn while background work is still running (a `schedule` timer, a command
@@ -1402,7 +1420,7 @@ the same appearance (`screen.token` of [`commandmate prompt`](#commandmate-promp
 | 33 | The guard refused an answer to antigravity (plain and strict alike; checked before strict mode's 40 and 41). **Nothing was typed**. Strict mode's `--json` has `sent: false` and `refusal` ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result (`auto-yes --enable` refusals also exit 33) |
 | 40 | Strict mode: the screen did not match or could not be checked. **Nothing was sent** (kind, token, folder or label mismatch, capture failure, an older server, …). Observe again with `commandmate prompt` |
 | 41 | Strict mode: keys were sent (or may have been) and the result is not confirmed. **Do not send again**; look at the pane. Even at 41, when `reason` is `operation_in_progress` / `operation_id_conflict` nothing was sent (`keysSent` is 0; `delivery` reads `indeterminate` but nothing was sent); fetch the result again under a different ID |
-| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) |
+| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) / the session's state could not be read (`session_state_unreadable`, Issue #5027; the answer was not sent) |
 
 #### An answer not delivered, and one stopped part-way (Issue #3975)
 
@@ -2288,6 +2306,29 @@ the server **confirms as its own** gets an attach that can send keys.
 When `send` / `capture` / `respond` and the other commands get the same 409, they exit with a message
 saying the session is another CommandMate server's and nothing was sent to it, read from it or stopped
 (the exit code is the one a 409 always had, 99).
+
+When tmux does not answer and the session's state is simply not known, the answer is a different one (Issue #5027): a 503 with
+the `code` `session_state_unreadable`. The session was not stopped. When a command that sends or answers is refused with this 503,
+nothing was sent (the wait for a reply in `ask` comes after its send, so there the request was delivered).
+
+- `capture` (without `--pane`), `prompt` and `instances` do not wait: they print `Server error: tmux did not answer, ...` and exit 99.
+  Run them again a little later. Only `wait`, and the wait for a reply in `ask`, keep asking for up to 60 seconds
+  ([While the session's state cannot be read](#while-the-sessions-state-cannot-be-read-wait-keeps-asking-for-up-to-60-seconds-issue-5027))
+- One session whose state cannot be read ends the whole `instances` listing with exit 99 (before, that session was listed as not running)
+- `send` is refused with this 503 when the screen of a running claude cannot be read. The message was not delivered
+  (`sendOutcome: not_sent`, exit 99)
+- `respond` exits 99 without waiting when the read it makes before answering gets this 503. The answer was not sent
+- `send --new-conversation` exits 99 without waiting too, when the read that checks the session is stopped gets this 503. Nothing was
+  sent (before, the session was taken for stopped and the send went ahead)
+- The strict `respond` (`--expect-screen`) ends with 40 or 41, not 99. When tmux does not answer before a key, it exits 40
+  (`capture_failed`; not one key was typed). When it still does not answer by the deadline after the Enter, it exits 41 (whether the
+  answer arrived is not known; look at the screen before typing it again). When it still does not answer by the deadline after an
+  arrow key, it exits 41 without typing the Enter (`highlight_not_reached`; the answer was not confirmed, and only the highlight may
+  have moved)
+- A terminal pane just opened in the browser stays on its connecting display until a read works (it does not say "not running")
+- When tmux does not answer the **ownership check** made before a send and the like, the answer is still the 409 above. `send`,
+  `capture --pane`, a stop, and `attach` (which checks the owner through the `capture` API) can then say "another CommandMate server"
+  about a session of this very server
 
 ### Finding the session name
 

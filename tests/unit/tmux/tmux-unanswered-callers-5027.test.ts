@@ -421,7 +421,7 @@ describe('a send to a claude whose screen cannot be read (Issue #5027)', () => {
         sendOutcome: body.sendOutcome,
         record: record?.state,
         ...done(),
-      }).toStrictEqual({ status: 500, sendOutcome: 'not_sent', record: 'not-sent', ...NOTHING_DONE });
+      }).toStrictEqual({ status: 503, sendOutcome: 'not_sent', record: 'not-sent', ...NOTHING_DONE });
     },
     TEST_LIMIT_MS
   );

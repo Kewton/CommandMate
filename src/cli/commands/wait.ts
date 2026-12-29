@@ -31,6 +31,7 @@ import type {
   WaitPromptOutput,
 } from '../types/api-responses';
 import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
+import { SESSION_STATE_UNREADABLE_ERROR_CODE } from '../utils/api-client-errors';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { WAIT_INSTANCE_OPTION_DESCRIPTION } from '../config/agent-target-options';
 import { isPromptObservation, observedCurrentOutputPath } from './prompt';
@@ -163,6 +164,13 @@ function waitAnswerVia(view: PromptView | null): 'screen' | 'api' | 'terminal' {
  *     for working around a detector bug, and the bug is the thing to fix.
  */
 const UNCLASSIFIED_DWELL_MS = 60_000;
+
+/**
+ * How long `wait` keeps asking while the server cannot read the session's state
+ * (Issue #5027). A busy tmux answers again within seconds; one that has not for
+ * a minute needs a person, so the wait then fails instead of looking alive.
+ */
+const UNREADABLE_WAIT_MS = 60_000;
 
 /**
  * How long `--on-prompt agent` holds a prompt the target's own Auto-Yes is
@@ -1076,6 +1084,28 @@ async function readyStage(
 }
 
 /**
+ * Whether a failed read is the server saying it cannot tell the session's state
+ * right now, inside {@link UNREADABLE_WAIT_MS} of the first such answer
+ * (Issue #5027). Any other failure, another 503 included, ends the wait as
+ * before: only this one says the session was left alone and may still be
+ * working.
+ *
+ * Says so once per run of such answers, on stderr.
+ */
+function keepsWaitingUnread(worktreeId: string, state: PollState, error: ApiError): boolean {
+  if (error.statusCode !== 503 || error.apiCode !== SESSION_STATE_UNREADABLE_ERROR_CODE) return false;
+  const now = Date.now();
+  if (state.unreadableSince === null) {
+    state.unreadableSince = now;
+    console.error(
+      `Note: the state of the session on ${worktreeId} cannot be read right now (${SESSION_STATE_UNREADABLE_ERROR_CODE}); ` +
+        `it was not stopped. Asking again for up to ${UNREADABLE_WAIT_MS / 1000} s.`
+    );
+  }
+  return now - state.unreadableSince <= UNREADABLE_WAIT_MS;
+}
+
+/**
  * Poll a single worktree until completion, prompt, or timeout.
  *
  * Exported since Issue #2376 so `ask` can do the WAITING half of its round trip
@@ -1116,6 +1146,7 @@ export async function pollWorktree(
     selfResumeHeldMs: 0,
     selfResumeHeld: false,
     orphanTurnHold: null,
+    unreadableSince: null,
   };
   const autoYesGraceSeconds = options.autoYesGrace ?? AUTO_YES_GRACE_DEFAULT_SECONDS;
   const autoYesGraceMs = autoYesGraceSeconds * 1000;
@@ -1168,6 +1199,7 @@ export async function pollWorktree(
             : client.get<CurrentOutputObservedResponse>(path);
         }));
       settledFrame = null;
+      state.unreadableSince = null;
 
       trackPollActivity(state, data);
 
@@ -1267,7 +1299,11 @@ export async function pollWorktree(
       // poll: straight back to deadlineStage, which exits 124.
       if (error instanceof DeadlineReached) continue;
       if (error instanceof ApiError) {
-        throw error;
+        if (!keepsWaitingUnread(worktreeId, state, error)) throw error;
+        // Back to the top of the loop after the interval, so --timeout and
+        // --stall-timeout are asked before the next read, as on any poll.
+        await sleep(POLL_INTERVAL_MS);
+        continue;
       }
       console.error(`Poll error for ${worktreeId}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1382,6 +1418,14 @@ The observation on exit 10 (Issue #3755):
   the server both name one, else a record under a minute old; either way not
   one written before Auto-Yes answered this wait, as the push gate reads it);
   a missing record does not mean Auto-Yes can answer.
+
+A session whose state cannot be read (Issue #5027):
+  When the server gets no answer from tmux, it answers 503 with the code
+  session_state_unreadable instead of guessing. The session was not stopped, so
+  wait keeps asking for 60 s from the first such answer, says so in one stderr
+  line and reports no completion meanwhile. One read that works ends the count.
+  Past 60 s it exits 99; a --timeout / --stall-timeout that comes first still
+  returns 124. Any other error ends the wait at once, as before.
 `)
     .action(async (worktreeIds: string[], options: PollWorktreeOptions) => {
       // Issue #3983: `--timeout` is the deadline of the whole command, counted

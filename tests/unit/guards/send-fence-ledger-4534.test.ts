@@ -184,6 +184,7 @@ const LEDGER: Readonly<Record<string, Row>> = {
   'src/lib/session/session-launch-flight.ts#<module>': { kind: 'not-a-send', count: 4, reason: "message text that names tmux (no invocation)" },
   'src/lib/session/session-start-error.ts#<module>': { kind: 'not-a-send', count: 2, reason: "message text that names tmux (no invocation)" },
   'src/lib/session/session-start-error.ts#buildSessionExitedToShellMessage': { kind: 'not-a-send', count: 1, reason: "message text that names tmux (no invocation)" },
+  'src/lib/session/session-state-unreadable.ts#<module>': { kind: 'not-a-send', count: 1, reason: "message text that names tmux (no invocation)" },
   'src/lib/tmux/read-mode-pager.ts#<module>': { kind: 'not-a-send', count: 2, reason: "text of a script tmux runs itself (a hook, the read-mode pager)" },
   'src/lib/tmux/session-hook-scripts.ts#<module>': { kind: 'not-a-send', count: 7, reason: "text of a script tmux runs itself (a hook, the read-mode pager)" },
   'src/lib/tmux/session-ownership.ts#<module>': { kind: 'not-a-send', count: 1, reason: "message text that names tmux (no invocation)" },

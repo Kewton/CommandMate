@@ -40,11 +40,13 @@ import {
  * The `code` values the send route answers with. Spelled here rather than
  * imported because their homes (`prompt-waiting-guard`, `resolve-session-target`)
  * pull in tmux and the database; `send-new-task-route-contract.test.ts` pins
- * each one to the server's constant.
+ * them to the server's constants, and `send-new-task-unreadable-5027.test.ts`
+ * reads `sessionStateUnreadable` off the server's own body.
  */
 export const SEND_RESPONSE_CODES = {
   promptWaiting: 'PROMPT_WAITING',
   sessionStarting: 'SESSION_STARTING',
+  sessionStateUnreadable: 'session_state_unreadable',
   instanceToolConflict: 'instance_tool_conflict',
 } as const;
 
@@ -58,14 +60,16 @@ export type NewTaskFailureKind =
   | 'conflict'
   /** 503 SESSION_STARTING: the session is still coming up. */
   | 'starting'
-  /** Any other 503 (not installed, exited to the shell). */
+  /** Any other 503 (not installed, exited to the shell) but `session_state_unreadable`. */
   | 'start_failed'
   /** 400 on a request that named a model. */
   | 'model_rejected'
   /** Any other 400. */
   | 'invalid'
   /**
-   * A non-503 5xx that says `sendOutcome: 'not_sent'`, any other status, a request refused before it left.
+   * 503 `session_state_unreadable` (Issue #5027: the agent is running and its screen could not be read, so
+   * "could not be started" would be wrong),
+   * a non-503 5xx that says `sendOutcome: 'not_sent'`, any other status, a request refused before it left.
    * (Issue #4535: a 5xx or a 4xx without it — but the middleware's 401 / 403 — no reply and a
    * timeout of the send are `unknown`.)
    */
@@ -225,7 +229,9 @@ export async function interpretSendResponse(
   } else if (status === 409) {
     kind = code === SEND_RESPONSE_CODES.promptWaiting ? 'prompt_waiting' : 'conflict';
   } else if (status === 503) {
-    kind = code === SEND_RESPONSE_CODES.sessionStarting ? 'starting' : 'start_failed';
+    kind = code === SEND_RESPONSE_CODES.sessionStarting
+      ? 'starting'
+      : code === SEND_RESPONSE_CODES.sessionStateUnreadable ? 'failed' : 'start_failed';
   } else if (status === 400) {
     kind = modelRequested && code !== SEND_RESPONSE_CODES.instanceToolConflict
       ? 'model_rejected'

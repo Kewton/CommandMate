@@ -740,6 +740,20 @@ sessionStatus=running && reason ∈ {no_recent_output, unknown_frame, default}
 立てないため従来どおり最初のポーリングで exit 0 になります。セッション自体が消えた場合も従来どおり
 exit 0 です。
 
+#### セッションの状態を読めない間は 60 秒まで待つ（Issue #5027）
+
+tmux が時間内に答えないと、サーバーはセッションが動いているかどうかを決められません。このとき「動いていない」とは答えず、
+503（`code` は `session_state_unreadable`）を返します。セッションは止めていません。`wait` はこの 503 に限って待ち続けます。
+
+- 最初の 503 から **60 秒**まで、5 秒おきに聞き直します。stderr に `Note: the state of the session on <id> cannot be read right now ...` を
+  1 行だけ出し、stdout には何も出しません。この間は完了と言わず、`--verify` の検証も始めません
+- 1 回でも読めたら、いつもの判定に戻ります。その後また読めなくなれば、60 秒を数え直します（知らせも 1 行出ます）
+- 60 秒を超えても読めなければ exit **99** で終わります。`capture` か画面で様子を見てから、もう一度 `wait` してください
+- `--timeout` / `--stall-timeout` が先に来れば、そちらが優先です（exit **124**）
+- 60 秒は固定で、変えるフラグはありません。別の `code` の 503 やほかのエラーは、これまでどおりすぐに終わります
+- `ask` の返答待ちも同じです（`ask` は `wait` と同じ待ち方を使います）。`ask` の送信そのものが 503 で断られたときは、待たずに exit 99 です
+- `ask` の**返答待ち**が 60 秒を超えて exit 99 で終わったときは、**依頼は届いています**。頼み直さず（2 回届きます）、`wait` か `capture` で続きを見てください
+
 #### バックグラウンド作業を残して止まったターンは保留される（Issue #2614 / #3430 / #3451）
 
 エージェントが「未完了のバックグラウンド作業（`schedule` のタイマー、バックグラウンドで走らせたコマンド、
@@ -1544,7 +1558,8 @@ TUI にはハイライトされた選択肢がありますが、それがどれ�
 
 判定に使うのはツール名ではなく**サーバが申告した capability** です。そのため `respond` は送信前に
 `GET /api/worktrees/<id>/current-output` を 1 回だけ読みます。この読み取りが失敗した場合
-（古い daemon・サーバ停止など）は**従来経路にフォールバック**します。
+（古い daemon・サーバ停止など）は**従来経路にフォールバック**します。ただし、tmux が答えずセッションの状態が分からない
+503（`session_state_unreadable`、Issue #5027）のときだけは、フォールバックせず、何も送らずに exit 99 で終わります。
 
 ### 厳格モード: 観測した画面にだけ答える（`--expect-screen`、Issue #3756）
 
@@ -1637,7 +1652,7 @@ server.log（`strict-prompt-answered` / `strict-prompt-response-refused`）と�
 | 33 | antigravity への回答を柵が断った（通常・厳格モードのどちらも。厳格モードの 40・41 より先に判定）。**何も打っていない**。厳格モードの `--json` は `sent: false` と `refusal`（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`auto-yes --enable` の拒否も 33 |
 | 40 | 厳格モード: 照合不成立・照合不能。**何も送っていない**（kind・トークン・フォルダ・label の不一致、capture 失敗、古いサーバ 等）。`commandmate prompt` で観測し直す |
 | 41 | 厳格モード: 送信を始めた後の部分送信・結果不確定。**再送してはいけない**。pane を確かめる。ただし 41 でも `reason` が `operation_in_progress` / `operation_id_conflict` のときは何も送っていない（`keysSent` は 0。`delivery` は `indeterminate` と出るが送信はしていない）。結果の取り直しは別の ID で |
-| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）|
+| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）/ セッションの状態を読めない（`session_state_unreadable`、Issue #5027。答えは送っていない）|
 
 #### 届かなかった回答と、途中で止まった回答（Issue #3975）
 
@@ -3091,6 +3106,25 @@ read-only で attach し、`--live` と tmux の中からの切り替えは断�
 
 `send` / `capture` / `respond` などほかのコマンドが同じ 409 を受けたときも、「別の CommandMate サーバの
 セッションなので、送る・読む・止めるのどれもしなかった」と分かる文で終了します（終了コードは従来の 409 と同じ 99）。
+
+tmux が答えず、セッションの状態が分からないだけのときは、別の答えになります（Issue #5027）。サーバーは 503
+（`code` は `session_state_unreadable`）を返します。セッションは止めていません。送る命令・答える命令がこの 503 で断られたときは、
+何も送っていません（送った後の `ask` の返答待ちは別で、依頼は届いています）。
+
+- `capture`（`--pane` なし）・`prompt`・`instances` は待たずに、`Server error: tmux did not answer, ...` と出して exit 99 で終わります。
+  少し待ってから打ち直してください。`wait` と `ask` の返答待ちだけは、60 秒まで聞き直します
+  （[セッションの状態を読めない間は 60 秒まで待つ](#セッションの状態を読めない間は-60-秒まで待つissue-5027)）
+- `instances` は、状態を読めないセッションが 1 つでもあると、一覧の全体が exit 99 で終わります（今までは、そのセッションが「動いていない」と出ました）
+- `send` は、動いている claude の画面を読めないときにこの 503 で断ります。本文は届いていません（`sendOutcome: not_sent`、exit 99）
+- `respond` は、答える前の読みがこの 503 なら、待たずに exit 99 で終わります。答えは送っていません
+- `send --new-conversation` も、止まっているかを確かめる読みがこの 503 なら、待たずに exit 99 で終わります。何も送っていません
+  （今までは「止まっている」と読んで送信へ進みました）
+- 厳格モードの `respond`（`--expect-screen`）は 99 ではなく 40・41 で終わります。打つ前に聞けなければ exit 40（`capture_failed`。1 キーも打っていません）、
+  Enter の後に聞けないまま期限が来れば exit 41 です（答えが届いたか分かりません。打ち直す前に画面を見てください）。
+  矢印キーの後に聞けないまま期限が来れば、Enter を打たずに exit 41 です（`highlight_not_reached`。答えは確定していません。選択の位置だけ動いていることがあります）
+- ブラウザで開いたばかりの端末の枠は、読めるまで接続中の表示のままです（「動いていない」とは出ません）
+- 送信の前などの**持ち主の確認**に tmux が答えないときは、上の 409 のままです。`send`・`capture --pane`・停止などと、`capture` の API で
+  持ち主を確かめる `attach` では、自分のサーバーのセッションでも「別の CommandMate サーバのもの」と出ることがあります
 
 ### セッション名を知る
 

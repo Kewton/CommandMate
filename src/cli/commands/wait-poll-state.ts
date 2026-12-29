@@ -115,6 +115,12 @@ export interface PollState {
    * {@link releaseOrphanTurn}.
    */
   orphanTurnHold: { openedAt: number; since: number } | null;
+  /**
+   * Epoch ms (CLI clock) of the first answer in the current unbroken run of "the
+   * session's state cannot be read", or null when the last read worked
+   * (Issue #5027).
+   */
+  unreadableSince: number | null;
 }
 
 /**

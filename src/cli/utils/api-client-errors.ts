@@ -88,6 +88,13 @@ export function foreignSessionMessage(payload?: ApiErrorPayload): string {
 }
 
 /**
+ * The `code` of the 503 for a session the server could not ask tmux about
+ * (Issue #5027). Spelled out like {@link FOREIGN_SESSION_ERROR_CODE}; the
+ * server's constant is in `src/lib/session/session-state-unreadable.ts`.
+ */
+export const SESSION_STATE_UNREADABLE_ERROR_CODE = 'session_state_unreadable';
+
+/**
  * The `code` of the 409 for a roster that moved since it was read (Issue #4132).
  * Spelled out for the reason {@link FOREIGN_SESSION_ERROR_CODE} is: it comes from a route.
  */
