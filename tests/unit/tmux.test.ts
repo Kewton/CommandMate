@@ -94,7 +94,7 @@ describe('tmux library', () => {
       ]);
       expect(execFile).toHaveBeenCalledWith(
         'tmux',
-        ['list-sessions', '-F', '#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_path}'],
+        ['list-sessions', '-F', '#{session_id}:#{pid}:#{session_windows}:#{session_attached}:#{session_name}:#{session_path}'],
         { timeout: 5000 },
         expect.any(Function)
       );

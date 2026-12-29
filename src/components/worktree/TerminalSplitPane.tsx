@@ -65,6 +65,7 @@ import {
 } from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { dispatchTerminalSearchOpen } from '@/lib/terminal-search-event';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
 import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
@@ -710,6 +711,12 @@ export interface TerminalSplitPaneProps {
    */
   statusUnclassified?: boolean;
   /**
+   * Issue #5027: when `status` was last confirmed (epoch ms) while tmux does not
+   * answer. The selector's tooltip then says the time and why; nothing is drawn.
+   * Undefined for a status that was just read.
+   */
+  statusHeldSince?: number;
+  /**
    * Issue #1783: the model this split's agent last reported running, from the
    * structured hook events (`sessionStatusByInstance[instanceId].model`).
    *
@@ -839,6 +846,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   onInstanceChange,
   status = 'idle',
   statusUnclassified = false,
+  statusHeldSince,
   agentModel,
   agentUsage,
   agentUsageDetail,
@@ -1037,7 +1045,17 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // Issue #3592: in the action bar the model and the cost are drawn only as
   // far as the bar's width allows, so the selector carries them as its tooltip
   // — the same strings the two chips' own tooltips use.
-  const selectorTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
+  const sessionTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
+  // Issue #5027: the time is in the tooltip only, however wide the split is.
+  // Beside the model and the cost it pushed the row onto the "…"; the PC header
+  // draws it for the selected split.
+  const heldTime =
+    statusHeldSince === undefined
+      ? null
+      : tCommon('heldStatus.short', { time: formatConfirmedTime(statusHeldSince) });
+  const selectorTitle = heldTime
+    ? [sessionTitle, `${heldTime} · ${tCommon('heldStatus.long')}`].filter(Boolean).join('\n')
+    : sessionTitle;
 
   // Issue #4873 r4/r6: fit the title bar's operations to the row's real width
   // (alias, stale mark, note, usage, translation and font included). Until the

@@ -120,6 +120,12 @@ export interface WorktreeItem {
     lastKnownStatus?: string;
     /** Epoch ms of {@link lastKnownStatus}. */
     lastKnownStatusAt?: number;
+    /**
+     * tmux does not answer, and this is the last confirmed status rather than a
+     * reading (Issue #5027): epoch ms at which it was confirmed. Present only
+     * then; with several instances of the tool, the oldest time.
+     */
+    heldSince?: number;
   }>>;
   // Mirrors: src/lib/cli-tools/types.ts AgentInstance[] (Issue #869/#1000).
   // Present on both GET /api/worktrees and GET /api/worktrees/[id].

@@ -50,6 +50,7 @@ import { AutoYesToggle, type AutoYesInstanceState } from '@/components/worktree/
 import { AgentModeControl } from '@/components/worktree/AgentModeControl';
 import { BranchMismatchAlert } from '@/components/worktree/BranchMismatchAlert';
 import { getCliToolDisplayName, getInstanceLabel, getActiveInstanceLabel, type CLIToolType } from '@/lib/cli-tools/types';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { deriveCliStatus, isUnclassifiedCliStatus } from '@/types/sidebar';
 import {
   UNCLASSIFIED_STATUS_DOT_CLASS,
@@ -990,6 +991,13 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                   worktree?.sessionStatusByCli,
                   activeCliTab
                 )}
+                // Issue #5027: the same entry's confirmation time. An error of
+                // the screen itself is not a held status, so it carries none.
+                statusHeldSince={
+                  worktreeStatus === 'error'
+                    ? undefined
+                    : worktree?.sessionStatusByCli?.[activeCliTab]?.heldSince
+                }
                 gitStatus={worktree?.gitStatus}
                 onMenuClick={openMobileDrawer}
               />
@@ -1065,6 +1073,20 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                   const statusLabel = tCommon(
                     toolUnclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${toolStatus}`
                   );
+                  const pillLabel = tWorktree('detail.statusPill', {
+                    label: getInstanceLabel(inst),
+                    status: statusLabel,
+                  });
+                  // Issue #5027: said, not shown — a tab has no room for the
+                  // time. The header above shows the oldest of the open tool,
+                  // so beside a second agent of that tool the two can differ.
+                  const heldSince = toolEntry?.heldSince;
+                  const dotLabel =
+                    heldSince === undefined
+                      ? pillLabel
+                      : `${pillLabel} (${tCommon('heldStatus.short', {
+                          time: formatConfirmedTime(heldSince),
+                        })}) · ${tCommon('heldStatus.long')}`;
                   const isActive = activeInstanceId === inst.id;
                   return (
                     <button
@@ -1089,10 +1111,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                       <StatusDot
                         status={toolStatus}
                         size="sm"
-                        label={tWorktree('detail.statusPill', {
-                          label: getInstanceLabel(inst),
-                          status: statusLabel,
-                        })}
+                        label={dotLabel}
                         className={toolUnclassified ? UNCLASSIFIED_STATUS_DOT_CLASS : undefined}
                         data-unclassified={toolUnclassified ? 'true' : undefined}
                       />

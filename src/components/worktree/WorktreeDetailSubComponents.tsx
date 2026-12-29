@@ -33,6 +33,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button, Spinner } from '@/components/ui';
 import { worktreeApi } from '@/lib/api-client';
 import { truncateString } from '@/lib/utils';
+import { formatConfirmedTime, useDrawsHeldTime } from '@/lib/utils/held-status-time';
 import { ClipboardCopy, Check } from 'lucide-react';
 import { copyToClipboard } from '@/lib/clipboard-utils';
 import { NotificationDot } from '@/components/common/NotificationDot';
@@ -64,6 +65,7 @@ import {
 } from '@/components/worktree/WorktreeBreadcrumb';
 import { AppUpdateButton } from '@/components/common/AppUpdateButton';
 import { useAppUpdate } from '@/contexts/AppUpdateContext';
+import { usePcDisplaySizeContext } from '@/contexts/PcDisplaySizeContext';
 import { useDesktopHeaderFit } from '@/hooks/useDesktopHeaderFit';
 import { HeaderToolBar } from '@/components/worktree/HeaderToolBar';
 import { HEADER_TOOLS, type ActivityId } from '@/config/activity-bar-config';
@@ -885,6 +887,12 @@ interface DesktopHeaderProps {
  * (`useSplitActionBarFit`), so both rows give way the same way.
  */
 
+/**
+ * The header's outer width (px) from which the current session's pill can hold a
+ * whole time, at the medium display size (Issue #5027).
+ */
+const HEADER_HELD_TIME_MIN_PX = 860;
+
 /** Desktop header with worktree name, repository, status, and info button */
 export const DesktopHeader = memo(function DesktopHeader({
   worktreeId,
@@ -1090,13 +1098,22 @@ export const DesktopHeader = memo(function DesktopHeader({
     const statusWord = instanceStatusWord(inst.id, it.status);
     const fullLabel = tWorktree('detail.statusPill', { label: getInstanceLabel(inst), status: statusWord });
     const splitIndex = splitInstanceIds ? splitInstanceIds.indexOf(inst.id) : -1;
+    const tooltip = instanceTooltip(inst, fullLabel, statusWord);
+    // Issue #5027: tmux does not answer, so this status is the last confirmed one.
+    const heldSince = (sessionStatusByInstance?.[inst.id] ?? sessionStatusByCli?.[inst.cliTool])
+      ?.heldSince;
+    const heldTime =
+      heldSince === undefined
+        ? undefined
+        : tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) });
     return {
       id: inst.id,
       status: it.status,
       fullLabel,
       name: getInstanceLabel(inst),
       statusWord,
-      tooltip: instanceTooltip(inst, fullLabel, statusWord),
+      tooltip: heldTime ? `${tooltip} · ${heldTime} · ${tCommon('heldStatus.long')}` : tooltip,
+      heldTime,
       dotClass: instanceDotClass(inst.id, it.status),
       splitIndex: splitIndex === -1 ? null : splitIndex,
       isActive: it.isActive,
@@ -1113,7 +1130,18 @@ export const DesktopHeader = memo(function DesktopHeader({
   // Issue #3593: the sessions trigger has a fixed width, so the sessions —
   // their number, names and states — are not part of it; only whether there
   // is one. Issue #4218: the current session's pill sits in the identity group
-  // now and is as wide as its label (up to `max-w-44`), so that label is.
+  // now and is as wide as its label (up to a cap), so that label is. Issue
+  // #5027: the confirmation time widens the pill too, but every such time is
+  // equally wide, so only whether it is drawn counts.
+  const headerRef = useRef<HTMLDivElement>(null);
+  // Issue #5027: the large display size widens what is around the time, which was
+  // then cut. A small one asks for no less: the time's own text stays 10px.
+  const { factor: displaySizeFactor } = usePcDisplaySizeContext();
+  const showHeldTime = useDrawsHeldTime(
+    headerRef,
+    currentEntry?.heldTime !== undefined,
+    HEADER_HELD_TIME_MIN_PX * Math.max(1, displaySizeFactor)
+  );
   const headerFitKey = [
     locale,
     worktreeName,
@@ -1126,8 +1154,8 @@ export const DesktopHeader = memo(function DesktopHeader({
     appUpdateKey,
     headerItems.length > 0 ? 'sessions' : '',
     currentEntry?.fullLabel ?? '',
+    showHeldTime ? 'held' : '',
   ].join('\n');
-  const headerRef = useRef<HTMLDivElement>(null);
   const identityRef = useRef<HTMLDivElement>(null);
   // Issue #3591: the tools fold one at a time before the identity group clips.
   const headerToolCount = onActivityToggle ? HEADER_TOOLS.length : 0;
@@ -1256,6 +1284,7 @@ export const DesktopHeader = memo(function DesktopHeader({
               {currentEntry && (
                 <HeaderSessionPill
                   current={currentEntry}
+                  showHeldTime={showHeldTime}
                   onSelect={onActiveInstanceChange}
                   onDragStart={handleAgentDragStart}
                   onDragEnd={handleAgentDragEnd}
