@@ -63,6 +63,8 @@ const rig = vi.hoisted(() => {
     fault: null as Fault | null,
     /** How often it did not. */
     unansweredCount: 0,
+    /** Run once, after `display-message` was asked and before it does not answer. */
+    whileAsking: null as (() => void) | null,
     /** Commands nothing here should send. They are failed, never run. */
     unknown: [] as string[],
   };
@@ -94,6 +96,9 @@ vi.mock('child_process', async (importOriginal) => {
     }
     if (rig.fault !== null && subcommand === 'display-message') {
       rig.unansweredCount += 1;
+      const whileAsking = rig.whileAsking;
+      rig.whileAsking = null;
+      whileAsking?.();
       return rig.unanswered(rig.fault);
     }
     return null;
@@ -249,6 +254,7 @@ async function nextTick(): Promise<void> {
 beforeEach(() => {
   rig.fault = null;
   rig.unansweredCount = 0;
+  rig.whileAsking = null;
   rig.unknown.length = 0;
   fakeTmux.reset();
   resetForeignSessionWarningsForTesting();
@@ -331,6 +337,32 @@ describe('the response poller waits for the next tick (Issue #5027)', () => {
         touches: touches(),
         saved: savedRows(worktreeId),
       }).toStrictEqual({ asked: true, pollers: [[`${worktreeId}:${CLI_TOOL}`], []], touches: 0, saved: 0 });
+    },
+    TEST_LIMIT_MS
+  );
+
+  it(
+    '[対照] and does not start again when it was stopped while it was asking',
+    async () => {
+      const worktreeId = 'wt-5027-stopped';
+      codexIsRunning(worktreeId);
+      rig.fault = 'exit 0 and killed';
+      rig.whileAsking = () => poller.stopPolling(worktreeId, CLI_TOOL);
+
+      const pollers: string[][] = [];
+      await whilePolling(worktreeId, ['setTimeout', 'clearTimeout'], async () => {
+        await nextTick();
+        pollers.push(poller.getActivePollers());
+        await nextTick();
+        pollers.push(poller.getActivePollers());
+      });
+
+      expect({
+        asked: rig.unansweredCount,
+        pollers,
+        touches: touches(),
+        saved: savedRows(worktreeId),
+      }).toStrictEqual({ asked: 1, pollers: [[], []], touches: 0, saved: 0 });
     },
     TEST_LIMIT_MS
   );
