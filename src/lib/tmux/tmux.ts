@@ -337,6 +337,9 @@ export type SessionIdentity =
  * For an unknown target `display-message -p` does not fail: it exits 0 with the
  * session's columns empty (measured on tmux 3.5a). The server's pid is asked for
  * so that this answer can be told from no output at all.
+ *
+ * Separated by `:`, not by a tab: where the locale is not UTF-8, tmux prints `_`
+ * for every tab (measured on tmux 3.5a). An ID and a pid never hold a `:`.
  */
 export async function readSessionIdentity(sessionName: string): Promise<SessionIdentity> {
   const { answer, stdout } = await askTmux([
@@ -344,7 +347,7 @@ export async function readSessionIdentity(sessionName: string): Promise<SessionI
     '-p',
     '-t',
     exactTarget(sessionName),
-    '#{session_id}\t#{pid}\t#{session_path}',
+    '#{session_id}:#{pid}:#{session_path}',
   ]);
   // No tmux means no session, but nothing said that this one is gone, so its
   // legacy alias stays.
@@ -352,10 +355,10 @@ export async function readSessionIdentity(sessionName: string): Promise<SessionI
   if (answer === 'unanswered') return { state: 'unreadable' };
 
   if (answer === 'answered') {
-    // Not trimmed: the path is the last column and may hold tabs and end in a space.
-    const [sessionId, pid, ...rest] = stdout.replace(/\n$/, '').split('\t');
+    // Not trimmed: the path is the last column and may hold `:` and end in a space.
+    const [sessionId, pid, ...rest] = stdout.replace(/\n$/, '').split(':');
     if (rest.length === 0 || !/^\d+$/.test(pid)) return { state: 'unreadable' };
-    const path = rest.join('\t');
+    const path = rest.join(':');
     if (/^\$\d+$/.test(sessionId)) {
       return { state: 'present', sessionId, serverPid: Number(pid), path: path === '' ? null : path };
     }

@@ -27,6 +27,13 @@ import { checkSessionOwnership } from '@/lib/cli-tools/session-ownership';
 export const FOREIGN_TERMINAL_SESSION_ERROR = 'Session belongs to another CommandMate server';
 
 /**
+ * The text when the owner could not be asked (Issue #5027). Its own text,
+ * because the response poller asks again after this one and ends on the other.
+ */
+export const UNREADABLE_TERMINAL_SESSION_ERROR =
+  'Could not confirm which CommandMate server the session belongs to';
+
+/**
  * Why the session may not be touched now, or null.
  *
  * The worktree row is re-read by id because a rename re-points a terminal
@@ -42,5 +49,6 @@ export async function findTerminalSessionRefusal(
   const worktree = getWorktreeById(getDbInstance(), worktreeId);
   if (!worktree) return 'Worktree not found';
   const ownership = await checkSessionOwnership(sessionName, worktree.path);
-  return ownership.verdict === 'foreign' ? FOREIGN_TERMINAL_SESSION_ERROR : null;
+  if (ownership.verdict !== 'foreign') return null;
+  return ownership.unreadable ? UNREADABLE_TERMINAL_SESSION_ERROR : FOREIGN_TERMINAL_SESSION_ERROR;
 }

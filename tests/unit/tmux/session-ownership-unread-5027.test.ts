@@ -74,7 +74,7 @@ beforeEach(() => {
 });
 
 describe('a session that could not be read is warned about (Issue #5027)', () => {
-  it('[先に赤] once per name, not on every check', async () => {
+  it('once per name, not on every check', async () => {
     await check('mcbd-claude-often', UNREADABLE, UNREADABLE, UNREADABLE);
     await check('mcbd-claude-once', UNREADABLE);
     expect(warnedNames('session:ownership-unreadable')).toStrictEqual(['mcbd-claude-often', 'mcbd-claude-once']);
@@ -84,13 +84,19 @@ describe('a session that could not be read is warned about (Issue #5027)', () =>
     { read: 'absent', name: 'mcbd-claude-absent', answer: ABSENT },
     { read: 'its own', name: 'mcbd-claude-own', answer: present(WORKTREE_PATH) },
     { read: 'foreign', name: 'mcbd-claude-foreign', answer: present(OTHER_PATH) },
-  ])('[先に赤] again once it had been read in between ($read)', async ({ name, answer }) => {
+  ])('again once it had been read in between ($read)', async ({ name, answer }) => {
     await check(name, UNREADABLE, answer, UNREADABLE);
     expect(warnedNames('session:ownership-unreadable')).toStrictEqual([name, name]);
   });
 
   it('[対照] and leaves the warning about a session that really is foreign', async () => {
     await check('mcbd-claude-later', UNREADABLE, present(OTHER_PATH));
-    expect(warnedNames('session:foreign-detected')).toStrictEqual(['mcbd-claude-later']);
+    // With its path: a warning spent on the read that failed would have none.
+    expect(rig.warnings.filter((warning) => warning.action === 'session:foreign-detected')).toStrictEqual([
+      {
+        action: 'session:foreign-detected',
+        data: { sessionName: 'mcbd-claude-later', sessionPath: OTHER_PATH, worktreePath: WORKTREE_PATH },
+      },
+    ]);
   });
 });

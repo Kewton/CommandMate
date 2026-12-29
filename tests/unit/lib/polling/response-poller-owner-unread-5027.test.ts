@@ -274,7 +274,7 @@ afterEach(async () => {
 
 describe('the response poller waits for the next tick (Issue #5027)', () => {
   it.each(FAULTS.map((fault, index) => ({ fault, worktreeId: `wt-5027-recovers-${index}` })))(
-    '[先に赤] reads nothing while it cannot ask, and saves the screen once it can ($fault)',
+    'reads nothing while it cannot ask, and saves the screen once it can ($fault)',
     async ({ fault, worktreeId }) => {
       const session = codexIsRunning(worktreeId);
       const pushed = watchingTab(worktreeId);
@@ -310,7 +310,7 @@ describe('the response poller waits for the next tick (Issue #5027)', () => {
   );
 
   it(
-    '[先に赤] but not past the time a turn is polled for',
+    'but not past the time a turn is polled for',
     async () => {
       const worktreeId = 'wt-5027-expires';
       codexIsRunning(worktreeId);
@@ -369,7 +369,7 @@ describe('a subscribed terminal is refused while the owner cannot be asked (Issu
   );
 
   it.each(cases)(
-    '[先に赤] $write does nothing and says it could not confirm ($fault)',
+    '$write does nothing and says it could not confirm ($fault)',
     async ({ write, fault, worktreeId }) => {
       codexIsRunning(worktreeId);
       __internal.resetStateForTest();

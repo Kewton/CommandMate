@@ -121,9 +121,17 @@ export function reportForeignSession(sessionName: string, sessionPath: string | 
   logger.warn('session:foreign-detected', { sessionName, sessionPath, worktreePath });
 }
 
-/** Test-only: forget which foreign sessions were already reported. */
+/**
+ * Names already warned about as unreadable (Issue #5027). Apart from
+ * {@link warnedForeignSessions}, so that a read that failed does not use up the
+ * one warning a session that really is foreign gets.
+ */
+const warnedUnreadableSessions = new Set<string>();
+
+/** Test-only: forget which sessions were already reported, as foreign or as unreadable. */
 export function resetForeignSessionWarningsForTesting(): void {
   warnedForeignSessions.clear();
+  warnedUnreadableSessions.clear();
 }
 
 /**
@@ -134,13 +142,18 @@ export function resetForeignSessionWarningsForTesting(): void {
  */
 export async function checkSessionOwnership(sessionName: string, worktreePath: string): Promise<SessionOwnership> {
   const identity = await readSessionIdentity(sessionName);
+  if (identity.state === 'unreadable') {
+    // A warning, because the refusal that follows names another server; the log
+    // is where the real reason can be found. Once until it can be read again.
+    if (!warnedUnreadableSessions.has(sessionName)) {
+      warnedUnreadableSessions.add(sessionName);
+      logger.warn('session:ownership-unreadable', { sessionName });
+    }
+    return { verdict: 'foreign', sessionPath: null, unreadable: true };
+  }
+  warnedUnreadableSessions.delete(sessionName);
   if (identity.state === 'absent') {
     return { verdict: 'absent', sessionPath: null };
-  }
-  if (identity.state === 'unreadable') {
-    // Not reportForeignSession: it warns once per name, and this is no finding.
-    logger.debug('session:ownership-unreadable', { sessionName });
-    return { verdict: 'foreign', sessionPath: null, unreadable: true };
   }
   const sessionPath = identity.path;
   if (sessionPath !== null && isSessionPathOwnedBy(sessionPath, worktreePath)) {

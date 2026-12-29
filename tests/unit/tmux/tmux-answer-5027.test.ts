@@ -230,7 +230,7 @@ describe('whose session it is, where the locale is not UTF-8 (Issue #5027)', () 
     rig.utf8 = false;
   });
 
-  it('[先に赤] a session of this path is this worktree\'s', async () => {
+  it('a session of this path is this worktree\'s', async () => {
     rig.respond = sessionWith(COLUMNS);
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
       verdict: 'owned',
@@ -238,7 +238,7 @@ describe('whose session it is, where the locale is not UTF-8 (Issue #5027)', () 
     });
   });
 
-  it('[先に赤] a session of another path is foreign, and was read', async () => {
+  it('a session of another path is foreign, and was read', async () => {
     rig.respond = sessionWith({ ...COLUMNS, session_path: OTHER_PATH });
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual({
       verdict: 'foreign',
@@ -246,7 +246,7 @@ describe('whose session it is, where the locale is not UTF-8 (Issue #5027)', () 
     });
   });
 
-  it('[先に赤] a name with no session is absent', async () => {
+  it('a name with no session is absent', async () => {
     // `display-message` exits 0 for an unknown name, with only the server's pid filled in.
     const nothing = sessionWith({ pid: COLUMNS.pid });
     rig.respond = (call) =>
@@ -259,7 +259,7 @@ describe('whose session it is, where the locale is not UTF-8 (Issue #5027)', () 
     });
   });
 
-  it('[先に赤] keeps the colons and the spaces of the path', async () => {
+  it('keeps the colons and the spaces of the path', async () => {
     const oddPath = '/nonexistent-5027/this:server/my repo:2/wt-5027 ';
     rig.respond = sessionWith({ ...COLUMNS, session_path: oddPath });
     expect(await checkSessionOwnership(SESSION_NAME, oddPath)).toStrictEqual({
