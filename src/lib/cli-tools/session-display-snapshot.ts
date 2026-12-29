@@ -1,6 +1,7 @@
 /**
  * Whether the last confirmed status of a session may still be shown while tmux
- * does not answer (Issue #5027). This is the only place that decides it.
+ * does not answer, and whether a screen from the cache may tell that its agent
+ * is there (Issue #5027). This is the only place that decides either.
  *
  * For showing only. An operation has to be refused while tmux cannot be asked
  * whose session it is, so nothing that acts on a session may import this.
@@ -17,8 +18,18 @@ import {
   takeDisplayReadToken,
   writeDisplayRecord,
 } from '../tmux/session-display-record';
-import { readSessionIdentity, type TmuxSession } from '../tmux/tmux';
-import { invalidateCache } from '../tmux/tmux-capture-cache';
+import { capturePane, readSessionIdentity, type TmuxSession } from '../tmux/tmux';
+import { CACHE_MAX_CAPTURE_LINES, getOrFetchCapture, invalidateCache } from '../tmux/tmux-capture-cache';
+import { stripAnsi } from '../detection/ansi';
+import { resolveLivenessSpec } from './liveness-spec';
+import {
+  judgeLivenessCapture,
+  probeSessionLiveness,
+  probeToolSessionLiveness,
+  type LivenessCapture,
+} from './session-liveness';
+import type { ToolLivenessVerdict } from '../../types/cli-tool-contracts';
+import type { CLIToolType } from './types';
 
 /** How long a confirmed status may be shown without being confirmed again. */
 const HOLD_LIMIT_MS = 60_000;
@@ -40,19 +51,28 @@ export interface SessionListReading {
   readonly token: number;
   /** Session name -> identity, for the sessions tmux told all three parts of. */
   readonly identities: Map<string, ListedIdentity>;
+  /** Session name -> rows of its pane, for the sessions tmux told the height of. */
+  readonly paneHeights: Map<string, number>;
 }
 
 /** Begin a reading. Call it before `listSessions()`, or a kill in between is missed. */
 export function startSessionListReading(): SessionListReading {
-  return { answered: false, startedAt: Date.now(), token: takeDisplayReadToken(), identities: new Map() };
+  return {
+    answered: false,
+    startedAt: Date.now(),
+    token: takeDisplayReadToken(),
+    identities: new Map(),
+    paneHeights: new Map(),
+  };
 }
 
 /** Note what `listSessions()` answered. Not called when it threw. */
 export function closeSessionListReading(reading: SessionListReading, sessions: readonly TmuxSession[]): void {
-  for (const { name, sessionId, serverPid, path } of sessions) {
+  for (const { name, sessionId, serverPid, path, paneHeight } of sessions) {
     if (sessionId !== undefined && serverPid !== undefined && path) {
       reading.identities.set(name, { sessionId, serverPid, path });
     }
+    if (paneHeight !== undefined) reading.paneHeights.set(name, paneHeight);
   }
   reading.answered = true;
 }
@@ -139,6 +159,88 @@ export async function recheckSession(
     return 'not-known-to-have-changed';
   }
   return forgetEarlierSession(sessionName, reading) ? 'replaced' : 'not-known-to-have-changed';
+}
+
+/** Whether the agent is there, and the screen that was taken to find out. */
+export interface DisplayLiveness {
+  readonly verdict: ToolLivenessVerdict;
+  /**
+   * Epoch ms at which this read began a capture that went to the cache for the
+   * status to be read from. Null when it was served another reader's screen.
+   */
+  readonly ownFrameAt: number | null;
+}
+
+/** The liveness from a screen the status can be read from as well. */
+async function readSharedLiveness(
+  sessionName: string,
+  cliToolId: CLIToolType,
+  paneHeight: number
+): Promise<DisplayLiveness> {
+  const spec = resolveLivenessSpec(cliToolId);
+  const own = { taken: false, at: null as number | null };
+  let capture: LivenessCapture;
+  try {
+    // The rows a capture of `probeCaptureLines` has: that much of the history,
+    // and every visible row.
+    const output = await getOrFetchCapture(
+      sessionName,
+      spec.probeCaptureLines + paneHeight,
+      () => {
+        // Noted here too, because a capture that fails is never reported below.
+        own.taken = true;
+        return capturePane(sessionName, { startLine: -CACHE_MAX_CAPTURE_LINES });
+      },
+      ({ source, fetchStartedAt }) => {
+        if (source === 'fetched') own.at = fetchStartedAt;
+      }
+    );
+    capture = { output };
+  } catch (error: unknown) {
+    capture = { error };
+  }
+
+  const verdict = judgeLivenessCapture(capture, spec);
+  const text = 'output' in capture && typeof capture.output === 'string' ? capture.output : '';
+  // "It has ended" has to rest on a screen taken just now, with something on it.
+  // A failure of its own is not asked again: that could cost a second timeout.
+  const isBlank = text !== '' && stripAnsi(text).trim() === '';
+  const settled = own.taken ? verdict.alive || !isBlank : verdict.alive && text !== '';
+  return {
+    verdict: settled ? verdict : await probeSessionLiveness(sessionName, spec),
+    ownFrameAt: own.at,
+  };
+}
+
+/**
+ * Whether the agent of a listed session is there, for showing its status.
+ *
+ * One screen answers this and is then in the cache for the status to be read
+ * from. So "it is there" can be as old as the cache allows; "it has ended" cannot.
+ * Never throws.
+ */
+export async function readDisplayLiveness(
+  sessionName: string,
+  cliToolId: CLIToolType,
+  reading: SessionListReading
+): Promise<DisplayLiveness> {
+  const paneHeight = reading.paneHeights.get(sessionName);
+  let liveness: DisplayLiveness;
+  if (paneHeight === undefined) {
+    // How many rows of a cached screen to look at cannot be told.
+    liveness = { verdict: await probeToolSessionLiveness(sessionName, cliToolId), ownFrameAt: null };
+  } else {
+    const record = peekDisplayRecord(sessionName);
+    const listed = reading.identities.get(sessionName);
+    if (record === null || listed === undefined || !isSameSession(listed, record)) {
+      // What is cached, or being captured, may be of what had the name before.
+      invalidateCache(sessionName);
+    }
+    liveness = await readSharedLiveness(sessionName, cliToolId, paneHeight);
+  }
+  // A start looks at the screen next, and must not find the shell of before it.
+  if (!liveness.verdict.alive && !liveness.verdict.unreadable) invalidateCache(sessionName);
+  return liveness;
 }
 
 /** When the parts of a read that tmux answered in full were taken. */

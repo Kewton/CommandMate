@@ -47,6 +47,7 @@ import {
   forgetEndedSession,
   forgetReplacedSession,
   heldStatus,
+  readDisplayLiveness,
   recheckSession,
   type SessionListReading,
 } from '@/lib/cli-tools/session-display-snapshot';
@@ -105,6 +106,10 @@ const logger = createLogger('lib/session/worktree-status-helper');
  * (and, for claude, only after `isSessionHealthy` agrees), so a worktree with
  * nothing running costs zero captures however many tools exist.
  *
+ * Since Issue #5027 the two reads of a session share a screen, taken or cached,
+ * so these count what was asked for; tmux is reached at most that often, except
+ * when the screen could not settle the liveness and one more is taken.
+ *
  * Passed in and mutated rather than returned, so that adding instrumentation
  * does not change `WorktreeSessionStatus` — which is published verbatim to
  * every client of `GET /api/worktrees`.
@@ -112,16 +117,15 @@ const logger = createLogger('lib/session/worktree-status-helper');
 export interface StatusDetectionMetrics {
   /** Probes constructed: one per CLI tool primary, plus one per alias instance. */
   probeCount: number;
-  /** `capture-pane` calls actually issued (throwing ones included). */
+  /** Screens asked for to read a status from (throwing ones included). */
   captureCount: number;
   /**
-   * Liveness probes actually issued — one `capture-pane` each.
+   * Liveness probes made.
    *
    * Issue #2070 widened this from "claude primaries/aliases only": the check it
-   * counts is no longer claude's alone, so a worktree with a running codex now
-   * costs the same two round trips a running claude has always cost. It is
-   * still one probe per RUNNING session and zero for a worktree with nothing
-   * running, which is the property this counter exists to make visible.
+   * counts is no longer claude's alone. It is still one probe per RUNNING
+   * session and zero for a worktree with nothing running, which is the property
+   * this counter exists to make visible.
    */
   healthCheckCount: number;
 }
@@ -968,12 +972,23 @@ async function detectInstanceSessionStatus(
     }
   }
 
+  let ownFrameAt: number | null = null;
   if (isRunning && startingSince === null) {
     if (metrics) metrics.healthCheckCount++;
-    const liveness = await probeToolSessionLiveness(sessionName, cliToolId);
+    const { verdict: liveness, ownFrameAt: takenAt } =
+      listReading !== undefined
+        ? await readDisplayLiveness(sessionName, cliToolId, listReading)
+        : { verdict: await probeToolSessionLiveness(sessionName, cliToolId), ownFrameAt: null };
+    ownFrameAt = takenAt;
     if (!liveness.alive) {
       if (listReading !== undefined) {
-        if (liveness.unreadable) return held() ?? unreadInstanceStatus(frame, instance, false);
+        if (liveness.unreadable) {
+          const kept = held();
+          if (kept !== null) return kept;
+          // The list said that the session is there; what it does is not known.
+          frame.isUnclassified = true;
+          return unreadInstanceStatus(frame, instance, true);
+        }
         forgetEndedSession(sessionName, listReading);
       }
       isRunning = false;
@@ -1003,6 +1018,12 @@ async function detectInstanceSessionStatus(
       );
       const output = captured.frame;
       frameTime = captured.frameTime;
+      // Issue #5027: from the cache, but put there by this very probe, after its
+      // start. Without this a wait that opens in the millisecond the last one
+      // closed in would be missed.
+      if (ownFrameAt !== null && frameTime.frameCapturedAt === ownFrameAt) {
+        frameTime = { ...frameTime, frameFetchedAfterStart: true };
+      }
       // Issue #5027: exactly `''` is what a timed-out capture leaves. A blank pane
       // is not that: tmux prints a newline for each of its rows.
       screen = output === '' ? 'empty' : 'captured';

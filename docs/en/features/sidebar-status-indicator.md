@@ -67,9 +67,9 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
 **When the time disappears**:
 
 - tmux answers. The new status takes its place.
-- 60 seconds have passed since the last confirmation. When tmux cannot be asked for the list of sessions, or whether the
-  agent is running, the dot goes back to "not running". When it can, and only the screen cannot be read, the status
-  becomes "Running" or "Unknown", without a time.
+- 60 seconds have passed since the last confirmation. The dot goes back to "not running" only when tmux cannot be asked
+  for the list of sessions. When it can, but not whether the agent is running, the status becomes "Unknown", without a
+  time. When only the screen cannot be read, it becomes "Running" or "Unknown", without a time.
 - The session was stopped, recreated or renamed, its agent was started again, or tmux says that there is no such session.
   The old status is not shown.
 
@@ -84,6 +84,9 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
   tmux answers.
 - A new wait may not show until tmux answers.
 - Right after the server starts nothing has been confirmed yet, so the display is the same as after the 60 seconds.
+- An agent that has ended can stay "running" for as long as its screen is cached, even while tmux is answering. That is up
+  to 5 seconds; when capturing the screen is slow, that time (up to 5 seconds) is added. What `commandmate wait`,
+  `commandmate send` and stopping go by is read on the spot, so they are not late.
 - When the clock is set back by a lot, the time shown can be later than the real one.
 - The large dot at the left end of the header on a PC has neither the time nor the explanation.
 - The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what

@@ -92,6 +92,12 @@ export interface TmuxSession {
   sessionId?: string;
   /** `#{pid}` of the tmux server; IDs start again with a new server. */
   serverPid?: number;
+  /**
+   * `#{pane_height}` of the active pane: the rows a capture has besides the
+   * history (Issue #5027). Not the height of the window, which a split pane has
+   * only a part of. Absent when the list did not say.
+   */
+  paneHeight?: number;
 }
 
 /**
@@ -493,15 +499,19 @@ export async function readPaneForeground(sessionName: string): Promise<PaneForeg
  * none in a session name), so it is the last column (Issue #2865, #5027).
  */
 const SESSION_LIST_FORMAT =
-  '#{session_id}:#{pid}:#{session_windows}:#{session_attached}:#{session_name}:#{session_path}';
+  '#{session_id}:#{pid}:#{session_windows}:#{session_attached}:#{pane_height}:#{session_name}:#{session_path}';
 
-/** A line of {@link SESSION_LIST_FORMAT}. No session name begins like one. */
-const SESSION_LIST_LINE = /^(\$\d+):(\d+):(\d+):(\d+):([^:]*):?([\s\S]*)$/;
+/**
+ * A line of {@link SESSION_LIST_FORMAT}. No session name begins like one. The
+ * height may be empty, or not there at all; a session may be named by a number,
+ * so digits are the height only when another column follows the next one.
+ */
+const SESSION_LIST_LINE = /^(\$\d+):(\d+):(\d+):(\d+):(?:(\d*):(?=[^:]*:))?([^:]*):?([\s\S]*)$/;
 
 function parseSessionLine(line: string): TmuxSession {
   const match = SESSION_LIST_LINE.exec(line);
   if (match !== null) {
-    const [, sessionId, pid, windows, attached, name, path] = match;
+    const [, sessionId, pid, windows, attached, height, name, path] = match;
     return {
       name,
       windows: parseInt(windows, 10) || 0,
@@ -509,6 +519,7 @@ function parseSessionLine(line: string): TmuxSession {
       path,
       sessionId,
       serverPid: Number(pid),
+      ...(height ? { paneHeight: Number(height) } : {}),
     };
   }
   // Four tab-separated columns with the path last: what stands in for tmux may
