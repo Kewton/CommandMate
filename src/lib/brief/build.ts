@@ -75,6 +75,11 @@ export interface BriefTimeBudget {
   evaluateReserveMs: number;
   sourceCapMs: number;
   sourceReserveMs: number;
+  /**
+   * How many outside questions (`gh`) the evaluation may ask; absent: its own default.
+   * With 0 such a condition stays unknown, so its item stays open (Issue #5025).
+   */
+  externalQueries?: number;
 }
 
 export const PROVIDER_TIME_BUDGET: BriefTimeBudget = {
@@ -332,6 +337,7 @@ export async function buildBrief(db: Database.Database, input: BuildBriefInput, 
         caller: { worktreeId, instanceId },
         lifetime,
         deadlineMs: Math.max(0, evaluateMs),
+        ...(time.externalQueries !== undefined ? { limits: { externalPerEvaluation: time.externalQueries } } : {}),
         deps: deps.evaluation,
       }),
       Math.max(0, evaluateMs + 50),

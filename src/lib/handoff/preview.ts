@@ -5,8 +5,15 @@
  * `GET /api/worktrees/:id/mem/start-preview?instance=` answers whether to ask
  * (`show`: attended (`popup`), mode `on` / `derived`, `injectOnStart`, a `pending` boundary)
  * and three lines: the open items, the questions waiting for a person, the last update.
- * A read: no boundary, notice or reservation is taken or used (the list's condition
- * evaluation in `on` is A's / B's read, as `mem list` does).
+ * A read: no boundary, notice or reservation is taken or used (the brief's condition
+ * evaluation in `on` is A's / B's read, as `mem list` does; it asks nothing outside this
+ * machine, so an item whose condition only GitHub can answer is still counted as open).
+ *
+ * The screen sends nothing until this answers and gives up after its own deadline, so the
+ * whole preview has a shorter one (Issue #5025). Lines that are late are answered as "could
+ * not be read" and the screen still asks; a membership that is late is a 503, never
+ * `show: false`, which the screen would take as leave to send without asking.
+ * Without a pending boundary nothing is waited for at all.
  *
  * The questions are counted by classification, never by C's rank 1 (status rows are rank 1
  * too): {@link classifyHumanQuestions} reads C's JSON (`entries[]` and `sources[]`) and keys
@@ -19,10 +26,11 @@
 import type Database from 'better-sqlite3';
 import { getWorktreeById } from '@/lib/db/worktree-db';
 import { getCurrentBoundary } from '@/lib/db/session-brief-db';
-import { withMemTarget } from '@/lib/mem/target';
+import { withMemTarget, type MemTargetDeps } from '@/lib/mem/target';
 import { memError, memList, type MemOutcome, type MemServiceDeps } from '@/lib/mem/service';
+import { createBriefDeadline, withinMs } from '@/lib/brief/deadline';
 import { briefForRoute } from '@/lib/brief/service';
-import type { BriefBuildDeps } from '@/lib/brief/build';
+import type { BriefBuildDeps, BriefTimeBudget } from '@/lib/brief/build';
 import type { BriefJson } from '@/types/brief';
 import type { MemListResponse } from '@/types/mem';
 
@@ -154,6 +162,50 @@ type PreviewTarget = { mode: string; popup: boolean; injectOnStart: boolean };
  */
 export const START_PREVIEW_BOUNDARY_CHANGED = 'boundary_changed';
 
+/** The whole preview's deadline: shorter than the screen's, so the answer still travels in time. */
+export const START_PREVIEW_SERVER_MS = 1500;
+/** Kept back from everything before it for the last membership, without which nothing can be shown. */
+export const START_PREVIEW_FINAL_RESERVE_MS = 400;
+/** The code of the 503 when a membership did not settle in time. */
+export const START_PREVIEW_TIMED_OUT = 'preview_timeout';
+
+/** Not null: null is a membership that was read and is unclear, which has its own answer. */
+const TIMED_OUT: unique symbol = Symbol('timed-out');
+
+/** Loaded on the way to git, as the resolver does: suites that mock `child_process` have no git to load. */
+async function probeRemembered(path: string) {
+  return (await import('@/lib/git/git-common-dir')).probeGitCommonDirRemembered(path);
+}
+
+/**
+ * How every membership of the preview asks git: up to four in one request, over every
+ * registered root, so the common dirs are remembered between them. The other callers of
+ * these seams, the writes among them, keep asking git each time.
+ */
+const REMEMBERED_GIT: Required<Pick<MemTargetDeps, 'probeCommonDir' | 'observe'>> = {
+  probeCommonDir: probeRemembered,
+  observe: async (path) => (await import('@/lib/mem/git-observe')).observeWorktreeHead(path, probeRemembered),
+};
+
+/** The share-out of the `totalMs` the lines may take (one build of C, or its rebuild cut short by it). */
+function linesTimeBudget(totalMs: number): BriefTimeBudget {
+  return {
+    totalMs,
+    membershipReserveMs: 0,
+    evaluateMinMs: 400,
+    evaluateCapMs: 700,
+    evaluateReserveMs: 300,
+    sourceCapMs: Number.POSITIVE_INFINITY,
+    // Any reserve would turn a source that is merely slow into a status row, counted as an open item.
+    sourceReserveMs: 0,
+    externalQueries: 0,
+  };
+}
+
+function timedOut(): MemOutcome {
+  return { status: 503, body: { ok: false, code: START_PREVIEW_TIMED_OUT, message: 'The preview could not be read in time' } };
+}
+
 /** The preview of `instanceId`'s next send on the worktree (design §3.1). A read. */
 export async function handoffStartPreview(
   db: Database.Database,
@@ -163,11 +215,20 @@ export async function handoffStartPreview(
 ): Promise<MemOutcome> {
   if (!instanceId || !isInstanceId(instanceId)) return memError('invalid_request', { field: 'instance' });
   if (!getWorktreeById(db, worktreeId)) return memError('not_found');
-  const readTarget = (): Promise<PreviewTarget | null> =>
-    withMemTarget(db, { via: 'worktree', worktreeId }, deps.mem ?? {}, (resolved) =>
+  // Most sends have no boundary to ask about: answered before any git is started.
+  if (getCurrentBoundary(db, worktreeId, instanceId)?.state !== 'pending') {
+    return { status: 200, body: { ok: true, show: false } satisfies StartPreviewResponse };
+  }
+  const deadline = createBriefDeadline(Date.now, START_PREVIEW_SERVER_MS);
+  const mem: MemServiceDeps = { ...REMEMBERED_GIT, ...deps.mem };
+  const target = await withinMs<PreviewTarget | null, typeof TIMED_OUT>(
+    withMemTarget(db, { via: 'worktree', worktreeId }, mem, (resolved) =>
       resolved.ok ? { mode: resolved.mode, popup: resolved.features.popup, injectOnStart: resolved.features.injectOnStart } : null
-    );
-  const target = await readTarget();
+    ),
+    deadline.remaining() - START_PREVIEW_FINAL_RESERVE_MS,
+    () => TIMED_OUT
+  );
+  if (target === TIMED_OUT) return timedOut();
   if (!target || target.mode === 'off') return { status: 200, body: { ok: true, show: false } satisfies StartPreviewResponse };
   if (!target.popup) return { status: 200, body: { ok: true, show: false, attended: false } satisfies StartPreviewResponse };
   if (!target.injectOnStart) {
@@ -182,15 +243,31 @@ export async function handoffStartPreview(
   let preview: StartPreviewLines | null = null;
   try {
     // One build of C (its own pinned lifetimes; `on` evaluates the conditions once, as a read).
-    const briefed = await briefForRoute(db, worktreeId, { instance: instanceId, budget: null, format: 'json', all: '1' }, deps.brief ?? { target: deps.mem });
-    if (briefed.status === 200) {
+    const linesMs = deadline.remaining() - START_PREVIEW_FINAL_RESERVE_MS;
+    const brief: BriefBuildDeps = {
+      ...deps.brief,
+      target: { ...REMEMBERED_GIT, ...(deps.brief ? deps.brief.target : deps.mem) },
+      time: deps.brief?.time ?? linesTimeBudget(linesMs),
+    };
+    const briefed = await withinMs<MemOutcome, typeof TIMED_OUT>(
+      briefForRoute(db, worktreeId, { instance: instanceId, budget: null, format: 'json', all: '1' }, brief),
+      linesMs,
+      () => TIMED_OUT
+    );
+    if (briefed !== TIMED_OUT && briefed.status === 200) {
       const json = briefed.body as BriefJson;
       let lines: Pick<StartPreviewLines, 'open' | 'lastUpdatedAt'> | null = null;
       if (mode === 'on') {
-        lines = openLinesOfBrief(json);
+        // The build's own timer can beat the one above by a tick; its status row for the list is no item.
+        const listTimedOut = json.sources.some((source) => source.id === 'mem' && source.reason === 'timeout');
+        if (!listTimedOut) lines = openLinesOfBrief(json);
       } else {
-        const listed = await memList(db, { via: 'worktree', worktreeId }, {}, deps.mem ?? {});
-        if (listed.status === 200) lines = openLinesOf(listed.body as MemListResponse);
+        const listed = await withinMs<MemOutcome, typeof TIMED_OUT>(
+          memList(db, { via: 'worktree', worktreeId }, {}, mem),
+          deadline.remaining() - START_PREVIEW_FINAL_RESERVE_MS,
+          () => TIMED_OUT
+        );
+        if (listed !== TIMED_OUT && listed.status === 200) lines = openLinesOf(listed.body as MemListResponse);
       }
       if (lines) preview = { ...lines, humanQuestions: classifyHumanQuestions(json, worktreeId, instanceId) };
     }
@@ -200,10 +277,15 @@ export async function handoffStartPreview(
   // G-PR6 (design §3.1): the lines were read across awaits. Read the target again and, in the same
   // synchronous stretch as its resolution (no await after it), the boundary; when either changed,
   // A's lines are not answered under any id (409, the screen reads again).
-  const final = await withMemTarget(db, { via: 'worktree', worktreeId }, deps.mem ?? {}, (resolved) => ({
-    target: resolved.ok ? { mode: resolved.mode, popup: resolved.features.popup, injectOnStart: resolved.features.injectOnStart } : null,
-    boundary: getCurrentBoundary(db, worktreeId, instanceId),
-  }));
+  const final = await withinMs<{ target: PreviewTarget | null; boundary: ReturnType<typeof getCurrentBoundary> }, typeof TIMED_OUT>(
+    withMemTarget(db, { via: 'worktree', worktreeId }, mem, (resolved) => ({
+      target: resolved.ok ? { mode: resolved.mode, popup: resolved.features.popup, injectOnStart: resolved.features.injectOnStart } : null,
+      boundary: getCurrentBoundary(db, worktreeId, instanceId),
+    })),
+    deadline.remaining(),
+    () => TIMED_OUT
+  );
+  if (final === TIMED_OUT) return timedOut();
   const after = final.boundary;
   const targetAfter: PreviewTarget | null = final.target;
   const targetSame =
