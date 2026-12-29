@@ -868,11 +868,10 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
     at(1_000);
     markSessionStarting(worktreeId, 'claude', 'claude');
     const statuses = await readUnanswered();
-    assume(
-      typeof statuses.sessionStatusByInstance.claude.startingSince === 'number',
-      'the launch was not under way'
-    );
-    expect(claudeIn(statuses)).toStrictEqual(STOPPED);
+    expect({
+      starting: typeof statuses.sessionStatusByInstance.claude.startingSince === 'number',
+      shown: claudeIn(statuses),
+    }).toStrictEqual({ starting: true, shown: STOPPED });
   });
 
   it('[先に赤] a session made anew is not read from the screen of the one before it', async () => {
