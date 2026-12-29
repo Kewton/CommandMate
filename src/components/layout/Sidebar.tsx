@@ -1075,17 +1075,15 @@ const SessionListItem = memo(function SessionListItem({
   const unclassified = resolveUnclassifiedDot(row.status, row.unclassified);
   const statusLabel = t(unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${row.status}`);
   // Issue #5027: this status is the last confirmed one; null when it was just read.
-  const heldTime =
-    row.heldSince === undefined
-      ? null
-      : t('heldStatus.short', { time: formatConfirmedTime(row.heldSince) });
+  const bareHeldTime = row.heldSince === undefined ? null : formatConfirmedTime(row.heldSince);
+  const heldTime = bareHeldTime === null ? null : t('heldStatus.short', { time: bareHeldTime });
   let dotLabel = statusLabel;
   if (row.exited) dotLabel = `${statusLabel} (${t('branchItem.agentExited')})`;
   else if (heldTime) dotLabel = `${statusLabel} (${heldTime}) · ${t('heldStatus.long')}`;
 
   // Issue #3576: the same inset card and 8px dot as the branch rows.
   return (
-    <div className={`w-full min-w-0 ${SIDEBAR_ROW_INSET_CLASS}`}>
+    <div className={`${heldTime ? '@container ' : ''}w-full min-w-0 ${SIDEBAR_ROW_INSET_CLASS}`}>
       <button
         type="button"
         data-testid="session-list-item"
@@ -1104,13 +1102,23 @@ const SessionListItem = memo(function SessionListItem({
         />
         {/* Issue #3509: one line — the agent first, then where it runs, muted. */}
         <span className={`${heldTime ? '' : 'flex-shrink-0 '}max-w-[45%] truncate text-sm font-semibold text-sidebar-foreground`}>{row.label}</span>
+        {/* Issue #5027: the bare time in a narrow row, as in the branch rows: the
+            words would leave no room for the branch. The dot's label has them. */}
         {heldTime && (
-          <span
-            aria-hidden="true"
-            className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted"
-          >
-            {heldTime}
-          </span>
+          <>
+            <span
+              aria-hidden="true"
+              className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[22rem]:hidden"
+            >
+              {bareHeldTime}
+            </span>
+            <span
+              aria-hidden="true"
+              className="hidden flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[22rem]:inline"
+            >
+              {heldTime}
+            </span>
+          </>
         )}
         <span className="min-w-0 flex-1 truncate text-xs text-sidebar-muted">
           {row.branchName} · {row.repositoryName}

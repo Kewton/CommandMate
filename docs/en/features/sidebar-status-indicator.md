@@ -49,8 +49,8 @@ revealed on hover/focus.
 
 While tmux does not answer in time, the **last confirmed status stays on screen for up to 60 seconds**.
 It then carries the time it was confirmed, as in "Checked at 10:21:33" (your device's local time, 24-hour clock).
-A status without a time was either just read, or is what is shown when tmux does not answer and there is no confirmed
-status to show (after the 60 seconds, or right after the server starts, for example).
+Where the time is shown, a status without one was either just read, or is what is shown when tmux does not answer and
+there is no confirmed status to show (after the 60 seconds, or right after the server starts, for example).
 
 - **Where the time appears**: branch rows and session rows in the sidebar, the header of the worktree screen on a PC,
   the header of the worktree screen on a phone, and the Sessions list and tiles.
@@ -59,7 +59,7 @@ status to show (after the 60 seconds, or right after the server starts, for exam
 - **A branch row** shows the oldest time among its running agents. The dot's description gives each agent's own time.
 - The dot's description also says "tmux is not answering. This is the last confirmed status."
 - Where there is little room, the time is shortened or left out rather than cut off.
-  - A branch row in the sidebar: it is just "10:21:33".
+  - A branch row or a session row in the sidebar: it is just "10:21:33".
   - The header on a PC (under 860px, or under about 968px with the "Large" display size): it is not on the current
     session's pill, but in the pill's tooltip and in the session list.
   - A narrow tile, such as on a phone: it is only in the dot's description.
@@ -89,7 +89,7 @@ status to show (after the 60 seconds, or right after the server starts, for exam
 - The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what
   the tab says to a screen reader.
 - The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
-  tells it apart.
+  tells it apart. `commandmate peers` does not have it in `--json` either.
 - Review, the command palette and the repository tabs do not show the time.
 - In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
 - Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).

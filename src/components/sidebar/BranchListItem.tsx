@@ -485,21 +485,23 @@ export const BranchListItem = memo(function BranchListItem({
           <p className="flex-1 min-w-0 text-left text-sm text-sidebar-foreground truncate">
             {branch.name}
           </p>
-          {/* Issue #5027: the bare time while the row is narrower than 17rem, as
-              the words would leave the branch name too short to tell apart.
+          {/* Issue #5027: the bare time while the row is narrower than 22rem, as
+              the words would leave the branch name too short to tell apart. Not
+              17rem: there the status pill turns into words too, and both at once
+              left the name shorter than in a sidebar of the default width.
               Hidden from screen readers, which get each agent's time from the
               dot's label. */}
           {branch.heldSince !== undefined && (
             <>
               <span
                 aria-hidden="true"
-                className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[17rem]:hidden"
+                className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[22rem]:hidden"
               >
                 {formatConfirmedTime(branch.heldSince)}
               </span>
               <span
                 aria-hidden="true"
-                className="hidden flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[17rem]:inline"
+                className="hidden flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted @min-[22rem]:inline"
               >
                 {t('heldStatus.short', { time: formatConfirmedTime(branch.heldSince) })}
               </span>
