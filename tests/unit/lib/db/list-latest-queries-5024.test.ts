@@ -4,8 +4,9 @@
  *
  * The answers themselves (values, keys and the order of the keys) must stay what
  * they were: the table holds them to `./list-latest-queries-5024.oracle`, which
- * imports nothing from src/. The cost is read from the query plan of the
- * statements the product really prepares, never from a clock.
+ * imports nothing from src/. The cost is never read from a clock: the answers must
+ * stay the same when the middle of a long history cannot be read, and the ranking
+ * of the user messages, which does read all of those, is held to its query plan.
  *
  * @vitest-environment node
  */
@@ -93,7 +94,7 @@ function planOf(db: Database.Database, sql: string): string[] {
 const NOT_AN_ALIAS =
   /^(?:WHERE|GROUP|ORDER|LIMIT|ON|USING|JOIN|CROSS|INNER|LEFT|NATURAL|UNION|EXCEPT|INTERSECT|INDEXED|NOT|WINDOW|HAVING)$/i;
 
-/** Every name a statement gives `chat_messages`: its aliases, or the table's own name. */
+/** The names the plan of a statement uses for `chat_messages`: its aliases, or the table's own name. */
 function messageNames(sql: string): Set<string> {
   const names = new Set<string>();
   for (const [, alias] of sql.matchAll(/\bchat_messages\b(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?/gi)) {
@@ -115,30 +116,6 @@ function messageSteps(db: Database.Database, sql: string): string[] {
   const names = messageNames(sql);
   return readSteps(db, sql)
     .filter(({ name }) => names.has(name))
-    .map(({ step }) => step);
-}
-
-/** What the per-instance statement may read besides the messages. */
-const OTHER_READS = /^(?:w|k|instance_keys|\(subquery-\d+\))$/;
-
-/**
- * The steps the per-instance statement must not have. Only what is allowed is
- * listed, because a step can use an index and still visit every message of a
- * worktree. A message is reached by worktree AND instance; the one exception is
- * `c1`, which takes the first instance id of a worktree from the same index.
- */
-function refusedTimeSteps(db: Database.Database, sql: string): string[] {
-  const names = messageNames(sql);
-  const steps = readSteps(db, sql);
-  if (!steps.some(({ name }) => names.has(name))) return ['no step reads chat_messages'];
-  return steps
-    .filter(({ step, name }) => {
-      if (!names.has(name)) return !OTHER_READS.test(name);
-      const key = /^SEARCH \S+ USING (?:COVERING )?INDEX idx_messages_instance (\(.*\))$/.exec(step)?.[1];
-      if (key === undefined) return true;
-      if (name === 'c1') return key !== '(worktree_id=?)' || !sql.includes('SELECT MIN(c1.instance_id)');
-      return !key.startsWith('(worktree_id=? AND instance_id');
-    })
     .map(({ step }) => step);
 }
 
@@ -181,6 +158,77 @@ function textBeforeLastSelect(sql: string): string[] {
 /** `SCAN c USING …` → `SCAN c`. */
 function readOf(step: string): string {
   return step.split(' ', 2).join(' ');
+}
+
+/**
+ * 900 rows of one instance in wt-2, between a few rows that sort before and after
+ * them. Every row has an instance id: the product reads all the rows without one,
+ * by design, so a long run of those would not tell a walk from a seek.
+ */
+function fillBigGroup(db: Database.Database): void {
+  let n = 0;
+  const add = (worktreeId: string, role: 'user' | 'assistant', instance: string, archived: 0 | 1 = 0): void => {
+    n += 1;
+    const id = `m${String(n).padStart(4, '0')}`;
+    insertMessage(db, worktreeId, { id, role, timestamp: 1000 + n, cli: 'claude', instance, archived, content: id.padEnd(100) });
+  };
+  add('wt-1', 'assistant', 'claude');
+  add('wt-1', 'user', 'claude');
+  add('wt-2', 'user', 'aaa');
+  for (let i = 0; i < 900; i += 1) add('wt-2', 'assistant', 'claude', i < 450 ? 0 : 1);
+  add('wt-2', 'user', 'claude');
+  add('wt-2', 'user', 'zzz');
+  add('wt-3', 'assistant', 'claude');
+  add('wt-3', 'user', 'claude');
+}
+
+/** The time of the newest `claude` row {@link fillBigGroup} stores in wt-2. */
+const BIG_GROUP_LATEST = 1904;
+
+/** The trees that must have a middle to lose, or an answer without it would prove nothing. */
+const TREES_WITH_A_MIDDLE: readonly string[] = [
+  'chat_messages',
+  'idx_messages_instance',
+  'idx_messages_worktree_role_archived_time',
+  'idx_chat_messages_assistant_latest',
+];
+
+/**
+ * What `read` answers when only the first and last leaf of `chat_messages` and of
+ * each of its indexes can be read: in a copy of the database, every leaf between
+ * them is overwritten with zeros. A seek touches the ends only; a walk meets a
+ * page that is not one. The query plan cannot tell the two apart, because it names
+ * the index and its key but not how many rows are visited after the seek.
+ *
+ * `intact` lists the {@link TREES_WITH_A_MIDDLE} that lost no leaf.
+ */
+function answerWithoutMiddle<T>(
+  db: Database.Database,
+  read: (db: Database.Database) => T
+): { answer: T | 'reads the middle'; intact: string[] } {
+  const image = db.serialize();
+  const pageSize = db.pragma('page_size', { simple: true }) as number;
+  const indexes = db.prepare("SELECT name FROM pragma_index_list('chat_messages')").pluck().all() as string[];
+  const leaves = db.prepare("SELECT pageno FROM dbstat WHERE name = ? AND pagetype = 'leaf' ORDER BY path").pluck();
+  const damaged = new Set<string>();
+  for (const tree of ['chat_messages', ...indexes]) {
+    for (const page of (leaves.all(tree) as number[]).slice(1, -1)) {
+      image.fill(0, (page - 1) * pageSize, page * pageSize);
+      damaged.add(tree);
+    }
+  }
+  const intact = TREES_WITH_A_MIDDLE.filter((tree) => !damaged.has(tree));
+  const copy = new Database(image);
+  try {
+    return { answer: read(copy), intact };
+  } catch (error) {
+    if (error instanceof Database.SqliteError && error.code.startsWith('SQLITE_CORRUPT')) {
+      return { answer: 'reads the middle', intact };
+    }
+    throw error;
+  } finally {
+    copy.close();
+  }
 }
 
 defineTableTest<Observation>({
@@ -340,20 +388,53 @@ describe('[#5024] the latest row of each group', () => {
       getWorktrees(db, '/repo-a').map(({ id, lastMessagesByCli }) => ({ id, lastMessagesByCli }))
     ).toEqual([{ id: 'wt-1', lastMessagesByCli: { claude: 'in a' } }]);
   });
+});
+
+describe('[#5024] a long history whose middle cannot be read', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = new Database(template);
+    for (const id of ['wt-1', 'wt-2', 'wt-3']) addWorktree(db, id);
+    fillBigGroup(db);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
 
   it('the latest time per instance is searched for, not read from end to end', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, 'hello'));
-
+    const whole = getLastMessageAtByInstance(db);
     const statements = preparedBy(db, () => {
       getLastMessageAtByInstance(db);
     });
 
-    // One entry per statement: exactly one, and no step of it refused.
-    expect(statements.map((sql) => refusedTimeSteps(db, sql))).toEqual([[]]);
+    expect({
+      statements: statements.length,
+      bigGroup: whole.get('wt-2')?.claude,
+      ...answerWithoutMiddle(db, getLastMessageAtByInstance),
+    }).toEqual({ statements: 1, bigGroup: new Date(BIG_GROUP_LATEST), answer: whole, intact: [] });
   });
 
-  it('[対照] reading every message, of the server or of one worktree, is told apart from seeking an instance', () => {
-    const judge = (sql: string): string[] => refusedTimeSteps(db, sql).map(readOf);
+  it('the worktree list answers from the ends of a long history', () => {
+    const whole = getWorktrees(db);
+
+    expect({
+      worktrees: whole.map(({ id }) => id).sort(),
+      ...answerWithoutMiddle(db, (from) => getWorktrees(from)),
+    }).toEqual({ worktrees: ['wt-1', 'wt-2', 'wt-3'], answer: whole, intact: [] });
+  });
+
+  it('[対照] a statement that walks a long history is told apart, whatever its plan says', () => {
+    const judge = (sql: string): { answersWhole: boolean; answer: unknown; intact: string[] } => {
+      const read = (from: Database.Database): unknown[] => from.prepare(sql).all();
+      return { answersWhole: read(db).length > 0, ...answerWithoutMiddle(db, read) };
+    };
+    const seek = `
+      SELECT (SELECT MAX(c.timestamp) FROM chat_messages c
+              WHERE c.worktree_id = 'wt-2' AND c.instance_id = 'claude') AS latest
+    `;
+    const walks = { answersWhole: true, answer: 'reads the middle', intact: [] };
 
     expect({
       grouped: judge(`
@@ -363,33 +444,30 @@ describe('[#5024] the latest row of each group', () => {
         FROM chat_messages
         GROUP BY worktree_id, resolved_instance_id
       `),
-      aliased: judge('SELECT c.timestamp FROM chat_messages c'),
-      eachWorktreeInFull: judge(`
-        SELECT c.worktree_id AS worktree_id,
-               COALESCE(c.instance_id, c.cli_tool_id, 'claude') AS resolved_instance_id,
-               MAX(c.timestamp) AS last_message_at
+      joined: judge(`
+        SELECT w.id, MAX(c3.timestamp) AS last_message_at
+        FROM worktrees w JOIN chat_messages c3 ON c3.worktree_id = w.id AND c3.instance_id = 'claude'
+        GROUP BY w.id
+      `),
+      groupedPerWorktree: judge(`
+        SELECT c.worktree_id AS worktree_id, c.instance_id AS instance_id, MAX(c.timestamp) AS last_message_at
         FROM worktrees w CROSS JOIN chat_messages c
-        WHERE c.worktree_id = w.id
-        GROUP BY worktree_id, resolved_instance_id
+        WHERE c.worktree_id = w.id AND c.instance_id IS NOT NULL
+        GROUP BY c.worktree_id, c.instance_id
       `),
-      otherAliasBesideASeek: judge(`
-        SELECT MAX(c.timestamp) FROM chat_messages c WHERE c.worktree_id = 'x' AND c.instance_id = 'y'
-        UNION ALL
-        SELECT m.timestamp FROM chat_messages m
+      counted: judge(`
+        SELECT MAX(c3.timestamp) + 0 * COUNT(*) AS latest FROM chat_messages c3
+        WHERE c3.worktree_id = 'wt-2' AND c3.instance_id = 'claude'
       `),
-      comparedThroughCoalesce: judge(`
-        SELECT (SELECT MAX(c3.timestamp) FROM chat_messages c3
-                WHERE c3.worktree_id = w.id AND COALESCE(c3.instance_id, c3.cli_tool_id) = 'codex')
-        FROM worktrees w
-      `),
-      seek: judge("SELECT MAX(c.timestamp) FROM chat_messages c WHERE c.worktree_id = 'x' AND c.instance_id = 'y'"),
+      seek: judge(seek),
+      seekInWhole: db.prepare(seek).all(),
     }).toEqual({
-      grouped: ['SCAN chat_messages'],
-      aliased: ['SCAN c'],
-      eachWorktreeInFull: ['SEARCH c'],
-      otherAliasBesideASeek: ['SCAN m'],
-      comparedThroughCoalesce: ['SEARCH c3'],
-      seek: [],
+      grouped: walks,
+      joined: walks,
+      groupedPerWorktree: walks,
+      counted: walks,
+      seek: { answersWhole: true, answer: [{ latest: BIG_GROUP_LATEST }], intact: [] },
+      seekInWhole: [{ latest: BIG_GROUP_LATEST }],
     });
   });
 });
