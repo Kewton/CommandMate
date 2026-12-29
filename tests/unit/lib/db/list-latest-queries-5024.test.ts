@@ -89,42 +89,98 @@ function planOf(db: Database.Database, sql: string): string[] {
   return rows.map(({ detail }) => detail);
 }
 
+/** What follows a table name when it has no alias. */
+const NOT_AN_ALIAS =
+  /^(?:WHERE|GROUP|ORDER|LIMIT|ON|USING|JOIN|CROSS|INNER|LEFT|NATURAL|UNION|EXCEPT|INTERSECT|INDEXED|NOT|WINDOW|HAVING)$/i;
+
+/** Every name a statement gives `chat_messages`: its aliases, or the table's own name. */
+function messageNames(sql: string): Set<string> {
+  const names = new Set<string>();
+  for (const [, alias] of sql.matchAll(/\bchat_messages\b(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?/gi)) {
+    names.add(alias === undefined || NOT_AN_ALIAS.test(alias) ? 'chat_messages' : alias);
+  }
+  return names;
+}
+
+/** The plan steps that read a table or a subquery, each with the name it reads. */
+function readSteps(db: Database.Database, sql: string): { step: string; name: string }[] {
+  return planOf(db, sql).flatMap((step) => {
+    const name = /^(?:SCAN|SEARCH) (\S+)/.exec(step)?.[1];
+    return name === undefined ? [] : [{ step, name }];
+  });
+}
+
+/** The plan steps that read `chat_messages`, whatever the statement calls it. */
+function messageSteps(db: Database.Database, sql: string): string[] {
+  const names = messageNames(sql);
+  return readSteps(db, sql)
+    .filter(({ name }) => names.has(name))
+    .map(({ step }) => step);
+}
+
+/** What the per-instance statement may read besides the messages. */
+const OTHER_READS = /^(?:w|k|instance_keys|\(subquery-\d+\))$/;
+
 /**
- * The plan steps that read `chat_messages` from end to end. A scan of an index
- * counts too: it still visits every row. The product may alias the table only as
- * `c`, `c1`, …; {@link searchesMessages} turns red for any other name.
+ * The steps the per-instance statement must not have. Only what is allowed is
+ * listed, because a step can use an index and still visit every message of a
+ * worktree. A message is reached by worktree AND instance; the one exception is
+ * `c1`, which takes the first instance id of a worktree from the same index.
  */
-function fullReads(plan: readonly string[]): string[] {
-  return plan.filter((step) => /^SCAN (chat_messages|c\d*)(\s|$)/.test(step));
+function refusedTimeSteps(db: Database.Database, sql: string): string[] {
+  const names = messageNames(sql);
+  const steps = readSteps(db, sql);
+  if (!steps.some(({ name }) => names.has(name))) return ['no step reads chat_messages'];
+  return steps
+    .filter(({ step, name }) => {
+      if (!names.has(name)) return !OTHER_READS.test(name);
+      const key = /^SEARCH \S+ USING (?:COVERING )?INDEX idx_messages_instance (\(.*\))$/.exec(step)?.[1];
+      if (key === undefined) return true;
+      if (name === 'c1') return key !== '(worktree_id=?)' || !sql.includes('SELECT MIN(c1.instance_id)');
+      return !key.startsWith('(worktree_id=? AND instance_id');
+    })
+    .map(({ step }) => step);
 }
 
-function searchesMessages(plan: readonly string[]): boolean {
-  return plan.some((step) => /^SEARCH (chat_messages|c\d*) /.test(step));
+/** How the ranking statement reads the messages: to rank them, then each winner by rowid. */
+const PREVIEW_STEPS: readonly string[] = [
+  'SEARCH chat_messages USING INDEX idx_messages_worktree_role_archived_time (worktree_id=? AND role=? AND archived=?)',
+  'SEARCH c USING INTEGER PRIMARY KEY (rowid=?)',
+];
+
+/** The message steps that are not {@link PREVIEW_STEPS}, and those of them not there exactly once. */
+function previewPlanDefects(db: Database.Database, sql: string): string[] {
+  const steps = messageSteps(db, sql);
+  return [
+    ...steps.filter((step) => !PREVIEW_STEPS.includes(step)),
+    ...PREVIEW_STEPS.filter((wanted) => steps.filter((step) => step === wanted).length !== 1).map(
+      (wanted) => `not exactly once: ${wanted}`
+    ),
+  ];
 }
 
-/** The innermost SELECT that holds `ROW_NUMBER` (the whole text when it is not nested). */
-function rankingSelect(sql: string): string {
-  let start = 0;
+/**
+ * Where the text of the messages is named before the outermost SELECT, that is
+ * anywhere in the WITH: the column itself, or a `*` that brings it along.
+ */
+function textBeforeLastSelect(sql: string): string[] {
+  let last = 0;
   let depth = 0;
-  for (let i = sql.indexOf('ROW_NUMBER') - 1; i >= 0; i -= 1) {
-    if (sql[i] === ')') depth += 1;
-    else if (sql[i] === '(') {
-      if (depth > 0) depth -= 1;
-      else if (/^\s*SELECT\b/i.test(sql.slice(i + 1))) {
-        start = i + 1;
-        break;
-      }
-    }
-  }
-  depth = 0;
-  for (let i = start; i < sql.length; i += 1) {
+  for (let i = 0; i < sql.length; i += 1) {
     if (sql[i] === '(') depth += 1;
-    else if (sql[i] === ')') {
-      if (depth === 0) return sql.slice(start, i);
-      depth -= 1;
-    }
+    else if (sql[i] === ')') depth -= 1;
+    else if (depth === 0 && /^\bSELECT\b/i.test(sql.slice(i, i + 7)) && !/\w/.test(sql[i - 1] ?? ' ')) last = i;
   }
-  return sql.slice(start);
+  const before = sql.slice(0, last);
+  if (!before.includes('ROW_NUMBER')) return ['the ranking is not in the WITH'];
+  return [...before.matchAll(/\bcontent\b|(?:\bSELECT(?:\s+(?:DISTINCT|ALL))?|,|\.)\s*\*/gi)].map(([found]) =>
+    found.replace(/\s+/g, ' ')
+  );
+}
+
+/** `SCAN c USING …` → `SCAN c`. */
+function readOf(step: string): string {
+  return step.split(' ', 2).join(' ');
 }
 
 defineTableTest<Observation>({
@@ -242,7 +298,22 @@ describe('[#5024] the latest row of each group', () => {
     }).toEqual({ hasTimes: false, previews: {} });
   });
 
-  it('[対照] deleting a worktree that has messages leaves the answers of the other one', () => {
+  // The usual shape of an old database: the rows with no instance id are the older ones.
+  it('[対照] cli-only: an older row with only a tool does not take back the time of its instance', () => {
+    insertMessage(db, 'wt-1', { ...userRow('m1', 1000, 'new'), cli: 'codex', instance: 'codex' });
+    insertMessage(db, 'wt-1', { ...userRow('m2', 500, 'old'), cli: 'codex', instance: null });
+
+    expect(timesOf(db, 'wt-1')).toEqual([['codex', 1000]]);
+  });
+
+  it('[対照] none: an older row with neither tool nor instance does not take back the time of claude', () => {
+    insertMessage(db, 'wt-1', userRow('m1', 1000, 'new'));
+    insertMessage(db, 'wt-1', { ...userRow('m2', 500, 'old'), cli: null, instance: null });
+
+    expect(timesOf(db, 'wt-1')).toEqual([['claude', 1000]]);
+  });
+
+  it('deleting a worktree that has messages leaves the answers of the other one, and no times of its own', () => {
     addWorktree(db, 'wt-2');
     insertMessage(db, 'wt-1', userRow('m1', 1000, 'stays'));
     insertMessage(db, 'wt-2', userRow('m2', 2000, 'goes'));
@@ -250,9 +321,14 @@ describe('[#5024] the latest row of each group', () => {
     const before = observe(db, 'wt-1');
     deleteWorktreesByIds(db, ['wt-2']);
     const after = observe(db, 'wt-1');
+    const worktreesWithTimes = [...getLastMessageAtByInstance(db).keys()];
 
     const stays: Observation = { times: [['claude', 1000]], previews: [['claude', 'stays']] };
-    expect({ before, after }).toEqual({ before: stays, after: stays });
+    expect({ before, after, worktreesWithTimes }).toEqual({
+      before: stays,
+      after: stays,
+      worktreesWithTimes: ['wt-1'],
+    });
   });
 
   it('[対照] a repository filter leaves out the worktrees of the others and keeps the previews', () => {
@@ -271,20 +347,13 @@ describe('[#5024] the latest row of each group', () => {
     const statements = preparedBy(db, () => {
       getLastMessageAtByInstance(db);
     });
-    const plan = statements.flatMap((sql) => planOf(db, sql));
 
-    expect({
-      prepared: statements.length > 0,
-      fullReads: fullReads(plan),
-      searches: searchesMessages(plan),
-    }).toEqual({ prepared: true, fullReads: [], searches: true });
+    // One entry per statement: exactly one, and no step of it refused.
+    expect(statements.map((sql) => refusedTimeSteps(db, sql))).toEqual([[]]);
   });
 
-  it('[対照] a grouped or an aliased read of every row is told apart from an indexed one', () => {
-    const judge = (sql: string): { full: boolean; searches: boolean } => {
-      const plan = planOf(db, sql);
-      return { full: fullReads(plan).length > 0, searches: searchesMessages(plan) };
-    };
+  it('[対照] reading every message, of the server or of one worktree, is told apart from seeking an instance', () => {
+    const judge = (sql: string): string[] => refusedTimeSteps(db, sql).map(readOf);
 
     expect({
       grouped: judge(`
@@ -295,26 +364,124 @@ describe('[#5024] the latest row of each group', () => {
         GROUP BY worktree_id, resolved_instance_id
       `),
       aliased: judge('SELECT c.timestamp FROM chat_messages c'),
-      indexed: judge("SELECT MAX(c.timestamp) FROM chat_messages c WHERE c.worktree_id = 'x'"),
+      eachWorktreeInFull: judge(`
+        SELECT c.worktree_id AS worktree_id,
+               COALESCE(c.instance_id, c.cli_tool_id, 'claude') AS resolved_instance_id,
+               MAX(c.timestamp) AS last_message_at
+        FROM worktrees w CROSS JOIN chat_messages c
+        WHERE c.worktree_id = w.id
+        GROUP BY worktree_id, resolved_instance_id
+      `),
+      otherAliasBesideASeek: judge(`
+        SELECT MAX(c.timestamp) FROM chat_messages c WHERE c.worktree_id = 'x' AND c.instance_id = 'y'
+        UNION ALL
+        SELECT m.timestamp FROM chat_messages m
+      `),
+      comparedThroughCoalesce: judge(`
+        SELECT (SELECT MAX(c3.timestamp) FROM chat_messages c3
+                WHERE c3.worktree_id = w.id AND COALESCE(c3.instance_id, c3.cli_tool_id) = 'codex')
+        FROM worktrees w
+      `),
+      seek: judge("SELECT MAX(c.timestamp) FROM chat_messages c WHERE c.worktree_id = 'x' AND c.instance_id = 'y'"),
     }).toEqual({
-      grouped: { full: true, searches: false },
-      aliased: { full: true, searches: false },
-      indexed: { full: false, searches: true },
+      grouped: ['SCAN chat_messages'],
+      aliased: ['SCAN c'],
+      eachWorktreeInFull: ['SEARCH c'],
+      otherAliasBesideASeek: ['SCAN m'],
+      comparedThroughCoalesce: ['SEARCH c3'],
+      seek: [],
     });
+  });
+});
+
+describe('[#5024] how the worktree list reads the messages', () => {
+  let db: Database.Database;
+  /** The statements of one `getWorktrees` that name `chat_messages`. */
+  let statements: string[];
+  /** Those of them that rank. */
+  let rankings: string[];
+
+  beforeEach(() => {
+    db = new Database(template);
+    for (const [index, id] of ['wt-1', 'wt-2', 'wt-3'].entries()) {
+      addWorktree(db, id);
+      insertMessage(db, id, userRow(`${id}-user`, 1000 + index, 'hello'));
+      insertMessage(db, id, { ...userRow(`${id}-assistant`, 2000 + index, 'hi'), role: 'assistant' });
+    }
+    statements = preparedBy(db, () => {
+      getWorktrees(db);
+    }).filter((sql) => sql.includes('chat_messages'));
+    rankings = statements.filter((sql) => sql.includes('ROW_NUMBER'));
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('[対照] no statement reads them from end to end', () => {
+    const scans = statements.flatMap((sql) => messageSteps(db, sql)).filter((step) => step.startsWith('SCAN '));
+
+    expect({ prepared: statements.length > 0, scans }).toEqual({ prepared: true, scans: [] });
+  });
+
+  it('the one statement that ranks them finds them by index, and the winners by rowid', () => {
+    expect(rankings.map((sql) => previewPlanDefects(db, sql))).toEqual([[]]);
   });
 
   it('the one statement that ranks the messages does not carry their text', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, 'hello'));
+    // One entry per ranking statement: exactly one, and the text nowhere in its WITH.
+    expect(rankings.map(textBeforeLastSelect)).toEqual([[]]);
+  });
 
-    const statements = preparedBy(db, () => {
-      getWorktrees(db);
-    });
-    const rankings = statements.filter((sql) => sql.includes('ROW_NUMBER')).map(rankingSelect);
+  it('[対照] a ranking that scans, or that carries the text, is told apart from one that does neither', () => {
+    const good = `
+      WITH ranked AS (
+        SELECT worktree_id, cli_tool_id, rowid AS message_rowid,
+               ROW_NUMBER() OVER (
+                 PARTITION BY worktree_id, cli_tool_id ORDER BY timestamp DESC, rowid ASC
+               ) AS rn
+        FROM chat_messages
+        WHERE worktree_id IN (?, ?) AND role = 'user' AND archived = 0
+      )
+      SELECT r.worktree_id, r.cli_tool_id, c.content
+      FROM ranked r JOIN chat_messages c ON c.rowid = r.message_rowid
+      WHERE r.rn = 1
+      ORDER BY r.worktree_id ASC, r.cli_tool_id ASC
+    `;
+    const withoutTheIndexKey = good.replace('WHERE worktree_id IN', 'WHERE +worktree_id IN');
+    const messagesFirst = good.replace('ranked r JOIN chat_messages c', 'chat_messages c CROSS JOIN ranked r');
+    const star = good.replace('SELECT worktree_id, cli_tool_id, rowid', 'SELECT *, rowid');
+    const textOneStepBefore = `
+      WITH texts AS (
+        SELECT rowid AS message_rowid, worktree_id, cli_tool_id, timestamp, content
+        FROM chat_messages
+        WHERE worktree_id IN (?, ?) AND role = 'user' AND archived = 0
+      ), ranked AS (
+        SELECT worktree_id, cli_tool_id, message_rowid,
+               ROW_NUMBER() OVER (
+                 PARTITION BY worktree_id, cli_tool_id ORDER BY timestamp DESC, message_rowid ASC
+               ) AS rn
+        FROM texts
+      )
+      SELECT r.worktree_id, r.cli_tool_id, c.content
+      FROM ranked r JOIN chat_messages c ON c.rowid = r.message_rowid
+      WHERE r.rn = 1
+    `;
+    const scansIn = (sql: string): string[] =>
+      previewPlanDefects(db, sql).filter((defect) => defect.startsWith('SCAN ')).map(readOf);
 
-    // One entry per ranking statement: exactly one, and without the column.
     expect({
-      prepared: statements.length > 0,
-      carriesContent: rankings.map((select) => /\bcontent\b/i.test(select)),
-    }).toEqual({ prepared: true, carriesContent: [false] });
+      good: { plan: previewPlanDefects(db, good), text: textBeforeLastSelect(good) },
+      withoutTheIndexKey: scansIn(withoutTheIndexKey),
+      messagesFirst: scansIn(messagesFirst),
+      star: textBeforeLastSelect(star),
+      textOneStepBefore: textBeforeLastSelect(textOneStepBefore),
+    }).toEqual({
+      good: { plan: [], text: [] },
+      withoutTheIndexKey: ['SCAN chat_messages'],
+      messagesFirst: ['SCAN c'],
+      star: ['SELECT *'],
+      textOneStepBefore: ['content'],
+    });
   });
 });

@@ -104,7 +104,7 @@ describe('[#5024] what finding the worktree of a cwd reads', () => {
     });
   });
 
-  it('a hundred calls in a row prepare a hundred statements', () => {
+  it('a hundred calls in a row prepare at most a hundred statements', () => {
     const path = dir('app');
     register('wt-app', path, 1000);
 
@@ -112,7 +112,10 @@ describe('[#5024] what finding the worktree of a cwd reads', () => {
       () => Array.from({ length: 100 }, () => answer(path)).filter((found) => found?.id === 'wt-app').length
     );
 
-    expect({ matched: result, prepared: statements.length }).toEqual({ matched: 100, prepared: 100 });
+    expect(result).toBe(100);
+    // Not exactly a hundred: keeping the statement between calls would be no worse.
+    expect(statements.length).toBeGreaterThanOrEqual(1);
+    expect(statements.length).toBeLessThanOrEqual(100);
   });
 
   it('[対照] a cwd that does not exist is null, and the database is not asked', () => {
