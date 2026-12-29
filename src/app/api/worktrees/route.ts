@@ -6,9 +6,12 @@
  * Issue #2060 splits the response into the two halves it has always computed
  * together — the DB rows (the "list") and the tmux-derived session status — and
  * gives the caller a way to ask for the first without paying for the second
- * (`?includeStatus=0`). It also makes the split measurable: every request emits
- * one structured record with the two timings side by side and the counters that
- * explain them.
+ * (`?includeStatus=0`). It also makes the split measurable: every read of the
+ * list emits one structured record with the two timings side by side and the
+ * counters that explain them.
+ *
+ * Issue #5022: requests that ask the same thing at about the same time share one
+ * read, which always begins after each of them came.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -26,6 +29,7 @@ import {
 } from '@/lib/session/worktree-status-helper';
 import { startWorktreeWaitingObservations } from '@/lib/session/waiting-episode-binding';
 import { parseIncludeParam, parseIncludeStatusParam } from '@/lib/api/worktrees-include-parser';
+import { createWorktreesListBatch } from '@/lib/api/worktrees-list-batch';
 import { isWorktreeStalled } from '@/lib/detection/stalled-detector';
 import { getNextAction, getReviewStatus } from '@/lib/session/next-action-helper';
 import { resolveAgentInstances } from '@/lib/session/agent-instances-resolver';
@@ -48,9 +52,9 @@ import type { AutoYesInstanceSummary } from '@/types/auto-yes';
 const logger = createLogger('api/worktrees');
 
 /**
- * Above this, one list request is also logged at `warn` (Issue #2060).
+ * Above this, one read of the list is also logged at `warn` (Issue #2060).
  *
- * The per-request record itself is `debug`: the sidebar polls this route every
+ * The per-read record itself is `debug`: the sidebar polls this route every
  * few seconds, so an unconditional `info` line would be the noisiest thing in
  * the log for a number that is uninteresting when it is normal. `warn` is
  * reserved for the case an operator actually wants to find after the fact —
@@ -63,23 +67,57 @@ function roundMs(ms: number): number {
   return Math.round(ms * 10) / 10;
 }
 
+/** What a request asks for. Every parameter this route reads is here. */
+interface ListQuestion {
+  repository: string | null;
+  includeStatus: boolean;
+  includeReview: boolean;
+}
+
+/** One answer, shared by the requests of a read; each of them builds its own response. */
+interface ListAnswer {
+  status: number;
+  body: unknown;
+}
+
+const listBatch = createWorktreesListBatch<ListAnswer>();
+
 export async function GET(request: NextRequest) {
+  // Check for query parameters
+  const searchParams = request.nextUrl?.searchParams;
+  // Issue #2060: additive opt-OUT. Absent means "status included", which is
+  // what every caller written before this parameter existed asks for.
+  const includeStatus = parseIncludeStatusParam(searchParams?.get('includeStatus') ?? null);
+  const question: ListQuestion = {
+    repository: searchParams?.get('repository') || null,
+    includeStatus,
+    // The review block is derived from the status, so without it there is none.
+    includeReview: includeStatus && parseIncludeParam(searchParams?.get('include') ?? null).has('review'),
+  };
+
+  // Issue #5022: the key holds the whole question, or requests would get each
+  // other's answer. As JSON, because a repository path may contain any separator.
+  const key = JSON.stringify([question.repository, question.includeStatus, question.includeReview]);
+  const answer = await listBatch.request(key, () => readWorktreesList(question));
+  return NextResponse.json(answer.body, { status: answer.status });
+}
+
+/**
+ * One read of the list. The DB is read before the first `await`: the batch counts
+ * on a read holding everything written before it began.
+ */
+async function readWorktreesList({
+  repository,
+  includeStatus,
+  includeReview,
+}: ListQuestion): Promise<ListAnswer> {
   const startedAt = performance.now();
   try {
     const db = getDbInstance();
 
-    // Check for query parameters
-    const searchParams = request.nextUrl?.searchParams;
-    const repositoryFilter = searchParams?.get('repository');
-    const includes = parseIncludeParam(searchParams?.get('include') ?? null);
-    const includeReview = includes.has('review');
-    // Issue #2060: additive opt-OUT. Absent means "status included", which is
-    // what every caller written before this parameter existed asks for.
-    const includeStatus = parseIncludeStatusParam(searchParams?.get('includeStatus') ?? null);
-
     // ---- Phase 1: the list. Local SQLite only, no tmux. -------------------
     const dbStartedAt = performance.now();
-    const worktrees = getWorktrees(db, repositoryFilter || undefined);
+    const worktrees = getWorktrees(db, repository ?? undefined);
     // Get repository list
     const repositories = getRepositories(db);
     // Issue #878: include the agent-instance roster so the sidebar can
@@ -303,8 +341,9 @@ export async function GET(request: NextRequest) {
       logger.warn('list:slow', timing);
     }
 
-    return NextResponse.json(
-      {
+    return {
+      status: 200,
+      body: {
         worktrees: worktreesWithStatus,
         repositories,
         // Issue #2065: unconditional, unlike `statusIncluded` below. It costs
@@ -320,13 +359,9 @@ export async function GET(request: NextRequest) {
         // is byte-for-byte what it was before #2060.
         ...(includeStatus ? {} : { statusIncluded: false }),
       },
-      { status: 200 }
-    );
+    };
   } catch (error) {
     logger.error('error-fetching-worktrees:', { error: error instanceof Error ? error.message : String(error) });
-    return NextResponse.json(
-      { error: 'Failed to fetch worktrees' },
-      { status: 500 }
-    );
+    return { status: 500, body: { error: 'Failed to fetch worktrees' } };
   }
 }

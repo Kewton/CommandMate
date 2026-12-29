@@ -279,7 +279,7 @@ describe('useWorktreesCache: the running/stopped branch is unchanged (Issue #178
       }),
     );
 
-    await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThan(before));
+    await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThan(before), { timeout: 3000 });
   });
 });
 

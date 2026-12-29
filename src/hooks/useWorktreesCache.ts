@@ -9,6 +9,10 @@
  * Issue #2059: a failed load is no longer silent or unrecoverable — it is
  *   logged, guarded against HTML/redirect bodies, and retried on a short
  *   bounded ladder while the cache is still empty.
+ * Issue #5022: pushes that need the list read share a read, and neither they nor
+ *   the poll start one beside a read that is under way. Only the reply to the
+ *   latest read is adopted, so reads that kept overtaking each other left the
+ *   list standing still.
  */
 
 'use client';
@@ -52,10 +56,31 @@ export const POLLING_INTERVAL_IDLE_WS = 60000;
  * loaded". The ladder is bounded: three attempts, then the normal poll takes
  * over, so a server that is genuinely down is not hammered.
  *
- * Only an *empty* cache retries. Once a list has been rendered a failed poll is
- * a stale list, not a blank screen, and the next tick is soon enough.
+ * Once a list has been rendered a failed poll is a stale list, not a blank
+ * screen, and the next tick is soon enough. The exception is a push the list does
+ * not show yet (Issue #5022): the next tick can be 60s away, so it retries too.
  */
 export const INITIAL_LOAD_RETRY_DELAYS_MS = [2000, 5000, 10000] as const;
+
+/**
+ * Issue #5022: how long a push waits for others to share its read. Counted from
+ * the first of them: a window each push extended would never end under a stream.
+ */
+const PUSH_WINDOW_MS = 500;
+
+/**
+ * Issue #5022: a read without an answer for this long is taken for lost, and no longer
+ * holds up others. The time doubles whenever a read is replaced as lost, and an adopted
+ * reply sets it back.
+ */
+const LOST_READ_MS = 30_000;
+
+/**
+ * Issue #5022: the longest that time gets. It doubles so that reads which always take
+ * more than 30 seconds are waited for in the end; it is capped so that a server which
+ * does not answer is still asked again.
+ */
+const LONGEST_LOST_READ_MS = 120_000;
 
 /**
  * Apply a waiting edge (Issue #1788) to one cached worktree.
@@ -215,12 +240,77 @@ export function useWorktreesCache(
   const lastFetchFailedRef = useRef(false);
   const refreshRef = useRef<() => Promise<void>>(async () => {});
 
+  /**
+   * Issue #5022: pushes are numbered. `shownPushSeqRef` is the last one the list
+   * on screen includes, so it moves only when a reply is adopted.
+   */
+  const pushSeqRef = useRef(0);
+  const shownPushSeqRef = useRef(0);
+  const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * When the latest read began; null once it has ended. An overtaken read is not tracked.
+   * By `performance.now()`: a wall clock set back would make the read hold up others longer.
+   */
+  const readStartedAtRef = useRef<number | null>(null);
+  /** How long a read may go without an answer before it is taken for lost. */
+  const lostReadMsRef = useRef(LOST_READ_MS);
+  /** Mounted and enabled. While false, no read may leave a timer behind. */
+  const activeRef = useRef(false);
+
   const cancelRetry = useCallback(() => {
     if (retryTimerRef.current !== null) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
   }, []);
+
+  const cancelPushRead = useCallback(() => {
+    if (pushTimerRef.current !== null) {
+      clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Read, for a caller that has given the latest read its time. If that one still has not
+   * ended it is lost, and the next gets twice as long. Whether it has ended is what is
+   * asked, not how much time is left: a timer can fire just short of its delay.
+   */
+  const readOverLost = useCallback(() => {
+    if (readStartedAtRef.current !== null) {
+      lostReadMsRef.current = Math.min(lostReadMsRef.current * 2, LONGEST_LOST_READ_MS);
+    }
+    void refreshRef.current();
+  }, []);
+
+  /** Read in `delayMs` if some push is not on screen yet; replaces an earlier plan. */
+  const planPushRead = useCallback(
+    (delayMs: number) => {
+      cancelPushRead();
+      if (!activeRef.current || pushSeqRef.current === shownPushSeqRef.current) return;
+      pushTimerRef.current = setTimeout(() => {
+        pushTimerRef.current = null;
+        readOverLost();
+      }, delayMs);
+    },
+    [cancelPushRead, readOverLost],
+  );
+
+  /** How much longer the latest read may hold up others: 0 when it has ended or is lost. */
+  const readHoldMs = useCallback(
+    () =>
+      readStartedAtRef.current === null
+        ? 0
+        : Math.max(0, readStartedAtRef.current + lostReadMsRef.current - performance.now()),
+    [],
+  );
+
+  /** A push says the list has changed: read it, together with the pushes that follow. */
+  const notePush = useCallback(() => {
+    pushSeqRef.current += 1;
+    // A planned read, or the end of the one under way, takes this push along.
+    if (pushTimerRef.current === null) planPushRead(Math.max(PUSH_WINDOW_MS, readHoldMs()));
+  }, [planPushRead, readHoldMs]);
 
   // Issue #1120: realtime push integration. When connected, session-status and
   // new-message events arrive via WebSocket and the poll is throttled to a
@@ -235,6 +325,11 @@ export function useWorktreesCache(
     const requestSeq = ++refreshSeqRef.current;
     // Issue #4606 r3: this fetch's place in the page's order of roster fetches.
     const fetchSeq = ++worktreeFetchSeq;
+    // Issue #5022: this read includes every push so far. It replaces their planned
+    // read, and is itself replaced if it gets lost.
+    const includedPushSeq = pushSeqRef.current;
+    readStartedAtRef.current = performance.now();
+    planPushRead(lostReadMsRef.current);
     try {
       setError(null);
       // Issue #2643: retrying an empty cache after a failure is a load, not a
@@ -290,8 +385,15 @@ export function useWorktreesCache(
       // sequence for a future empty-cache failure.
       retryAttemptRef.current = 0;
       cancelRetry();
+      // Issue #5022: pushes that came during this read get one of their own.
+      readStartedAtRef.current = null;
+      lostReadMsRef.current = LOST_READ_MS;
+      shownPushSeqRef.current = includedPushSeq;
+      planPushRead(PUSH_WINDOW_MS);
     } catch (err) {
       if (requestSeq !== refreshSeqRef.current) return;
+      readStartedAtRef.current = null;
+      cancelPushRead();
       const fetchError = err instanceof Error ? err : new Error(String(err));
       // Issue #2059: the only place a failed worktree load became visible was
       // WorktreeSelectionContext's polling effect, which never runs in the app
@@ -302,18 +404,27 @@ export function useWorktreesCache(
       setError(fetchError);
       setIsLoading(false);
 
-      // Retry only while the cache is still empty — see the constant's doc.
+      // Retry only while the cache is still empty or behind a push — see the
+      // constant's doc.
       const attempt = retryAttemptRef.current;
-      if (worktreesRef.current.length === 0 && attempt < INITIAL_LOAD_RETRY_DELAYS_MS.length) {
+      const worthRetrying =
+        worktreesRef.current.length === 0 || pushSeqRef.current !== shownPushSeqRef.current;
+      if (activeRef.current && worthRetrying && attempt < INITIAL_LOAD_RETRY_DELAYS_MS.length) {
         retryAttemptRef.current = attempt + 1;
         cancelRetry();
         retryTimerRef.current = setTimeout(() => {
           retryTimerRef.current = null;
-          void refreshRef.current();
+          if (readHoldMs() > 0) {
+            // Issue #5022: a retry for a push leaves it to the read under way; one for
+            // an empty list does not wait.
+            if (worktreesRef.current.length === 0) void refreshRef.current();
+            return;
+          }
+          readOverLost();
         }, INITIAL_LOAD_RETRY_DELAYS_MS[attempt]);
       }
     }
-  }, [cancelRetry]);
+  }, [cancelPushRead, cancelRetry, planPushRead, readHoldMs, readOverLost]);
 
   // The retry timer calls through a ref so the scheduled callback always runs
   // the current `refresh` without making `refresh` depend on itself.
@@ -322,11 +433,17 @@ export function useWorktreesCache(
   // Initial fetch
   useEffect(() => {
     if (!enabled) return;
+    activeRef.current = true;
     refresh();
-  }, [enabled, refresh]);
+    // Issue #2059: never leave a retry armed after unmount. Issue #5022: nor a
+    // read for a push, and neither of them once disabled.
+    return () => {
+      activeRef.current = false;
+      cancelPushRead();
+      cancelRetry();
+    };
+  }, [enabled, refresh, cancelPushRead, cancelRetry]);
 
-  // Issue #2059: never leave a retry armed after unmount.
-  useEffect(() => cancelRetry, [cancelRetry]);
   // Issue #4190: a reply landing after unmount is not adopted.
   useEffect(() => () => { refreshSeqRef.current += 1; }, []);
 
@@ -376,9 +493,11 @@ export function useWorktreesCache(
     const interval = getDesiredInterval();
     currentIntervalRef.current = interval;
     intervalRef.current = setInterval(() => {
-      refresh();
+      // Issue #5022: reads slower than the interval would overtake each other forever.
+      if (readHoldMs() > 0) return;
+      readOverLost();
     }, interval);
-  }, [getDesiredInterval, refresh, stopPolling]);
+  }, [getDesiredInterval, readHoldMs, readOverLost, stopPolling]);
 
   // Adaptive polling: initial start + visibility change handling
   useEffect(() => {
@@ -442,7 +561,8 @@ export function useWorktreesCache(
     };
   }, [worktreeIdsKey, subscribe, unsubscribe]);
 
-  // Issue #1120: apply push events to the cached list immediately.
+  // Issue #1120: apply push events to the cached list immediately. Those that do not
+  // carry what changed ask for a read instead (Issue #5022).
   useEffect(() => {
     return addListener((event: RealtimeEvent) => {
       if (event.type === 'session_status_changed' && typeof event.worktreeId === 'string') {
@@ -485,7 +605,7 @@ export function useWorktreesCache(
           (event as { cliTool?: string | null }).cliTool != null ||
           (event as { instance?: string | null }).instance != null;
         if (scoped && isRunning === false) {
-          void refresh();
+          notePush();
           return;
         }
         startTransition(() => {
@@ -503,10 +623,10 @@ export function useWorktreesCache(
         });
       } else if (event.type === 'message' || event.type === 'message_updated') {
         // New / updated message → pull fresh sidebar metadata (unread, last message).
-        void refresh();
+        notePush();
       }
     });
-  }, [addListener, refresh]);
+  }, [addListener, notePush]);
 
   return { worktrees, repositories, isLoading, error, refresh };
 }
