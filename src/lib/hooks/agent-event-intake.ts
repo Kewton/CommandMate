@@ -311,8 +311,8 @@ export function resolveAgentEventWorktree(
   db: ReturnType<typeof getDbInstance>,
   worktreeIdParam: string | undefined,
   cwd: ReturnType<typeof validateHookCwd>
-): Worktree | null {
-  let worktree: Worktree | null = null;
+): Pick<Worktree, 'id' | 'path'> | null {
+  let worktree: Pick<Worktree, 'id' | 'path'> | null = null;
   if (worktreeIdParam !== undefined) {
     worktree = getWorktreeById(db, worktreeIdParam) ?? null;
   } else if (cwd.ok) {
@@ -339,7 +339,7 @@ export function readEventDetail(
 
 /** Everything the stages after worktree resolution need. */
 export interface ResolvedAgentEvent {
-  worktree: Worktree;
+  worktree: Pick<Worktree, 'id' | 'path'>;
   tool: CLIToolType;
   source: AgentEventSource;
   instanceParam: string | undefined;

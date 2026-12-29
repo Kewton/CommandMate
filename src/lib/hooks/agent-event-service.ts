@@ -20,7 +20,7 @@
 import { realpathSync } from 'fs';
 import { isAbsolute, sep } from 'path';
 import type Database from 'better-sqlite3';
-import { getWorktrees } from '@/lib/db';
+import { getWorktreePathsByRecency } from '@/lib/db';
 import type { Worktree } from '@/types/models';
 import { getActiveTaskForInstance } from '@/lib/db/tasks-db';
 import { isWithinRoot } from '@/lib/security/path-validator';
@@ -128,22 +128,30 @@ function hasTraversalSegment(value: string): boolean {
  *
  * A descendant matches its worktree — agents commonly run from a subdirectory —
  * and the longest match wins, so a worktree nested inside another resolves to
- * the inner one rather than to whichever row the database returned first.
+ * the inner one rather than to whichever row the database returned first. Two
+ * rows that resolve to one directory are a tie, and the first keeps it: the rows
+ * come newest first, so that is the one updated last.
+ *
+ * Only the id and the path are read (Issue #5024). This runs on every hook that
+ * names no worktree, and an agent may be blocked on the answer.
  *
  * @param cwd - Already through {@link validateHookCwd}
  * @returns null when the path does not exist or belongs to no worktree; the
  *   caller must not distinguish those two cases to the client
  */
-export function resolveWorktreeByCwd(db: Database.Database, cwd: string): Worktree | null {
+export function resolveWorktreeByCwd(
+  db: Database.Database,
+  cwd: string
+): Pick<Worktree, 'id' | 'path'> | null {
   const resolvedCwd = safeRealpath(cwd);
   if (resolvedCwd === null) {
     return null;
   }
 
-  let best: Worktree | null = null;
+  let best: Pick<Worktree, 'id' | 'path'> | null = null;
   let bestLength = -1;
 
-  for (const worktree of getWorktrees(db)) {
+  for (const worktree of getWorktreePathsByRecency(db)) {
     const resolvedWorktree = safeRealpath(worktree.path);
     if (resolvedWorktree === null) continue;
     if (!isWithinRoot(resolvedCwd, resolvedWorktree)) continue;
@@ -243,7 +251,7 @@ export interface AgentStopOutcome {
  */
 export async function applyAgentStopEvent(
   db: Database.Database,
-  worktree: Worktree,
+  worktree: Pick<Worktree, 'id' | 'path'>,
   cliToolId: CLIToolType,
   instanceId: string
 ): Promise<AgentStopOutcome> {
