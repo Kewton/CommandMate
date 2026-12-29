@@ -300,6 +300,34 @@ describe('[#5022] pushes that come close together', () => {
 
     expect(starts.length).toBe(atUnmount);
   });
+
+  const PUSHES_THAT_READ: [string, Record<string, unknown>][] = [
+    ['a message', { type: 'message' }],
+    ['an updated message', { type: 'message_updated' }],
+    ['the stop of one agent', { type: 'session_status_changed', isRunning: false, cliTool: 'claude', instance: 'claude' }],
+  ];
+
+  it.each(PUSHES_THAT_READ)('%s on its own is read for once, after 500ms', async (_name, event) => {
+    const screen = mount();
+    await until(2_000);
+
+    push(event);
+    await run(5_000);
+
+    expect({ starts: starts.slice(1), shown: screen.shown() }).toEqual({ starts: [2_500], shown: 'v1' });
+  });
+
+  it('nothing is read for a message that comes after the cache is disabled', async () => {
+    const screen = mount();
+    await until(2_000);
+
+    screen.rerender({ enabled: false });
+    const whenDisabled = starts.length;
+    pushMessage();
+    await run(60_000, 5_000);
+
+    expect(starts.length - whenDisabled).toBe(0);
+  });
 });
 
 describe('[#5022] a message whose read brings nothing to the screen', () => {
@@ -350,6 +378,28 @@ describe('[#5022] a message whose read brings nothing to the screen', () => {
     await until(30_000, 500);
 
     expect({ runningAtRefresh, shown: screen.shown() }).toEqual({ runningAtRefresh: 1, shown: 'v1' });
+  });
+
+  it('a retry that comes due during the read for a later message leaves it to that read', async () => {
+    // Read 2 fails at 2,600ms, so its retry is due at 4,600ms; read 3 runs from 3,200ms to 8,200ms.
+    replyTo = (read) => {
+      if (read === 2) return { ms: 100, fails: true };
+      if (read === 3) return { ms: 5_000 };
+      return { ms: 100 };
+    };
+    const screen = mount();
+    await until(2_000);
+
+    pushMessage();
+    await until(2_700);
+    pushMessage();
+    await until(15_000, 500);
+
+    expect({ starts: starts.slice(1), together, shown: screen.shown() }).toEqual({
+      starts: [2_500, 3_200],
+      together: 1,
+      shown: 'v2',
+    });
   });
 });
 
@@ -464,6 +514,97 @@ describe('[#5022] reads slower than what asks for them', () => {
     await until(45_000);
 
     expect(screen.shown()).toBe('v2');
+  });
+});
+
+/**
+ * A read is given up as lost after 30 seconds, and after twice as long each time
+ * that happens again, up to 120. An adopted reply takes it back to 30.
+ */
+describe('[#5022] reads given up as lost, one after another', () => {
+  // `checkedAt` is before the first poll that is not skipped: at 120 and at 180 seconds.
+  it.each([
+    { seconds: 35, expected: [2_500, 32_500], checkedAt: 100_000 },
+    { seconds: 70, expected: [2_500, 32_500, 92_500], checkedAt: 170_000 },
+  ])(
+    '[先に赤] one message shows though every read after the first takes $seconds seconds',
+    async ({ seconds, expected, checkedAt }) => {
+      replyTo = (read) => ({ ms: read === 1 ? 100 : seconds * 1_000 });
+      const screen = mount();
+      await until(2_000);
+
+      pushMessage();
+      await until(checkedAt, 5_000);
+
+      expect({ starts: starts.slice(1), shown: screen.shown() }).toEqual({ starts: expected, shown: 'v1' });
+    },
+  );
+
+  it('[先に赤] with no push, a 5-second poll moves the list though every read takes 35 seconds', async () => {
+    realtime.api.connected = false;
+    realtime.api.status = 'disconnected';
+    sessionRunning = true;
+    // The first read is quick: the poll is a 5-second one only once a running session is listed.
+    replyTo = (read) => ({ ms: read === 1 ? 100 : 35_000 });
+    const screen = mount();
+    await until(2_000);
+
+    // The polls come at 5,100ms and every 5 seconds from there; read 3 ends at 70,100ms.
+    write();
+    await until(74_000, 4_000);
+
+    expect({ starts: starts.slice(1), shown: screen.shown() }).toEqual({ starts: [5_100, 35_100], shown: 'v1' });
+  });
+
+  it('[先に赤] one message is read for again after 30, 60, 120 and 120 seconds while no answer comes', async () => {
+    replyTo = (read) => ({ ms: read === 1 ? 100 : NEVER });
+    mount();
+    await until(2_000);
+
+    pushMessage();
+    await until(340_000, 20_000);
+
+    expect(starts.slice(1)).toEqual([2_500, 32_500, 92_500, 212_500, 332_500]);
+  });
+
+  it('[先に赤] an adopted reply takes the time until a read is lost back to 30 seconds', async () => {
+    // Read 3 overtakes read 2 and is adopted at 67,500ms. Read 4 gets no answer.
+    replyTo = (read) => {
+      if (read === 2 || read === 3) return { ms: 35_000 };
+      return { ms: read === 4 ? NEVER : 100 };
+    };
+    const screen = mount();
+    await until(2_000);
+
+    pushMessage();
+    await until(70_000, 5_000);
+    const shownBeforeTheNext = screen.shown();
+    pushMessage();
+    await until(110_000, 5_000);
+
+    expect({ shownBeforeTheNext, starts: starts.slice(1), shown: screen.shown() }).toEqual({
+      shownBeforeTheNext: 'v1',
+      starts: [2_500, 32_500, 70_500, 100_500],
+      shown: 'v2',
+    });
+  });
+
+  it('[先に赤] a wall clock set back during a read without an answer does not stop the next poll', async () => {
+    replyTo = (read) => ({ ms: read === 2 ? NEVER : 100 });
+    const screen = mount();
+    await until(2_000);
+
+    act(() => {
+      void screen.result.current.refresh();
+    });
+    write();
+    await until(10_000, 1_000);
+    // Only `Date` moves: the timers and `performance.now()` go on as before.
+    vi.setSystemTime(Date.now() - 600_000);
+    // From here time is counted by what is advanced: to 62 seconds, past the poll at 60.
+    await run(52_000, 4_000);
+
+    expect({ reads: starts.length, shown: screen.shown() }).toEqual({ reads: 3, shown: 'v1' });
   });
 });
 
