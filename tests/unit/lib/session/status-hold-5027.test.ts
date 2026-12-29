@@ -157,7 +157,7 @@ import { resetGeometryDelegationState } from '@/lib/tmux/geometry-delegation';
 import { clearLegacyAliasesForTests } from '@/lib/tmux/legacy-session-alias';
 import { resetForeignSessionWarningsForTesting } from '@/lib/tmux/session-ownership';
 import { killSession } from '@/lib/tmux/tmux';
-import { resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
+import { invalidateCache, resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { registerIsolatedAgentHooksDir } from '@tests/helpers/agent-hooks-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
@@ -197,6 +197,8 @@ let fault: Fault | null = null;
 let killFault: Fault | null = null;
 /** `capture-pane` calls since the current request began. */
 let captures = 0;
+/** Reads that went unanswered. A kill that did is not one of them. */
+let faultsHit = 0;
 
 function exit0(stdout: string): Ending {
   return { how: 'exit0', stdout, killed: false };
@@ -206,6 +208,11 @@ function unanswered(shape: Fault): Ending {
   return shape.endsWith('SIGTERM')
     ? { how: 'failed', code: null, signal: 'SIGTERM', killed: true, stderr: '' }
     : { how: 'exit0', stdout: '', killed: true };
+}
+
+function unansweredRead(shape: Fault): Ending {
+  faultsHit += 1;
+  return unanswered(shape);
 }
 
 function fill(format: string): string {
@@ -218,6 +225,7 @@ function fill(format: string): string {
     session_attached: '0',
     window_width: '200',
     window_height: '1000',
+    pane_height: '1000',
   };
   return format.replace(/#\{([a-z_]+)\}/g, (_match, key: string) => values[key] ?? '');
 }
@@ -236,14 +244,16 @@ const ACCEPTED: readonly string[] = [
 rig.respond = (call) => {
   switch (call.subcommand) {
     case 'list-sessions':
-      if (fault?.startsWith('list, ')) return unanswered(fault);
+      if (fault?.startsWith('list, ')) return unansweredRead(fault);
       return exit0(`${fill(call.argv[call.argv.indexOf('-F') + 1] ?? '')}\n`);
     case 'capture-pane': {
-      // The first capture of a request asks whether the agent is alive, the
-      // second one reads its screen.
+      // The first capture of a request asks whether the agent is alive. Its
+      // screen is read from a second one only when the first may not be used
+      // again, as when a key was sent while it was being taken.
       captures += 1;
-      if (captures === 1 && fault?.startsWith('alive, ')) return unanswered(fault);
-      if (captures === 2 && fault?.startsWith('screen, ')) return unanswered(fault);
+      if (captures === 1 && fault?.startsWith('alive, ')) return unansweredRead(fault);
+      if (captures === 1 && fault?.startsWith('screen, ')) invalidateCache(session.name);
+      if (captures === 2 && fault?.startsWith('screen, ')) return unansweredRead(fault);
       return exit0(CONFIRMATION);
     }
     case 'display-message':
@@ -436,6 +446,7 @@ beforeEach(() => {
   fault = null;
   killFault = null;
   captures = 0;
+  faultsHit = 0;
   rig.unknown.length = 0;
 
   db = new Database(':memory:');
@@ -482,6 +493,7 @@ defineTableTest<Observed>({
     await arrange(row.before as Before, row.fault as Fault);
     fault = row.fault as Fault;
     const entry = await readDetail();
+    assume(faultsHit === 1, `${faultsHit} reads went unanswered instead of one`);
     assume(rig.unknown.length === 0, `tmux was asked something the stand-in does not know: ${rig.unknown.join(', ')}`);
     return { state: stateOf(entry), heldSince: heldSinceOf(entry, START), ...leftBehind() };
   },
