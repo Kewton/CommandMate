@@ -264,8 +264,8 @@ export type SendUserMessageResult =
   /**
    * `foreign_session` (Issue #2865) is also a refusal: the tmux session under
    * this worktree's name was created in another directory (another CommandMate
-   * server's session), or this worktree has no row to vouch for it. Nothing was
-   * sent and no poller was started.
+   * server's session), tmux could not be asked where (`unreadable` below), or this
+   * worktree has no row to vouch for it. Nothing was sent and no poller was started.
    */
   /**
    * `code` (Issue #3006) carries a failure's stable code when it has one. Today

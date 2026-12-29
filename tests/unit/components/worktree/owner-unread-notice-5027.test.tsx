@@ -86,4 +86,16 @@ describe('the notice for a Clear refused over the owner of the session (Issue #5
   ])('[対照] names another server, as before, without the mark ($language)', async ({ language, text }) => {
     expect(await noticeFor(language, WITHOUT_FIELD)).toBe(`${text}${LABELS[language].dismiss}`);
   });
+
+  it('[対照] names another server, as before, when the mark is anything but true', async () => {
+    expect(await noticeFor('en', { ...UNREADABLE, unreadable: 'true' })).toBe(
+      'Could not clear: this session is owned by another server.Dismiss'
+    );
+  });
+
+  it('[対照] does not read the mark under another code', async () => {
+    expect(await noticeFor('en', { ...UNREADABLE, code: 'INSTANCE_INPUT_BUSY' })).toBe(
+      'Could not clear: a send is in progress. Wait a moment and try again.Dismiss'
+    );
+  });
 });

@@ -2331,8 +2331,8 @@ nothing was sent (the wait for a reply in `ask` comes after its send, so there t
 - When tmux does not answer the **ownership check** made before a send and the like, the refusal is not a 503 but the same 409 as
   above (with the same `code`, `session_owned_by_other_server`). Its body then carries `unreadable: true`, and `send`,
   `capture --pane`, a stop and the like do not say "another CommandMate server": they say that there was no answer from tmux and it
-  could not be confirmed which server the session belongs to (still exit 99). The refused request sent nothing to that session, read
-  nothing from it and did not stop it. Run the command again a little later. `attach` gives the same reason, and does what it does
+  could not be confirmed which server the session belongs to (still exit 99). What the refused request asked for was
+  not done. Run the command again a little later. `attach` gives the same reason, and does what it does
   above when ownership is not confirmed: the attach is made read-only, and `--live` and the switch from inside tmux are refused.
   When either the CLI or the server is older than this version, the message is still "another CommandMate server"
 

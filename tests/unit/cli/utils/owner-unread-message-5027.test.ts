@@ -45,13 +45,11 @@ const WITHOUT_FIELD: Record<string, unknown> = {
 
 const NOT_CONFIRMED =
   'There was no answer from tmux, so it could not be confirmed which CommandMate server the session ' +
-  '"mcbd-claude-wt1" belongs to. This request was refused: it sent nothing to that session, read nothing from it ' +
-  'and did not stop it. Try again in a moment.';
+  '"mcbd-claude-wt1" belongs to. This request was refused, so what it asked for was not done. Try again in a moment.';
 
 const NOT_CONFIRMED_WITHOUT_NAME =
   'There was no answer from tmux, so it could not be confirmed which CommandMate server the session ' +
-  'belongs to. This request was refused: it sent nothing to that session, read nothing from it ' +
-  'and did not stop it. Try again in a moment.';
+  'belongs to. This request was refused, so what it asked for was not done. Try again in a moment.';
 
 const ANOTHER_SERVER =
   'The tmux session "mcbd-claude-wt1" belongs to another CommandMate server, ' +

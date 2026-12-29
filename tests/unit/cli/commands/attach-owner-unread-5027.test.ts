@@ -171,6 +171,21 @@ describe('attach while the server cannot ask tmux whose session it is (Issue #50
     });
   });
 
+  it('[対照] another server is still named when the mark is anything but true', async () => {
+    const answer = unreadable(SESSION);
+    mockFetchSequence([RESOLVED, NO_ROSTER, { ...answer, data: { ...(answer.data as object), unreadable: 'true' } }]);
+
+    expect(await attach()).toStrictEqual({
+      exit: 0,
+      stderr: [
+        'Warning: tmux session "mcbd-claude-wt1" belongs to another CommandMate server.',
+        'Attaching READ-ONLY, so no key you type reaches it. To work in it, use the server that started it.',
+        ...READ_ONLY_HINTS,
+      ],
+      tmux: [LOOKED_UP, ATTACHED_READ_ONLY],
+    });
+  });
+
   it("[対照] another server's session is still told as one, with where it was started", async () => {
     mockFetchSequence([RESOLVED, NO_ROSTER, FOREIGN]);
 
