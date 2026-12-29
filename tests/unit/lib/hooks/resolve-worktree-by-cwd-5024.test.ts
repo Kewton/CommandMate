@@ -78,7 +78,7 @@ function messageReads(statements: readonly string[]): number {
 }
 
 describe('[#5024] what finding the worktree of a cwd reads', () => {
-  it('[先に赤] a cwd that matches is resolved without reading the messages', () => {
+  it('a cwd that matches is resolved without reading the messages', () => {
     const path = dir('app');
     register('wt-app', path, 1000);
 
@@ -91,7 +91,7 @@ describe('[#5024] what finding the worktree of a cwd reads', () => {
     });
   });
 
-  it('[先に赤] a cwd that matches nothing is refused without reading the messages', () => {
+  it('a cwd that matches nothing is refused without reading the messages', () => {
     register('wt-app', dir('app'), 1000);
     const elsewhere = dir('elsewhere');
 
@@ -104,7 +104,7 @@ describe('[#5024] what finding the worktree of a cwd reads', () => {
     });
   });
 
-  it('[先に赤] a hundred calls in a row prepare a hundred statements', () => {
+  it('a hundred calls in a row prepare a hundred statements', () => {
     const path = dir('app');
     register('wt-app', path, 1000);
 

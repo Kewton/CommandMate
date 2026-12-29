@@ -265,7 +265,7 @@ describe('[#5024] the latest row of each group', () => {
     ).toEqual([{ id: 'wt-1', lastMessagesByCli: { claude: 'in a' } }]);
   });
 
-  it('[先に赤] the latest time per instance is searched for, not read from end to end', () => {
+  it('the latest time per instance is searched for, not read from end to end', () => {
     insertMessage(db, 'wt-1', userRow('m1', 1000, 'hello'));
 
     const statements = preparedBy(db, () => {
@@ -303,7 +303,7 @@ describe('[#5024] the latest row of each group', () => {
     });
   });
 
-  it('[先に赤] the one statement that ranks the messages does not carry their text', () => {
+  it('the one statement that ranks the messages does not carry their text', () => {
     insertMessage(db, 'wt-1', userRow('m1', 1000, 'hello'));
 
     const statements = preparedBy(db, () => {

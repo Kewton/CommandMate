@@ -33,6 +33,7 @@ export {
   getWorktreesByRepository,
   getAllWorktreeIds,
   getAllWorktreePathIds,
+  getWorktreePathsByRecency,
   migrateWorktreeIdPreservingChildren,
   deleteRepositoryWorktrees,
   deleteWorktreesByIds,

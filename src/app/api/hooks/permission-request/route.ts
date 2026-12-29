@@ -207,7 +207,7 @@ export async function POST(request: NextRequest) {
     }
 
     const db = getDbInstance();
-    let worktree: Worktree | null = null;
+    let worktree: Pick<Worktree, 'id' | 'path'> | null = null;
     if (worktreeIdParam !== undefined) {
       worktree = getWorktreeById(db, worktreeIdParam) ?? null;
     } else if (cwd.ok) {

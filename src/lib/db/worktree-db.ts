@@ -38,26 +38,31 @@ function getLastMessagesByCliBatch(
   }
 
   // Single query to get latest user message for each worktree/cli_tool combination
-  // Uses window function to rank messages and filter to only the latest per group
+  // Uses window function to rank messages and filter to only the latest per group.
+  // Issue #5024: the ranking carries rowids only, so that the text of every message
+  // is not read and sorted to keep one per group. Among equal times the first stored
+  // wins, and the outer ORDER BY is the order of the keys in the API response.
   const placeholders = worktreeIds.map(() => '?').join(',');
   const stmt = db.prepare(`
     WITH ranked_messages AS (
       SELECT
         worktree_id,
         cli_tool_id,
-        content,
+        rowid AS message_rowid,
         ROW_NUMBER() OVER (
           PARTITION BY worktree_id, cli_tool_id
-          ORDER BY timestamp DESC
+          ORDER BY timestamp DESC, rowid ASC
         ) as rn
       FROM chat_messages
       WHERE worktree_id IN (${placeholders})
         AND role = 'user'
         ${ACTIVE_FILTER}
     )
-    SELECT worktree_id, cli_tool_id, content
-    FROM ranked_messages
-    WHERE rn = 1
+    SELECT r.worktree_id, r.cli_tool_id, c.content
+    FROM ranked_messages r
+    JOIN chat_messages c ON c.rowid = r.message_rowid
+    WHERE r.rn = 1
+    ORDER BY r.worktree_id ASC, r.cli_tool_id ASC
   `);
 
   const rows = stmt.all(...worktreeIds) as Array<{
@@ -77,6 +82,7 @@ function getLastMessagesByCliBatch(
   // Populate with query results
   for (const row of rows) {
     const existing = result.get(row.worktree_id) || {};
+    // Cut here, not with SQL's SUBSTR: that one counts code points and stops at a NUL.
     existing[row.cli_tool_id as CLIToolType] = row.content.substring(0, 50);
     result.set(row.worktree_id, existing);
   }
@@ -911,6 +917,26 @@ export function getAllWorktreePathIds(
     id: string;
     path: string;
   }>;
+}
+
+/**
+ * Every worktree row's `(id, path)` pair, the most recently updated first.
+ *
+ * For finding the worktree of a hook's `cwd` (Issue #5024), which runs on every
+ * hook and must not pay for the messages {@link getWorktrees} reads. The order
+ * is part of the answer, unlike in {@link getAllWorktreePathIds}: `path` is
+ * unique as text, but two rows can name one directory through a symlink, and
+ * the caller keeps the first of them, which has to be the newer one.
+ *
+ * @param db - Database instance
+ * @returns `{ id, path }` for every worktree row, in the order of {@link getWorktrees}
+ */
+export function getWorktreePathsByRecency(
+  db: Database.Database
+): Array<Pick<Worktree, 'id' | 'path'>> {
+  return db
+    .prepare('SELECT id, path FROM worktrees ORDER BY updated_at DESC NULLS LAST')
+    .all() as Array<Pick<Worktree, 'id' | 'path'>>;
 }
 
 /**
