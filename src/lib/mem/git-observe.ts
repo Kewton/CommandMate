@@ -6,7 +6,7 @@
  */
 
 import { execGitCommandCapture } from '@/lib/git/git-exec';
-import { probeGitCommonDir } from '@/lib/git/git-common-dir';
+import { probeGitCommonDir, type GitCommonDirProbe } from '@/lib/git/git-common-dir';
 
 /** The HEAD of a worktree and the git it belongs to. */
 export interface WorktreeHeadObservation {
@@ -20,11 +20,22 @@ export interface WorktreeHeadObservation {
   known: boolean;
 }
 
-export async function observeWorktreeHead(worktreePath: string): Promise<WorktreeHeadObservation> {
-  const symbolic = await execGitCommandCapture(['symbolic-ref', '--quiet', '--short', 'HEAD'], worktreePath);
-  const head = await execGitCommandCapture(['rev-parse', '--verify', '--quiet', 'HEAD'], worktreePath);
-  const probe = await probeGitCommonDir(worktreePath);
-  const commonDir = probe.kind === 'repository' ? probe.commonDir : null;
+/**
+ * The three reads start together: none needs another's answer, and a caller with a
+ * deadline waits for the slowest rather than for their sum (Issue #5025).
+ *
+ * @param probe - How the common dir is asked. Default: git, every time.
+ */
+export async function observeWorktreeHead(
+  worktreePath: string,
+  probe: (path: string) => Promise<GitCommonDirProbe> = probeGitCommonDir
+): Promise<WorktreeHeadObservation> {
+  const [symbolic, head, answer] = await Promise.all([
+    execGitCommandCapture(['symbolic-ref', '--quiet', '--short', 'HEAD'], worktreePath),
+    execGitCommandCapture(['rev-parse', '--verify', '--quiet', 'HEAD'], worktreePath),
+    probe(worktreePath),
+  ]);
+  const commonDir = answer.kind === 'repository' ? answer.commonDir : null;
   const sha = head.ok && /^[0-9a-f]{40}$/.test(head.stdout) ? head.stdout : null;
   if (symbolic.ok && symbolic.stdout.length > 0) {
     return { branch: symbolic.stdout, detached: false, head: sha, commonDir, known: true };

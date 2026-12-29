@@ -123,13 +123,13 @@ const ROWS: Record<string, RetryRow> = {
   'src/lib/handoff/preview.ts:handoffStartPreview': {
     retries: false,
     recreatedOnce: async () => {
-      await world.add('next', 'issue:#1');
+      await world.add('next', 'branch:feature/gone?deleted');
       previewShows();
       let calls = 0;
       world.fake.handler = () => {
         calls += 1;
         if (calls === 1) recreate();
-        return ISSUE('closed');
+        return { code: 1 }; // git: no such branch
       };
       vi.mocked(briefForRoute).mockClear();
       const outcome = await startPreview();
@@ -141,9 +141,9 @@ const ROWS: Record<string, RetryRow> = {
       expect(writtenB()).toBe(0);
     },
     untouched: async () => {
-      await world.add('next', 'issue:#1');
+      await world.add('next', 'branch:feature/gone?deleted');
       previewShows();
-      world.fake.handler = () => ISSUE('closed');
+      world.fake.handler = () => ({ code: 1 }); // git: no such branch
       const outcome = await startPreview();
       expect((outcome.body as StartPreviewResponse).show).toBe(true);
       expect(closedCount()).toBe(1);

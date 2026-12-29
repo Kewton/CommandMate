@@ -184,12 +184,13 @@ PM の決定（`pm-decision-4227-kill.md`、2026-11-09）：**終了の流れか
   "attended": true,            // §5.1 の popup（そのブランチの決まった値）
   "injectOnStart": true,       // A の機能の切り替え。false なら show:false（§0.0 S-F の注）
   "mode": "on" | "derived",    // off・曖昧・未登録は { ok:true, show:false }
-  "boundary": { "id": "…", "kind": "launch" | "auto_restart" | "reset" | "resume" | "explicit" } | null,
+  // pending の境界が無ければ、所属を聞く前に { ok:true, show:false } だけを返す（attended などの欄は無い）
+  "boundary": { "id": "…", "kind": "launch" | "auto_restart" | "reset" | "resume" | "explicit" },
   "preview": {
     "open": { "count": 7, "unreflected": 1 },                // 1 行目
     "humanQuestions": { "count": 2, "unknownSources": [] },   // 2 行目（unknownSources が空でなければ「不明」を添える）
     "lastUpdatedAt": "2026-11-09T03:12:00Z"                  // 3 行目（null = 記録なし）
-  } }
+  } }                          // preview は、3 行を読めなかった時は null（それでも聞く）
 ```
 
 | 行 | 中身 | 読む所［見立て。読み口はすべて既存の export］ |
@@ -219,8 +220,12 @@ C は情報源 `state`・`relay` の「読めない」行にも順位 1 を使�
 
 - `boundary` は D1 の `getCurrentBoundary(db, worktreeId, instanceId)`（`src/lib/db/session-brief-db.ts:139`）を読むだけ。`state==='pending'` のときだけ返す。その `id` を画面は選択と一緒に送る（§3.2 の `briefBoundary`）
 - **3 行を読んだ後に境界と対象を読み直す**（G-PR6、§11.22 #3）：3 行の読み（C の build、`derived` では A の list も）は await をまたぐので、その間に境界が開く・使われる・置き換わることがある。読み終えたら対象（mode・popup・`injectOnStart`）を解決し直し、その解決と同じ同期の区間（`withMemTarget` の callback の中。境界を読んだ後に await しない）で境界（id・`pending`）を読み直し、変わっていれば A の 3 行をどの id でも返さず 409 `boundary_changed` を返す（画面は取得の失敗として送らず、下書きを残して「もう一度」で読み直す）。境界が無くなった（使われた）だけなら有効な `show:false`。**preview の中で作り直さない**：C の build（要求の寿命の pin を作る呼び手）は 1 回だけで、繰り返しの中に置かない（#4224 の R5、`brief-call-chain-forms-4224`・`brief-retry-paths-4223` の表）
-- `briefForRoute` は `on` で B の条件を評価する（読みのときの評価、D8・B §3.2）。preview が条件の close を起こしうることは list と同じで、新しい書き込みではない［事実：C の route のコメント `src/app/api/worktrees/[id]/mem/brief/route.ts:1-7`］
-- preview の取得は 2 秒で打ち切る（D1 の provider の打ち切り `BRIEF_PROVIDER_TIMEOUT_MS` と同じ値）。取れなければ 3 行の代わりに「preview を取れませんでした」と出し、選択はそのまま出す
+- `briefForRoute` は `on` で B の条件を評価する（読みのときの評価、D8・B §3.2）。preview が条件の close を起こしうることは list と同じで、新しい書き込みではない［事実：C の route のコメント `src/app/api/worktrees/[id]/mem/brief/route.ts:1-7`］。ただし preview は外（GitHub と、origin への `ls-remote`）に聞かない（#5025）：外に聞かないと分からない条件の項目は開いている物に数えるので、済んだ物を含んで件数が多めに出うる（人の決定 12-29）。手元で分かる条件（期限・手元のブランチなど）は今までどおり評価する。評価の配分は、3 行に使える残りが 400 ms 未満なら評価しない・評価は最大 700 ms・情報源に 300 ms を残す。評価しなかった時も件数は多めに出うる
+- **git の共通 dir は覚えつきの読みで聞く**（#5025）：preview は 1 回の要求で所属を 3 回（`on`）か 4 回（`derived`）確かめ、そのたびに登録した全部の root を見る。前に聞いた答えは、それを決めるファイル（`.git`・`HEAD`・`config` など）が前と同じ間だけ使い、違えば git に聞き直す（`src/lib/git/git-common-dir.ts` の `probeGitCommonDirRemembered`）。覚えるのは、git の答えが、そのファイルの指す共通 dir と同じ時だけ（壊れた中の `.git` を越えて外側のリポジトリを答えた時は、毎回 git に聞く）。ファイルの読みは同期なので、遅い・答えない置き場に在る root では、下の締め切りの時計も止まる。効くのは preview だけで、ほかの呼び手（送信の brief・ロールの起動・mem の route）は毎回 git に聞く。`on` の preview が条件の成り立った項目を閉じる時の所属も、この読みから来る
+- **締め切りは画面とサーバーの 2 つ**（#5025）：画面は 2 秒で取得を打ち切る（D1 の provider の打ち切り `BRIEF_PROVIDER_TIMEOUT_MS` と同じ値）。サーバーはそれより短い 1,500 ms の締め切りを全体に 1 つ持ち、画面が諦める前に答える。最後の所属と境界の読み直しに 400 ms を残し、その前の所属と 3 行は残りの内で読む。サーバーの締め切りに間に合わない時の答えは 2 通りで、どちらも `show:false` にはしない（画面が「聞かずに送ってよい」と読むため）：
+  - 所属（最初か最後）が間に合わない → 503 `preview_timeout`。画面は送らず、下書きを残す（§3.2）。サーバーは段（`first`・`final`）と経過 ms だけを 1 行記録する（path・ID・本文は書かない）
+  - 3 行が間に合わない → `show:true`・`preview:null`。画面は 3 行の代わりに「preview を取れませんでした」と出し、選択はそのまま出す。`on` で mem の情報源が読めない時も、理由によらず同じ（読めない印の行を項目に数えない）
+  - **例外（前の版から同じ）**：git の 1 回は 1 秒で切れる。それで最初の所属が曖昧になった時は、サーバーの締め切りの前に「決められない」と決まるので、今も `show:false` を返し、画面は聞かずに送る
 
 ### 3.2 選択と送信（S-B、D2 のマージ後）
 
@@ -232,7 +237,7 @@ C は情報源 `state`・`relay` の「読めない」行にも順位 1 を使�
 | ダイアログを閉じる | 送らない（本文・画像の下書きは入力欄に残す） | 触らない |
 
 - 出す条件：画面の送信で、`attended=true`・mode `on` か `derived`・**`injectOnStart=true`**・`boundary` がある・本文が slash コマンドでない（D1 §4.1：slash は付けない・取らない）。どれかが欠ければ出さずに今どおり `auto` で送る（`injectOnStart=false` は D1 が `skipped(disabled)` にするので、選ばせても意味が無い）
-- **送る前に preview を新しく読んで待つ**（G-PR6、§11.22 #3）：作曲欄は slash でない通常の本文を送る直前に、その送信の対象（worktree・instance）と送信の試行を固定して preview を読み、答えを待つ（上限 2 秒。focus の 10 秒の抑制はこの読みに使わない）。手元のキャッシュは送るかどうかの根拠にしない。答えが `show:true` なら必ず選択を出し、その間は楽観送信・API の送信・下書きの消去をしない。mode の判定は画面に持たない（on・derived は同じ経路、サーバーの `show` だけが決める）。答えが `show:false`（`popup=0` の `attended:false` を含む）なら今どおり `auto` で送る。**読めない・2 秒を超えた・答えが無い（非 200）ときは送らない**：下書き（本文・画像）を残し、理由と「もう一度」を出す（利用者の選択を黙って飛ばさない）。`show:true` で 3 行だけ読めないときは今どおり選択を出す。読みの待ちの間の 2 回目の Enter・ボタンは同じ下書きの重ね押しとして送らない（待ち行列に積まない）。読みの間に対象が変わった・作曲欄が無くなった・下書き（本文、または画像の削除・差し替え・追加）が変わったら、その試行は捨てる（何も送らない）。読みの間に plan review が始まったら、待つ前と同じく送らずに下書きを残す（#3999 の注意）
+- **送る前に preview を新しく読んで待つ**（G-PR6、§11.22 #3）：作曲欄は slash でない通常の本文を送る直前に、その送信の対象（worktree・instance）と送信の試行を固定して preview を読み、答えを待つ（画面の上限 2 秒。サーバーは 1,500 ms の締め切りで先に答える、§3.1。focus の 10 秒の抑制はこの読みに使わない）。手元のキャッシュは送るかどうかの根拠にしない。答えが `show:true` なら必ず選択を出し、その間は楽観送信・API の送信・下書きの消去をしない。mode の判定は画面に持たない（on・derived は同じ経路、サーバーの `show` だけが決める）。答えが `show:false`（`popup=0` の `attended:false` を含む）なら今どおり `auto` で送る。**読めない・2 秒を超えた・答えが無い（非 200。503 `preview_timeout` を含む）ときは送らない**：下書き（本文・画像）を残し、理由と「もう一度」を出す（利用者の選択を黙って飛ばさない）。`show:true` で 3 行だけ読めないときは今どおり選択を出す。読みの待ちの間の 2 回目の Enter・ボタンは同じ下書きの重ね押しとして送らない（待ち行列に積まない）。読みの間に対象が変わった・作曲欄が無くなった・下書き（本文、または画像の削除・差し替え・追加）が変わったら、その試行は捨てる（何も送らない）。読みの間に plan review が始まったら、待つ前と同じく送らずに下書きを残す（#3999 の注意）
 - **既知の制約（G-PR6、codex P2-4）**：失敗した送信の再送（再送のボタン・通信が戻ったときの自動の再送、`usePendingMessages`）はこの門を通らず、前と同じく `auto` で送る。受入（段 10：画面の通常の送信）の外。直すなら再送も同じ門（送る前の読みと選択）を通す（#4289 で追跡）
 - 背景の読み（focus・送信の後）・送る前の読み・409 の後の読みは **1 つの取得世代の規則** に従う：読みごとに番号を取り、採用済みより新しく、作曲欄が残っていて対象が同じときだけキャッシュに採る（409 の後の新しい境界を、遅れて届いた古い背景の読みが上書きしない）
 - **選択は「見せた境界」に結ぶ**（`briefBoundary`）。照合は **2 回** 行う（第 3 版、再確認 P2）：route の入口（早く断るため。省いてもよい）と、**送信の直前の排他の区間**（D1 の `claim()` の `claimInStretch`、入力の排他 `withInstanceInputLock` の中で本文を打つ直前の同期の区間）。正は後者で、前者を通っても provider の作成・入力の排他の待ちの間の変化は後者で止まる。
