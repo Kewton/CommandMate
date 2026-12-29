@@ -318,7 +318,7 @@ describe('the startup passes do not read "no answer" as "no sessions" (Issue #50
   );
 
   it.each(cases)(
-    '[先に赤] $pass leaves an error and moves nothing ($fault)',
+    '$pass leaves an error and moves nothing ($fault)',
     async ({ pass, fault }) => {
       setActiveSessionNamespace(NAMESPACE);
       registerLegacyAlias(NEW_NAME, LEGACY_NAME);
@@ -362,7 +362,7 @@ describe('an operation is refused while the owner cannot be asked (Issue #5027)'
   );
 
   it.each(cases)(
-    '[先に赤] $operation is 409 and does nothing ($fault)',
+    '$operation is 409 and does nothing ($fault)',
     async ({ operation, fault }) => {
       await expectRefused(operation, fault);
     },
@@ -372,7 +372,7 @@ describe('an operation is refused while the owner cannot be asked (Issue #5027)'
 
 describe('a send to a claude whose screen cannot be read (Issue #5027)', () => {
   it.each(TIMEOUTS)(
-    '[先に赤] is not sent, and leaves the session alone (%s)',
+    'is not sent, and leaves the session alone (%s)',
     async (fault) => {
       claudeIsRunning();
       rig.fault = fault;

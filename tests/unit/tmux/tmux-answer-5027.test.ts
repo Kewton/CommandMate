@@ -176,7 +176,7 @@ afterEach(() => {
 describe('whose session it is, by the columns tmux filled in (Issue #5027)', () => {
   const UNREADABLE = { verdict: 'foreign', sessionPath: null, unreadable: true };
 
-  it('[先に赤] keeps a tab and a trailing space of the path, so the session is this worktree\'s', async () => {
+  it('keeps a tab and a trailing space of the path, so the session is this worktree\'s', async () => {
     const oddPath = '/nonexistent-5027/this\tserver/wt-5027 ';
     rig.respond = sessionWith({ ...COLUMNS, session_path: oddPath });
     expect(await checkSessionOwnership(SESSION_NAME, oddPath)).toStrictEqual({
@@ -185,17 +185,17 @@ describe('whose session it is, by the columns tmux filled in (Issue #5027)', () 
     });
   });
 
-  it('[先に赤] a path without a session ID is an answer that cannot be read', async () => {
+  it('a path without a session ID is an answer that cannot be read', async () => {
     rig.respond = sessionWith({ ...COLUMNS, session_id: '' });
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual(UNREADABLE);
   });
 
-  it('[先に赤] an empty server pid is an answer that cannot be read', async () => {
+  it('an empty server pid is an answer that cannot be read', async () => {
     rig.respond = sessionWith({ ...COLUMNS, pid: '' });
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual(UNREADABLE);
   });
 
-  it('[先に赤] a session ID that is not $ and digits is an answer that cannot be read', async () => {
+  it('a session ID that is not $ and digits is an answer that cannot be read', async () => {
     rig.respond = sessionWith({ ...COLUMNS, session_id: 'one' });
     expect(await checkSessionOwnership(SESSION_NAME, WORKTREE_PATH)).toStrictEqual(UNREADABLE);
   });
@@ -218,7 +218,7 @@ describe('whose session it is, by the columns tmux filled in (Issue #5027)', () 
 });
 
 describe('output that arrived before the child was ended is not an answer (Issue #5027)', () => {
-  it('[先に赤] one good line of the session list is not the list', async () => {
+  it('one good line of the session list is not the list', async () => {
     rig.respond = (call) =>
       call.subcommand === 'list-sessions'
         ? brokenOff(`${fill(call.argv[call.argv.indexOf('-F') + 1] ?? '', COLUMNS)}\n`)
@@ -230,7 +230,7 @@ describe('output that arrived before the child was ended is not an answer (Issue
     expect(outcome).toBe('threw');
   });
 
-  it('[先に赤] one good line about the owner is not the owner', async () => {
+  it('one good line about the owner is not the owner', async () => {
     const session = sessionWith(COLUMNS);
     rig.respond = (call) =>
       call.subcommand === 'display-message'
@@ -243,7 +243,7 @@ describe('output that arrived before the child was ended is not an answer (Issue
     });
   });
 
-  it('[先に赤] a screen cut off where it looks like a shell prompt does not end the session', async () => {
+  it('a screen cut off where it looks like a shell prompt does not end the session', async () => {
     expect(await startOver(brokenOff('some output\nme@host wt % '))).toStrictEqual({
       outcome: 'threw',
       kills: 0,
