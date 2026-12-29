@@ -38,6 +38,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   sendSpecialKey: vi.fn(),
   sendSpecialKeys: vi.fn(),
   getSessionWorkingDirectory: vi.fn(),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
 }));
 
@@ -55,7 +60,7 @@ vi.mock('util', async (importOriginal) => {
 });
 
 import { CodexTool } from '@/lib/cli-tools/codex';
-import { capturePane, hasSession, sendKeys, sendSpecialKey } from '@/lib/tmux/tmux';
+import { capturePane, getSessionWorkingDirectory, hasSession, sendKeys, sendSpecialKey } from '@/lib/tmux/tmux';
 import { CODEX_HOOK_TRUST_ENV_VAR } from '@/lib/hooks/sources/codex/hooks-config';
 import {
   CODEX_HOOKS_DETAIL_PANE,

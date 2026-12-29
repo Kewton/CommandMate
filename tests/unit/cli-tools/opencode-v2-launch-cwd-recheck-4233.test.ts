@@ -48,6 +48,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   killSession: vi.fn(async () => true),
   exactTarget: (name: string) => `=${name}:`,
   getSessionWorkingDirectory: vi.fn(async () => state.paneCwd),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
 }));
 vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
@@ -103,6 +108,7 @@ import {
 } from '@/lib/session/role-launch';
 import { invalidateInstanceInput, resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
 import { RoleLaunchRefusedError } from '@/lib/agent-roles/launch-errors';
+import { getSessionWorkingDirectory, hasSession } from '@/lib/tmux/tmux';
 
 let worktree: string;
 let elsewhere: string;

@@ -55,6 +55,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   capturePane: vi.fn(),
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/tmp/wt'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
 }));
 vi.mock('@/lib/cli-tools/validation', () => ({ validateSessionName: vi.fn() }));
 vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
@@ -70,7 +75,7 @@ import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
 import { MESSAGES_INVALIDATED_EVENT_TYPE } from '@/lib/realtime/types';
 import { CodexTool } from '@/lib/cli-tools/codex';
 import { VibeLocalTool } from '@/lib/cli-tools/vibe-local';
-import { hasSession, createSession, sendKeys, capturePane } from '@/lib/tmux/tmux';
+import { hasSession, getSessionWorkingDirectory, createSession, sendKeys, capturePane } from '@/lib/tmux/tmux';
 import { LIVENESS_CONFIRM_DELAY_MS } from '@/config/cli-tool-timing-config';
 import type { Worktree } from '@/types/models';
 

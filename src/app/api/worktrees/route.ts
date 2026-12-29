@@ -21,6 +21,7 @@ export const dynamic = 'force-dynamic';
 import { getDbInstance } from '@/lib/db/db-instance';
 import { getWorktrees, getRepositories, getMessages, markPendingPromptsAsAnswered, getAgentInstances } from '@/lib/db';
 import { listSessions } from '@/lib/tmux/tmux';
+import { isTmuxUnansweredError } from '@/lib/tmux/tmux-answer';
 import { createCachedOwnershipMatcher, ownedSessionNameSet } from '@/lib/cli-tools/session-ownership';
 import {
   createStatusDetectionMetrics,
@@ -184,7 +185,15 @@ async function readWorktreesList({
         worktrees.map((worktree) => [worktree.id, startWorktreeWaitingObservations(worktree.id)])
       );
       // Issue #405: Batch query all tmux sessions once (N+1 elimination)
-      const tmuxSessions = await listSessions();
+      // Issue #5027: with no answer the list is still served, as with no session.
+      // Only for that: any other failure is this read's failure.
+      let tmuxSessions: Awaited<ReturnType<typeof listSessions>> = [];
+      try {
+        tmuxSessions = await listSessions();
+      } catch (error: unknown) {
+        if (!isTmuxUnansweredError(error)) throw error;
+        logger.warn('list:sessions-unanswered', { error: error.message });
+      }
       listSessionsMs = performance.now() - statusStartedAt;
       tmuxSessionCount = tmuxSessions.length;
       // Issue #2865: a session counts as this worktree's only when it was created

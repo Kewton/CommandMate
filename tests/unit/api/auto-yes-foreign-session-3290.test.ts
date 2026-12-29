@@ -40,6 +40,11 @@ vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
     ...actual,
     hasSession: (...args: [string]) => hasSession(...args),
     getSessionWorkingDirectory: (...args: [string]) => getSessionWorkingDirectory(...args),
+    // Issue #5027: the ownership check's one read, answered by the two fakes above.
+    readSessionIdentity: async (name: string) =>
+      (await hasSession(name))
+        ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+        : { state: 'absent' },
   };
 });
 

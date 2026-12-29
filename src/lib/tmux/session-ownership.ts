@@ -21,7 +21,7 @@
 import fs from 'fs';
 import path from 'path';
 import { createLogger } from '@/lib/logger';
-import { hasSession, getSessionWorkingDirectory } from './tmux';
+import { readSessionIdentity } from './tmux';
 
 const logger = createLogger('session-ownership');
 
@@ -31,6 +31,11 @@ export interface SessionOwnership {
   verdict: SessionOwnershipVerdict;
   /** tmux が返した #{session_path}。absent と取得失敗では null */
   sessionPath: string | null;
+  /**
+   * Present only when tmux could not be read (Issue #5027): the session is held
+   * to be foreign because nothing is known about it, not because it is.
+   */
+  unreadable?: true;
 }
 
 export const FOREIGN_SESSION_ERROR_CODE = 'session_owned_by_other_server';
@@ -123,14 +128,21 @@ export function resetForeignSessionWarningsForTesting(): void {
 
 /**
  * Decide whether `sessionName` is absent, owned by the worktree at
- * `worktreePath`, or foreign. A session that exists but whose
- * `#{session_path}` cannot be read is treated as foreign (fail safe).
+ * `worktreePath`, or foreign. A session that exists but reports no
+ * `#{session_path}`, or that tmux could not be asked about, is treated as
+ * foreign (fail safe): "absent" would let the caller start a second one.
  */
 export async function checkSessionOwnership(sessionName: string, worktreePath: string): Promise<SessionOwnership> {
-  if (!(await hasSession(sessionName))) {
+  const identity = await readSessionIdentity(sessionName);
+  if (identity.state === 'absent') {
     return { verdict: 'absent', sessionPath: null };
   }
-  const sessionPath = await getSessionWorkingDirectory(sessionName);
+  if (identity.state === 'unreadable') {
+    // Not reportForeignSession: it warns once per name, and this is no finding.
+    logger.debug('session:ownership-unreadable', { sessionName });
+    return { verdict: 'foreign', sessionPath: null, unreadable: true };
+  }
+  const sessionPath = identity.path;
   if (sessionPath !== null && isSessionPathOwnedBy(sessionPath, worktreePath)) {
     return { verdict: 'owned', sessionPath };
   }
