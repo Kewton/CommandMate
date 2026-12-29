@@ -18,6 +18,11 @@ registerIsolatedAgentHooksDir('claude-session-own-home-3312');
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: vi.fn(),
   getSessionWorkingDirectory: vi.fn(),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   createSession: vi.fn(),
   sendKeys: vi.fn(),
   capturePane: vi.fn(),
@@ -43,7 +48,7 @@ vi.mock('child_process', () => ({
 }));
 
 import { startClaudeSession } from '@/lib/session/claude-session';
-import { createSession, hasSession, sendKeys } from '@/lib/tmux/tmux';
+import { createSession, getSessionWorkingDirectory, hasSession, sendKeys } from '@/lib/tmux/tmux';
 
 const OPTIONS = { worktreeId: 'wt-3312', worktreePath: '/nonexistent-3312/repos/wt-3312' };
 const MANAGED = ['CM_UAT_ISOLATION', 'CM_UAT_DEDICATED_USER'] as const;

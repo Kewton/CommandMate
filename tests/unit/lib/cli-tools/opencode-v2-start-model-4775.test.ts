@@ -328,6 +328,10 @@ function installWorld(target: typeof world): void {
   target.display = (s, format) =>
     format.replace(/#\{(\w+)\}/g, (_m, key: string) => {
       const sim = s === null ? undefined : panes.get(s);
+      if (key === 'pid') return '4242';
+      // A name with no session: tmux leaves its columns empty (Issue #5027).
+      if (format.includes('#{session_id}') && (s === null || !target.panes.has(s))) return '';
+      if (key === 'session_id') return '$1';
       if (key === 'session_path' || key === 'pane_current_path') return h.wt;
       if (key === 'pane_current_command') return sim?.live ? 'node' : 'zsh';
       if (key === 'pane_pid') return '4242';

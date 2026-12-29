@@ -12,6 +12,7 @@
  */
 
 import { capturePane } from '../tmux/tmux';
+import { classifyTmuxAnswer } from '../tmux/tmux-answer';
 import { judgeToolLiveness } from '../detection/tool-liveness';
 import { resolveLivenessSpec } from './liveness-spec';
 import type { ToolLivenessSpec, ToolLivenessVerdict } from '../../types/cli-tool-contracts';
@@ -25,6 +26,12 @@ import type { CLIToolType } from './types';
  * tool added by this Issue calls alive — see
  * {@link ToolLivenessSpec.unreadableIsExited} for why the two answers differ.
  *
+ * Issue #5027: an "exited" that rests on no screen at all carries `unreadable`,
+ * so that claude's start does not end a session it only failed to read. Two
+ * frames are that: a capture that failed for any reason but the session being
+ * gone, and `''`, which is what a timed-out capture leaves. A blank pane is not
+ * one of them: tmux prints a newline for each of its rows.
+ *
  * @param sessionName - tmux session name
  * @param spec - The tool's liveness declaration
  * @returns Whether the tool is there, and — when it is not — why not
@@ -34,21 +41,25 @@ export async function probeSessionLiveness(
   spec: ToolLivenessSpec
 ): Promise<ToolLivenessVerdict> {
   let output: unknown;
+  let sessionIsGone = false;
   try {
     output = await capturePane(sessionName, { startLine: -spec.probeCaptureLines });
-  } catch {
+  } catch (error: unknown) {
     output = undefined;
+    sessionIsGone = classifyTmuxAnswer({ ok: false, error }) === 'absent';
   }
   // `unknown` and re-checked rather than trusting the declared `Promise<string>`:
   // this function's contract is that it never throws, and a transport that hands
   // back a non-string (a stub, a JavaScript caller) must reach the spec's
   // unreadable branch rather than a TypeError inside `stripAnsi`.
   if (typeof output !== 'string') {
-    return spec.unreadableIsExited
+    if (!spec.unreadableIsExited) return { alive: true };
+    return sessionIsGone
       ? { alive: false, reason: 'capture error' }
-      : { alive: true };
+      : { alive: false, reason: 'capture error', unreadable: true };
   }
-  return judgeToolLiveness(output, spec);
+  const verdict = judgeToolLiveness(output, spec);
+  return output === '' && !verdict.alive ? { ...verdict, unreadable: true } : verdict;
 }
 
 /**

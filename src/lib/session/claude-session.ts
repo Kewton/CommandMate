@@ -711,6 +711,8 @@ function findSessionErrorPattern(cleanOutput: string): string | null {
 export interface HealthCheckResult {
   healthy: boolean;
   reason?: string;
+  /** Unhealthy only because the screen could not be read (Issue #5027). */
+  unreadable?: true;
 }
 
 /**
@@ -741,7 +743,9 @@ export interface HealthCheckResult {
  */
 export async function isSessionHealthy(sessionName: string): Promise<HealthCheckResult> {
   const verdict = await probeSessionLiveness(sessionName, CLAUDE_LIVENESS_SPEC);
-  return verdict.alive ? { healthy: true } : { healthy: false, reason: verdict.reason };
+  if (verdict.alive) return { healthy: true };
+  const { reason } = verdict;
+  return verdict.unreadable ? { healthy: false, reason, unreadable: true } : { healthy: false, reason };
 }
 
 /**
@@ -751,9 +755,18 @@ export async function isSessionHealthy(sessionName: string): Promise<HealthCheck
  *
  * @param sessionName - tmux session name
  * @returns true if session is healthy and can be reused, false if it was killed
+ * @throws {Error} When the screen could not be read (Issue #5027): Claude may be
+ *   working behind it, so the session is neither killed nor used
  */
 async function ensureHealthySession(sessionName: string): Promise<boolean> {
   const result = await isSessionHealthy(sessionName);
+  if (result.unreadable) {
+    logger.warn('claude-session-unreadable', { sessionName, reason: result.reason });
+    throw new Error(
+      `The screen of session '${sessionName}' could not be read, so it is not known whether Claude Code is ` +
+        'running there. The session was left as it is and nothing was sent. Try again.'
+    );
+  }
   if (!result.healthy) {
     logger.warn('claude-session-unhealthy');
     await killSession(sessionName);

@@ -17,6 +17,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   capturePane: vi.fn().mockResolvedValue(''),
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/tmp/wt'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
 }));
 
 vi.mock('@/lib/session/agent-session-lifecycle', () => ({
@@ -40,7 +45,7 @@ vi.mock('util', async (importOriginal) => {
 });
 
 import { VibeLocalTool } from '@/lib/cli-tools/vibe-local';
-import { hasSession, sendKeys } from '@/lib/tmux/tmux';
+import { getSessionWorkingDirectory, hasSession, sendKeys } from '@/lib/tmux/tmux';
 import { probeSessionLiveness } from '@/lib/cli-tools/session-liveness';
 
 async function startWithFakeTimers(tool: VibeLocalTool): Promise<void> {

@@ -27,6 +27,7 @@ import { isValidWorktreeId } from '@/lib/security/path-validator';
 import { validateSelectedAgentsInput } from '@/lib/selected-agents-validator';
 import { validateAgentInstancesInput } from '@/lib/agent-instances-validator';
 import { listSessions } from '@/lib/tmux/tmux';
+import { isTmuxUnansweredError } from '@/lib/tmux/tmux-answer';
 import { checkSessionOwnership, ownedSessionNameSet } from '@/lib/cli-tools/session-ownership';
 import { detectWorktreeSessionStatus } from '@/lib/session/worktree-status-helper';
 import { startWorktreeWaitingObservations } from '@/lib/session/waiting-episode-binding';
@@ -89,7 +90,14 @@ export async function GET(
     // Issue #3798: the waiting episodes' starts are fixed before the list, so a
     // session that starts after it keeps the wait it opened.
     const observationStarts = startWorktreeWaitingObservations(id);
-    const sessionStatusPromise = listSessions().then((tmuxSessions) => {
+    // Issue #5027: with no answer the worktree is still served, as with no session.
+    // Caught before the detection, so a failure of that is not taken for this one.
+    const tmuxSessionsPromise = listSessions().catch((error: unknown) => {
+      if (!isTmuxUnansweredError(error)) throw error;
+      logger.warn('get-worktree:sessions-unanswered', { worktreeId: id, error: error.message });
+      return [];
+    });
+    const sessionStatusPromise = tmuxSessionsPromise.then((tmuxSessions) => {
       // Issue #2865: only sessions created in this worktree's directory count.
       const sessionNameSet = ownedSessionNameSet(tmuxSessions, worktree.path);
       return detectWorktreeSessionStatus(

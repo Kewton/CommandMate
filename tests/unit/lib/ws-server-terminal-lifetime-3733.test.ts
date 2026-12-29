@@ -27,6 +27,11 @@ const mockGetSessionWorkingDirectory = vi.fn();
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: (...args: unknown[]) => mockHasSession(...args),
   getSessionWorkingDirectory: (...args: unknown[]) => mockGetSessionWorkingDirectory(...args),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await mockHasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await mockGetSessionWorkingDirectory(name) }
+      : { state: 'absent' },
 }));
 vi.mock('@/lib/db/db-instance', () => ({
   getDbInstance: vi.fn(() => ({})),

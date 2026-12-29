@@ -51,6 +51,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   }),
   exactTarget: (name: string) => `=${name}:`,
   getSessionWorkingDirectory: vi.fn(async () => '/wt'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
 }));
 
@@ -123,7 +128,7 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-import { capturePane, hasSession } from '@/lib/tmux/tmux';
+import { capturePane, getSessionWorkingDirectory, hasSession } from '@/lib/tmux/tmux';
 import {
   OpenCodeV2Tool,
   parseOpencodeV2Version,
