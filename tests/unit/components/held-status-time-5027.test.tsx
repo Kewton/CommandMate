@@ -11,6 +11,11 @@
  * dictionaries. The time is built from local parts, so the time zone does not
  * matter.
  *
+ * jsdom has no layout. The width of the PC header is made up here, because the
+ * product measures it. The 110px of the session tile and the 17rem of the sidebar
+ * row are conditions in CSS: all that can be read here is which classes are
+ * there, and the evidence for what is on the screen is measured in a browser.
+ *
  * Rows marked `[先に赤]` failed before the product was changed; `[対照]` rows
  * held before it and have to go on holding.
  *
@@ -145,6 +150,7 @@ import { BranchListItem } from '@/components/sidebar/BranchListItem';
 import { TerminalSplitPane } from '@/components/worktree/TerminalSplitPane';
 import { WorktreeDetailRefactored } from '@/components/worktree/WorktreeDetailRefactored';
 import { DesktopHeader, deriveWorktreeStatus } from '@/components/worktree/WorktreeDetailSubComponents';
+import { PC_DISPLAY_SIZE_ATTRIBUTE, PcDisplaySizeProvider } from '@/contexts/PcDisplaySizeContext';
 import { SidebarProvider, SIDEBAR_VIEW_MODE_STORAGE_KEY } from '@/contexts/SidebarContext';
 import { WorktreeSelectionProvider } from '@/contexts/WorktreeSelectionContext';
 import type { AgentInstance } from '@/lib/cli-tools/types';
@@ -163,6 +169,7 @@ const CONFIRMED_LATER = new Date(2026, 11, 29, 10, 22, 44).getTime();
 
 const CLAUDE: AgentInstance = { id: 'claude', cliTool: 'claude', alias: 'Claude', order: 0 };
 const CODEX: AgentInstance = { id: 'codex', cliTool: 'codex', alias: 'Codex', order: 1 };
+const CLAUDE_2: AgentInstance = { id: 'claude-2', cliTool: 'claude', alias: 'Claude 2', order: 1 };
 
 /** A running agent; with a time, its status is held from then. */
 function entry(heldSince: number | null): Record<string, unknown> {
@@ -199,6 +206,22 @@ function worktree(claudeHeld: number | null, codexHeld?: number): Worktree {
     isSessionRunning: true,
     isWaitingForResponse: false,
     isProcessing: true,
+  };
+  return payload as unknown as Worktree;
+}
+
+/** The same branch, with these agents and what is said of each tool and of each agent. */
+function worktreeOf(
+  agents: AgentInstance[],
+  byCli: Record<string, unknown>,
+  byInstance: Record<string, unknown>
+): Worktree {
+  const payload = {
+    ...worktree(null),
+    selectedAgents: [...new Set(agents.map((agent) => agent.cliTool))],
+    agentInstances: agents,
+    sessionStatusByCli: byCli,
+    sessionStatusByInstance: byInstance,
   };
   return payload as unknown as Worktree;
 }
@@ -257,6 +280,40 @@ function renderDetail(payload: Worktree, isMobile: boolean): void {
   );
 }
 
+/** jsdom has it on `Element`, so this is normally undefined. */
+const OWN_RECT = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'getBoundingClientRect');
+
+function restoreRect(): void {
+  if (OWN_RECT) Object.defineProperty(HTMLElement.prototype, 'getBoundingClientRect', OWN_RECT);
+  else Reflect.deleteProperty(HTMLElement.prototype, 'getBoundingClientRect');
+}
+
+/** The PC header, `width` px wide until the end of the test. */
+function drawHeader(payload: Worktree, width: number): void {
+  Object.defineProperty(HTMLElement.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    value(this: HTMLElement) {
+      if (this.getAttribute('data-testid') !== 'desktop-header') return Element.prototype.getBoundingClientRect.call(this);
+      return { width, height: 44, top: 0, left: 0, right: width, bottom: 44, x: 0, y: 0, toJSON: () => ({}) };
+    },
+  });
+  render(
+    <PcDisplaySizeProvider>
+      <DesktopHeader
+        worktreeName={BRANCH}
+        repositoryName="HeldRepo"
+        onInfoClick={vi.fn()}
+        status={deriveWorktreeStatus(payload, false, 'claude')}
+        sessionStatusByCli={payload.sessionStatusByCli}
+        sessionStatusByInstance={payload.sessionStatusByInstance}
+        instances={[CLAUDE]}
+        activeInstanceId="claude"
+        onActiveInstanceChange={vi.fn()}
+      />
+    </PcDisplaySizeProvider>
+  );
+}
+
 interface Place {
   place: string;
   draw: (payload: Worktree) => void;
@@ -264,7 +321,7 @@ interface Place {
   find: () => HTMLElement | null;
   /** What is written in it whatever the status is. */
   names: string;
-  /** Whether the time is to be seen, or is for a screen reader only. */
+  /** Whether the time is to be seen, or is only in a label or a tooltip. */
   time: 'seen' | 'spoken';
 }
 
@@ -276,6 +333,25 @@ const BRANCH_ROW: Place = {
   find: () => byTestId('branch-list-row'),
   names: BRANCH,
   time: 'seen',
+};
+
+const PC_HEADER: Place = {
+  place: 'the current session in the PC header',
+  draw: (payload) => drawHeader(payload, 860),
+  find: () => byTestId('desktop-agent-status-claude'),
+  names: 'Claude',
+  time: 'seen',
+};
+
+const SPLIT_BAR: Place = {
+  place: 'the title bar of a PC split',
+  draw: (payload) => renderDetail(payload, false),
+  find: () =>
+    byTestId('cli-selector-0')?.closest<HTMLElement>(
+      '[data-testid="split-bar-session-0"], [data-testid="split-header-0"]'
+    ) ?? null,
+  names: 'Claude',
+  time: 'spoken',
 };
 
 const PLACES: readonly Place[] = [
@@ -297,37 +373,8 @@ const PLACES: readonly Place[] = [
     names: BRANCH,
     time: 'seen',
   },
-  {
-    place: 'the current session in the PC header',
-    draw: (payload) => {
-      render(
-        <DesktopHeader
-          worktreeName={BRANCH}
-          repositoryName="HeldRepo"
-          onInfoClick={vi.fn()}
-          status={deriveWorktreeStatus(payload, false, 'claude')}
-          sessionStatusByCli={payload.sessionStatusByCli}
-          sessionStatusByInstance={payload.sessionStatusByInstance}
-          instances={[CLAUDE]}
-          activeInstanceId="claude"
-          onActiveInstanceChange={vi.fn()}
-        />
-      );
-    },
-    find: () => byTestId('desktop-agent-status-claude'),
-    names: 'Claude',
-    time: 'seen',
-  },
-  {
-    place: 'the title bar of a PC split',
-    draw: (payload) => renderDetail(payload, false),
-    find: () =>
-      byTestId('cli-selector-0')?.closest<HTMLElement>(
-        '[data-testid="split-bar-session-0"], [data-testid="split-header-0"]'
-      ) ?? null,
-    names: 'Claude',
-    time: 'seen',
-  },
+  PC_HEADER,
+  SPLIT_BAR,
   {
     place: 'the phone header',
     draw: (payload) => renderDetail(payload, true),
@@ -371,11 +418,54 @@ const PLACES: readonly Place[] = [
 // What is read from a place
 // -----------------------------------------------------------------------------
 
-/** The text on the screen, without what is there for a screen reader only. */
+/** A class that draws the element from, or up to, some width: `@min-[110px]:inline`, `md:flex`. */
+const DRAWN_BY_WIDTH =
+  /^@?(?:(?:min|max)-\[[^\]]+\]|sm|md|lg|xl|2xl):(?:inline|block|inline-block|flex|inline-flex|grid|inline-grid|contents)$/;
+
+/** Hidden at every width. What only some widths hide is not. */
+function isAlwaysHidden(element: Element): boolean {
+  const classes = [...element.classList];
+  return classes.includes('hidden') && !classes.some((name) => DRAWN_BY_WIDTH.test(name));
+}
+
+/** The text on the screen, without what is hidden or there for a screen reader only. */
 function seenText(part: HTMLElement): string {
   const copy = part.cloneNode(true) as HTMLElement;
-  copy.querySelectorAll('.sr-only').forEach((hidden) => hidden.remove());
+  copy.querySelectorAll('*').forEach((element) => {
+    if (element.classList.contains('sr-only') || isAlwaysHidden(element)) element.remove();
+  });
   return copy.textContent ?? '';
+}
+
+/** The tooltips only. */
+function titleText(part: HTMLElement): string {
+  return [part, ...part.querySelectorAll('*')].map((element) => element.getAttribute('title') ?? '').join('\n');
+}
+
+/** The elements a time of day is written in directly. */
+function timeParts(part: HTMLElement): HTMLElement[] {
+  return [...part.querySelectorAll<HTMLElement>('*')].filter((element) =>
+    [...element.childNodes].some(
+      (node) => node.nodeType === Node.TEXT_NODE && /\d{1,2}:\d{2}:\d{2}/.test(node.textContent ?? '')
+    )
+  );
+}
+
+/** What the times in a sidebar row read, in a row under 17rem or in one from there on. */
+function timesInRow(row: HTMLElement, width: 'under 17rem' | 'from 17rem'): string[] {
+  const isDrawn = ({ classList }: Element): boolean => {
+    if (width === 'under 17rem') return !classList.contains('hidden');
+    if (classList.contains('@min-[17rem]:hidden')) return false;
+    return !classList.contains('hidden') || classList.contains('@min-[17rem]:inline');
+  };
+  return timeParts(row)
+    .filter((element) => {
+      for (let node: Element | null = element; node && node !== row; node = node.parentElement) {
+        if (!isDrawn(node)) return false;
+      }
+      return true;
+    })
+    .map((element) => (element.textContent ?? '').trim());
 }
 
 /** All of the text, and the labels and titles as well. */
@@ -441,6 +531,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  restoreRect();
   vi.unstubAllGlobals();
   window.history.replaceState({}, '', '/');
 });
@@ -470,6 +561,103 @@ describe('a held status says when it was confirmed (Issue #5027)', () => {
     BRANCH_ROW.draw(worktree(CONFIRMED_LATER, CONFIRMED_AT));
     expect(await read(BRANCH_ROW, seenText)).toStrictEqual({ named: true, times: ['10:21:33'], worded: true });
   });
+
+  it('[対照] the branch row of the sidebar shows no time for an agent that is stopped', async () => {
+    const statuses = {
+      claude: entry(null),
+      codex: { ...entry(CONFIRMED_AT), isRunning: false, isProcessing: false },
+    };
+    BRANCH_ROW.draw(worktreeOf([CLAUDE, CODEX], statuses, statuses));
+    expect(await read(BRANCH_ROW, allText)).toStrictEqual({ named: true, times: [], worded: false });
+  });
+
+  // The words cost the branch its name in a narrow sidebar; the dot's label has them.
+  it.each([
+    { locale: 'ja', whole: '10:21:33 に確認' },
+    { locale: 'en', whole: 'Checked at 10:21:33' },
+  ])('[先に赤] a branch row under 17rem shows the bare time ($locale)', async ({ locale, whole }) => {
+    env.locale = locale;
+    BRANCH_ROW.draw(worktree(CONFIRMED_AT));
+    await read(BRANCH_ROW, seenText);
+    const row = BRANCH_ROW.find();
+    if (row === null) throw new Error('前提: the branch row is gone');
+    expect({ narrow: timesInRow(row, 'under 17rem'), wide: timesInRow(row, 'from 17rem') }).toStrictEqual({
+      narrow: ['10:21:33'],
+      wide: [whole],
+    });
+  });
+
+  it('[先に赤] the title bar of a PC split says the time and the reason in the tooltip of the name only', async () => {
+    SPLIT_BAR.draw(worktree(CONFIRMED_AT));
+    const { times, worded } = await read(SPLIT_BAR, seenText);
+    const title = byTestId('cli-selector-0')?.getAttribute('title') ?? '';
+    expect({
+      seen: { times, worded },
+      title: {
+        time: title.includes('10:21:33 に確認'),
+        reason: title.includes('tmux が答えないため、最後に確かめた状態です'),
+      },
+    }).toStrictEqual({ seen: { times: [], worded: false }, title: { time: true, reason: true } });
+  });
+
+  it('[対照] a PC split says the time of its own agent, not the oldest of the tool', async () => {
+    SPLIT_BAR.draw(
+      worktreeOf(
+        [CLAUDE, CLAUDE_2],
+        { claude: entry(CONFIRMED_AT) },
+        { claude: entry(CONFIRMED_LATER), 'claude-2': entry(CONFIRMED_AT) }
+      )
+    );
+    expect(await read(SPLIT_BAR, titleText)).toStrictEqual({ named: true, times: ['10:22:44'], worded: true });
+  });
+});
+
+// -----------------------------------------------------------------------------
+// The width the PC header needs
+// -----------------------------------------------------------------------------
+
+describe('the PC header draws the time only where it is not cut (Issue #5027)', () => {
+  const DRAWN = { pill: ['10:21:33'], tooltip: ['10:21:33'] };
+  const TOOLTIP_ONLY = { pill: [], tooltip: ['10:21:33'] };
+
+  /** The times in the pill and in its tooltip, with the display size the user chose. */
+  async function headerTimes(width: number, size: 'large' | 'small'): Promise<{ pill: string[]; tooltip: string[] }> {
+    window.localStorage.setItem('mcbd-pc-display-size', JSON.stringify(size));
+    drawHeader(worktree(CONFIRMED_AT), width);
+    await waitFor(() => {
+      if (document.documentElement.getAttribute(PC_DISPLAY_SIZE_ATTRIBUTE) !== size) {
+        throw new Error(`前提: the display size "${size}" was not applied`);
+      }
+    });
+    const pill = await read(PC_HEADER, seenText);
+    const tooltip = await read(PC_HEADER, titleText);
+    cleanup();
+    return { pill: pill.times, tooltip: tooltip.times };
+  }
+
+  it('[対照] at 859px the time is in the tooltip only', async () => {
+    drawHeader(worktree(CONFIRMED_AT), 859);
+    expect({ pill: await read(PC_HEADER, seenText), tooltip: await read(PC_HEADER, titleText) }).toStrictEqual({
+      pill: { named: true, times: [], worded: false },
+      tooltip: { named: true, times: ['10:21:33'], worded: true },
+    });
+  });
+
+  // Measured: with everything 1.125 times as large the time was cut in a header
+  // of 868 to 928px, so the 860px have to grow with it.
+  it('[先に赤] with the large display size it takes 1.125 times the width', async () => {
+    expect({ at967: await headerTimes(967, 'large'), at968: await headerTimes(968, 'large') }).toStrictEqual({
+      at967: TOOLTIP_ONLY,
+      at968: DRAWN,
+    });
+  });
+
+  it('[対照] with the small display size it takes no less width', async () => {
+    expect({ at859: await headerTimes(859, 'small'), at860: await headerTimes(860, 'small') }).toStrictEqual({
+      at859: TOOLTIP_ONLY,
+      at860: DRAWN,
+    });
+  });
 });
 
 // -----------------------------------------------------------------------------
@@ -478,8 +666,9 @@ describe('a held status says when it was confirmed (Issue #5027)', () => {
 
 // jsdom has no layout, so the widths are made up: the row is as wide as its
 // visible parts together, and the bar as wide as the row says. Without the time
-// everything fits at 470px (410 of 424); with it, at 480px, End and the search
-// have to give way (490, then 430 of 434).
+// everything fits at 470px (410 of 424). The time has a width as well, so that
+// drawing it would be seen to push operations out: at 480px End and the search
+// would have to give way (490, then 430 of 434).
 const SPLIT_ROW_PADDING = 46;
 const TIME_WIDTH = 80;
 const PART_WIDTHS: Readonly<Record<string, number>> = {
@@ -492,7 +681,7 @@ const PART_WIDTHS: Readonly<Record<string, number>> = {
 const SPLIT_OPERATIONS = ['terminal-end-session-button-0', 'terminal-search-button-0', 'toggle-maximize-0'];
 const FAKED = ['scrollWidth', 'clientWidth', 'getBoundingClientRect'] as const;
 
-describe('the title bar of a PC split makes room for the time as it is resized (Issue #5027)', () => {
+describe('the title bar of a PC split keeps its operations while a status is held (Issue #5027)', () => {
   let barWidth = 0;
   /** In the order they were made, which is the order a browser calls them in. */
   let observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = [];
@@ -521,12 +710,6 @@ describe('the title bar of a PC split makes room for the time as it is resized (
     return header;
   }
 
-  function row(): HTMLElement {
-    const found = byTestId('cli-selector-0')?.parentElement;
-    if (!found) throw new Error('前提: the title bar has no row');
-    return found;
-  }
-
   function isVisible(part: Element | null | undefined): boolean {
     if (!part) return false;
     for (let node: Element | null = part; node && node !== bar(); node = node.parentElement) {
@@ -536,7 +719,7 @@ describe('the title bar of a PC split makes room for the time as it is resized (
   }
 
   function timeIsVisible(): boolean {
-    return isVisible([...row().children].find((part) => part.textContent === '10:21:33 に確認'));
+    return timeParts(bar()).some(isVisible);
   }
 
   function contentWidth(): number {
@@ -627,22 +810,16 @@ describe('the title bar of a PC split makes room for the time as it is resized (
   });
 
   it.each(['from the start', 'later'] as const)(
-    '[先に赤] 470 → 480px draws the time and hides what no longer fits (held %s)',
+    '[先に赤] 470, 480 and 600px draw no time and hide no operation (held %s)',
     (held) => {
       open(470, held);
-      expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
+      const at470 = shown();
       resize(480);
-      expect(shown()).toStrictEqual({ time: true, operations: ['toggle-maximize-0'], overflows: false });
-    }
-  );
-
-  it.each(['from the start', 'later'] as const)(
-    '[先に赤] 480 → 470px hides the time and gives the operations back (held %s)',
-    (held) => {
-      open(480, held);
-      expect(shown()).toStrictEqual({ time: true, operations: ['toggle-maximize-0'], overflows: false });
-      resize(470);
-      expect(shown()).toStrictEqual({ time: false, operations: SPLIT_OPERATIONS, overflows: false });
+      const at480 = shown();
+      resize(600);
+      const at600 = shown();
+      const untouched = { time: false, operations: SPLIT_OPERATIONS, overflows: false };
+      expect({ at470, at480, at600 }).toStrictEqual({ at470: untouched, at480: untouched, at600: untouched });
     }
   );
 

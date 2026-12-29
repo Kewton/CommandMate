@@ -7,6 +7,10 @@
  * time is written nowhere under `src/app/api/` and only in a few files of
  * `src/lib/`.
  *
+ * Starting an agent has to make its status forgotten, and is not one of those
+ * three. It has a module of its own for that, which can forget and nothing else:
+ * a second export there would be a way round the list of importers.
+ *
  * This reads the text of the files. It stops a reference added by accident; a
  * specifier put together from pieces is out of its reach.
  *
@@ -18,6 +22,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import ts from 'typescript';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { walkTree } from '@tests/helpers/tolerant-walk';
 
@@ -36,6 +41,10 @@ const STATUS_HELPER = 'src/lib/session/worktree-status-helper.ts';
 const LIST_ROUTE = 'src/app/api/worktrees/route.ts';
 const DETAIL_ROUTE = 'src/app/api/worktrees/[id]/route.ts';
 
+const FORGET_MODULE = 'session-display-forget';
+const FORGET_FILE = `src/lib/cli-tools/${FORGET_MODULE}.ts`;
+const LIFECYCLE = 'src/lib/session/agent-session-lifecycle.ts';
+
 /** The files of `src/lib/` the field may be written in. */
 const FIELD_FILES: readonly string[] = [
   'src/lib/cli-tools/session-display-snapshot.ts',
@@ -53,9 +62,21 @@ const SAME_WORD_FILES: Readonly<Record<string, string>> = {
 };
 
 /** The files with an `import … from`, an `export … from` or an `import()` of the module. */
-function importersOf(sources: readonly Source[]): string[] {
-  const specifier = new RegExp(`(?:from|import)\\s*\\(?\\s*['"][^'"]*\\b${MODULE}(?:\\.[jt]s)?['"]`);
+function importersOf(sources: readonly Source[], moduleName: string = MODULE): string[] {
+  const specifier = new RegExp(`(?:from|import)\\s*\\(?\\s*['"][^'"]*\\b${moduleName}(?:\\.[jt]s)?['"]`);
   return sources.filter(({ text }) => specifier.test(text)).map(({ file }) => file).sort();
+}
+
+/**
+ * Every statement that begins with `export`, up to its first parenthesis. All of
+ * them, not the ones with a known name: a new way to read has a name nobody knows.
+ */
+function exportsOf(text: string): string[] {
+  const { statements } = ts.createSourceFile('module.ts', text, ts.ScriptTarget.Latest, true);
+  return statements
+    .map((statement) => statement.getText())
+    .filter((statement) => /^export\b/.test(statement))
+    .map((statement) => statement.split('(')[0].trim());
 }
 
 /** The files that write the field although they are not among those that may. */
@@ -99,5 +120,25 @@ describe('the held status is read by what shows it only (Issue #5027)', () => {
       importer: importersOf(addTo(`import { held } from '@/lib/cli-tools/${MODULE}';`)).includes(operation),
       reader: strayReadersOf(addTo(`if (status.${FIELD} !== undefined) return;`)).includes(operation),
     }).toStrictEqual({ importer: true, reader: true });
+  });
+
+  it('[先に赤] what the start of an agent uses can forget the status, and cannot read it', () => {
+    if (!sources.some(({ file }) => file === LIFECYCLE)) throw new Error(`前提: ${LIFECYCLE} was not read`);
+    const text = sources.find(({ file }) => file === FORGET_FILE)?.text ?? '';
+    const added = [
+      "export { peekDisplayRecord } from '../tmux/session-display-record';",
+      "export * from '../tmux/session-display-record';",
+      'export const peek = peekDisplayRecord;',
+    ];
+
+    expect({
+      exports: exportsOf(text),
+      importers: importersOf(sources, FORGET_MODULE),
+      foundWhenAdded: added.map((line) => exportsOf(`${text}\n${line}\n`).length - exportsOf(text).length),
+    }).toStrictEqual({
+      exports: ['export function forgetDisplayedStatus'],
+      importers: [LIFECYCLE],
+      foundWhenAdded: [1, 1, 1],
+    });
   });
 });

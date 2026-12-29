@@ -154,7 +154,12 @@ import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { closeDbInstance, setMockDb } from '@/lib/db/db-instance';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { clearAllAutoYesStates, stopAllAutoYesPolling } from '@/lib/polling/auto-yes-manager';
-import { markSessionStarting, resetSessionStartingState } from '@/lib/session/session-starting-state';
+import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
+import {
+  clearSessionStarting,
+  markSessionStarting,
+  resetSessionStartingState,
+} from '@/lib/session/session-starting-state';
 import { clearLastKnownStatuses } from '@/lib/session/status-evidence';
 import { resetFenceForTests } from '@/lib/session/terminal-fence';
 import { clearWaitingEpisodes, getWaitingEpisode } from '@/lib/session/waiting-episode-state';
@@ -204,8 +209,11 @@ const world = {
   sessions: new Map<string, Session>(),
   /** The list goes unanswered. */
   listFault: null as Shape | null,
-  /** The second capture of a request — the screen — goes unanswered for one session. */
-  screenFault: null as { name: string; shape: Shape; thenGone: boolean } | null,
+  /**
+   * The second capture of a request — the screen — goes unanswered for one session,
+   * which then may be gone, or another one under the same name.
+   */
+  screenFault: null as { name: string; shape: Shape; thenGone: boolean; thenReplacedBy?: Session } | null,
   /** `capture-pane` calls per session since the last request began. */
   captures: new Map<string, number>(),
   /** Answers the list in the shape it had before, whatever it is asked for. */
@@ -317,8 +325,9 @@ function answer(call: TmuxCall): Ending | null {
       const nth = (world.captures.get(name) ?? 0) + 1;
       world.captures.set(name, nth);
       if (world.screenFault?.name === name && nth === 2) {
-        const { shape, thenGone } = world.screenFault;
+        const { shape, thenGone, thenReplacedBy } = world.screenFault;
         if (thenGone) world.sessions.delete(name);
+        if (thenReplacedBy !== undefined) world.sessions.set(name, thenReplacedBy);
         return unanswered(shape);
       }
       const session = world.sessions.get(name);
@@ -586,6 +595,16 @@ describe('the time a held status was confirmed (Issue #5027)', () => {
     expect(claudeIn(await readUnanswered())).toStrictEqual(STOPPED);
   });
 
+  it('[先に赤] a clock that went back does not bring the status back once it has caught up', async () => {
+    addSession(claudeName, CLAUDE_READY);
+    await confirm();
+    at(-60_000);
+    const wentBack = claudeIn(await readUnanswered());
+    at(1_000);
+    const caughtUp = claudeIn(await readUnanswered());
+    expect({ wentBack, caughtUp }).toStrictEqual({ wentBack: STOPPED, caughtUp: STOPPED });
+  });
+
   it.each(SHAPES)('[先に赤] a codex whose screen is not read goes on running, with the time (%s)', async (shape) => {
     const codexName = resolveSessionName('codex', worktreeId);
     addSession(codexName, CODEX_READY);
@@ -709,6 +728,37 @@ describe('what the app does to a session makes its status forgotten (Issue #5027
     assume(await killSession(claudeName), 'the session was not killed');
     expect(claudeIn(await readUnanswered())).toStrictEqual(STOPPED);
   });
+
+  // An agent started again in the pane it had: tmux neither kills nor creates
+  // anything, so the session is the same one to every check of its identity.
+  const relaunchCodex = (): void => {
+    beginAgentSession({ worktreeId, cliToolId: 'codex', instanceId: 'codex' });
+    clearSessionStarting(worktreeId, 'codex', 'codex');
+  };
+
+  it('[先に赤] an agent started again in the same pane does not inherit the status', async () => {
+    addSession(resolveSessionName('codex', worktreeId), CODEX_READY);
+    const before = seen((await readDetail()).sessionStatusByInstance.codex);
+    assume(before.state === 'running', 'codex was not running to begin with');
+    at(1_000);
+    relaunchCodex();
+    at(2_000);
+    expect(seen((await readUnanswered()).sessionStatusByInstance.codex)).toStrictEqual(STOPPED);
+  });
+
+  it('[先に赤] a read that began before such a start does not bring the status back', async () => {
+    addSession(resolveSessionName('codex', worktreeId), CODEX_READY);
+    const early = holdNext('list-sessions');
+    const earlyRead = readDetail();
+    await untilHeld(early, earlyRead);
+    at(1_000);
+    relaunchCodex();
+    early.release();
+    const late = seen((await earlyRead).sessionStatusByInstance.codex);
+    assume(late.state === 'running', 'the read that was held back did not see codex running');
+    at(2_000);
+    expect(seen((await readUnanswered()).sessionStatusByInstance.codex)).toStrictEqual(STOPPED);
+  });
 });
 
 describe('of two reads at once, the one that began first does not undo the other (Issue #5027)', () => {
@@ -780,6 +830,21 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
     }).toStrictEqual({ heldSince: 'none', wait: 'closed' });
   });
 
+  it('[対照] a session that is another one when its screen cannot be read is not held, and the wait ends', async () => {
+    addSession(claudeName, CLAUDE_ASKING);
+    await confirm();
+    assume(getWaitingEpisode(worktreeId, 'claude', 'claude') !== null, 'the wait is not open');
+    at(10_000);
+    const another: Session = { id: '$2', pid: '4242', path: worktreePath, screen: CLAUDE_READY };
+    world.screenFault = { name: claudeName, shape: 'SIGTERM', thenGone: false, thenReplacedBy: another };
+    const { heldSince } = claudeIn(await readDetail());
+    assume(world.sessions.get(claudeName) === another, 'the screen was not asked for');
+    expect({
+      heldSince,
+      wait: getWaitingEpisode(worktreeId, 'claude', 'claude') === null ? 'closed' : 'open',
+    }).toStrictEqual({ heldSince: 'none', wait: 'closed' });
+  });
+
   it('[対照] a list without session IDs confirms nothing', async () => {
     addSession(claudeName, CLAUDE_READY);
     world.fourColumns = true;
@@ -795,6 +860,19 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
     assume(typeof sessionStatusByInstance.claude.startingSince === 'number', 'the launch was not under way');
     at(1_000);
     expect(claudeIn(await readUnanswered())).toStrictEqual(STOPPED);
+  });
+
+  it('[対照] what was confirmed before a launch is not shown during it', async () => {
+    addSession(claudeName, CLAUDE_READY);
+    await confirm();
+    at(1_000);
+    markSessionStarting(worktreeId, 'claude', 'claude');
+    const statuses = await readUnanswered();
+    assume(
+      typeof statuses.sessionStatusByInstance.claude.startingSince === 'number',
+      'the launch was not under way'
+    );
+    expect(claudeIn(statuses)).toStrictEqual(STOPPED);
   });
 
   it('[先に赤] a session made anew is not read from the screen of the one before it', async () => {
