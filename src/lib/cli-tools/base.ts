@@ -245,8 +245,8 @@ export abstract class BaseCLITool implements ICLITool {
 
   /**
    * Issue #5027. Never `ended`: `isRunning` above calls a session whose tool has
-   * exited running, so a session that turns out to be there contradicts the
-   * "not running" being explained rather than explaining it.
+   * exited running, so a session that turns out to be there explains neither a
+   * "not running" nor a screen that could not be captured.
    */
   async explainNotRunning(worktreeId: string, instanceId?: string): Promise<NotRunningExplanation> {
     const { state } = await readSessionIdentity(this.getSessionName(worktreeId, instanceId));

@@ -220,11 +220,13 @@ export function deriveSessionSuffix(instanceId: string, cliTool: CLIToolType): s
 }
 
 /**
- * Why {@link ICLITool.isRunning} said no (Issue #5027).
+ * Why {@link ICLITool.isRunning} said no, or why the screen of a session it said
+ * yes to could not be captured (Issue #5027).
  *
  * - `absent`: tmux said there is no such session.
  * - `ended`: the session is there and its screen shows the tool has exited.
- * - `unknown`: neither was established, so "not running" is not a fact.
+ * - `unknown`: neither was established, so "not running" is not a fact, and
+ *   neither is "it ended before its screen was captured".
  */
 export type NotRunningExplanation = 'absent' | 'ended' | 'unknown';
 
@@ -256,11 +258,13 @@ export interface ICLITool {
   isRunning(worktreeId: string, instanceId?: string): Promise<boolean>;
 
   /**
-   * Asks again after {@link isRunning} answered false, to tell a session that is
-   * gone from one tmux could not be asked about (Issue #5027): `isRunning` has
-   * only a boolean to say both with.
+   * Tells a session that is gone from one tmux could not be asked about (Issue
+   * #5027). Asked in two places: after {@link isRunning} answered false, which
+   * has only a boolean to say both with, and after it answered true and the
+   * capture of the screen then failed.
    *
-   * Optional: a tool without it keeps "not running" as the whole answer.
+   * Optional. For a tool without it the first stays "not running", and the
+   * second stays the failure the capture threw.
    *
    * @param worktreeId - Worktree ID
    * @param instanceId - Agent instance ID. Defaults to the primary instance.
