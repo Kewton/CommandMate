@@ -250,7 +250,8 @@ TOLD=$(CM_LIVE_CHECKOUT_TOLD="$TOLD" check_live_checkout) || exit 1
 
 # Initialize database
 echo "=== Initializing database ==="
-npm run db:init
+# Issue #5002: a database that cannot be used stops here, unchanged, before the build.
+npm run db:init || exit 1
 echo ""
 
 # Check for daemon mode
