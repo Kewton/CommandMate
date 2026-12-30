@@ -149,20 +149,20 @@ commandmate-main       main                  idle     -                         
 ### REASON列の意味（Issue #1926）
 
 STATUS の**根拠**です。同じ `ready` でも「エージェントが composer に戻った」（`input_prompt`）と、
-画面が読めないまま出力が止まった状態（`no_recent_output`。こちらは `running` で表示されます）は
-別物で、これまで表からは区別できませんでした。
+画面を分類できないまま出力が止まった状態（`no_recent_output (no evidence)`）は別物で、
+STATUS だけでは区別できません。
 
 | 表示 | 意味 |
 |---|---|
 | `input_prompt` | composer（入力プロンプト）を検出した |
 | `thinking_indicator` | 思考インジケータを検出した |
 | `prompt_detected` | 確認プロンプトを解析できた |
-| `<reason> (no evidence)` | **肯定的証拠なし**（`statusEvidence: 'none'`）。STATUS はフォールバック値です。画面を分類できなかった場合（`running` で理由が `no_recent_output` / `unknown_frame` / `default`）のほか、分類はできたが肯定的な根拠が無い場合（例: どのツール別ルールも保証しない待機中の composer、`input_prompt`）にも付きます |
-| `-` | サーバーが理由を返さない。#1926 以前のサーバー／セッション未起動／そのツールに 2 つ以上のインスタンスがある（集約に単一の理由は無い）のいずれか |
+| `<reason> (no evidence)` | **肯定的証拠なし**（`statusEvidence: 'none'`）。STATUS はフォールバック値です。付くのは 3 つの場合です。①画面を分類できなかった（理由は `no_recent_output` / `unknown_frame` / `default`。STATUS はふつう `ready` で、codex の hook がターンの途中だと伝えている間は `running`）。②tmux が答えず、画面を読めなかった（理由と STATUS の出方は①と同じ。Issue #5027）。③分類はできたが肯定的な根拠が無い（例: どのツール別ルールも保証しない待機中の composer、`input_prompt`） |
+| `-` | サーバーが理由を返さない。#1926 以前のサーバー／セッション未起動／画面の取得に失敗した／そのツールに 2 つ以上のインスタンスがある（集約に単一の理由は無い）のいずれか |
 
-> `(no evidence)` の行は「完了した」ではありません。`commandmate capture <id> --pane` で
-> 生ペインを確認してください。同じ状態が 60 秒続くと `commandmate wait` は exit 10
-> （`type: 'unclassified'`）を返します。
+> `(no evidence)` の行は「完了した」とは言い切れません。`commandmate capture <id> --pane` で
+> 生ペインを確認してください。`commandmate wait` は、①が 60 秒続くと exit 10（`type: 'unclassified'`）、
+> ②のまま 60 秒を超えて読めなければ exit 99 で終わります。③は分類できた画面なので、どちらにもなりません。
 
 `--json` の値は**サーバーの行そのまま**で、理由と証拠は `sessionStatusByCli.<tool>` の下に入ります
 （トップレベルには足していません。`GET /api/worktrees` と一致させるためです）。

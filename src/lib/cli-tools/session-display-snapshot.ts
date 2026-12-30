@@ -164,8 +164,9 @@ export async function recheckSession(
 export interface DisplayLiveness {
   readonly verdict: ToolLivenessVerdict;
   /**
-   * Epoch ms at which this read began a capture that went to the cache for the
-   * status to be read from. Null when it was served another reader's screen.
+   * Epoch ms at which this read began the capture that the verdict rests on. Null
+   * when that screen came from the cache or another reader, when the capture
+   * failed, and when the height of the pane is not known (nothing is shared then).
    */
   readonly ownFrameAt: number | null;
 }

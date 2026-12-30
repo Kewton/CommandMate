@@ -137,8 +137,9 @@ export interface SessionWaitingDetail {
  * parse error. Compare against `STATUS_REASON` where a specific token matters.
  *
  * Absent is ordinary: a server older than #1926 sends neither, a session that is
- * not running had no frame to read, and an aggregate over two instances of one
- * tool has no single reason (see `mergeSessionStatus` server-side).
+ * not running had no frame to read, an aggregate over two instances of one tool
+ * has no single reason (see `mergeSessionStatus` server-side), and a capture that
+ * failed left nothing to read.
  * Issue #2070's `exited` is the one exception to the second of those — it is
  * published precisely BECAUSE the session stopped running.
  */
@@ -148,9 +149,11 @@ export interface SessionStatusReadingDetail {
   /** The detector's reason token, e.g. `input_prompt` / `exited`. */
   sessionStatusReason?: string;
   /**
-   * No rule could classify the frame at all (Issue #2775) — the server's
-   * `isUnclassifiedFrame`. Such a session arrives with `isProcessing: false`,
-   * so the triple alone derives `ready`; read it through
+   * What the session is doing could not be told: no rule could classify the
+   * frame (Issue #2775, the server's `isUnclassifiedFrame`), or tmux did not say
+   * whether the agent of a listed session is there and no earlier status is held
+   * (Issue #5027). Neither raises an activity flag by itself, so the triple
+   * alone derives `ready`; read it through
    * `isUnclassifiedCliStatus` (`@/types/sidebar`) to draw "cannot tell"
    * instead. Present only when true, and absent from a server older than #2775.
    */
