@@ -247,7 +247,8 @@ export type SendBriefParams =
       briefLaunch?: LaunchBoundaryRecord | null;
       /**
        * Issue #4961: boundaries the send route's entrance put back after a choice of the screen,
-       * for this send. A plain `auto` does not carry their brief: nobody was asked about it.
+       * for this send. An `auto` that does not name one (`briefBoundary`) does not carry its brief:
+       * nobody was asked about it.
        */
       briefUnasked?: readonly string[];
     };

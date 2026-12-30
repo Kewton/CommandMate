@@ -540,7 +540,8 @@ export interface SendBriefInput {
   notSentCompanions?: NotSentCompanions;
   /**
    * Issue #4961: rows this request's entrance put back after a choice of the screen. The screen
-   * looked before they were back and asked nothing, so a plain `auto` leaves them for the next one.
+   * may have looked before they were back and asked nothing, so an `auto` that does not name the row
+   * (`boundaryId`) leaves it for the next one.
    */
   unaskedBoundaryIds?: readonly string[];
 }
@@ -855,7 +856,17 @@ export class SendBrief {
         return;
       }
       // Issue #4961: not carried unasked. The row stays `pending` (the screen asks next time), unreported.
-      if (mode === 'auto' && !this.strict && usable && current && this.input.unaskedBoundaryIds?.includes(current.id)) return;
+      // A send that names the row was asked about it (the screen's `short`), and carries it as chosen.
+      if (
+        mode === 'auto' &&
+        !this.strict &&
+        usable &&
+        current &&
+        this.input.boundaryId !== current.id &&
+        this.input.unaskedBoundaryIds?.includes(current.id)
+      ) {
+        return;
+      }
       if (this.strict && current) {
         boundary = { id: current.id, kind: current.kind, late: current.late, openedAt: current.openedAt, existing: true };
       } else if (usable && current) {
