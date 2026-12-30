@@ -106,6 +106,7 @@ import {
   type BriefRequestPin,
   type BriefSendMode,
 } from '@/lib/session/session-brief';
+import type { NotSentCompanions } from '@/lib/session/not-sent-settlement';
 import { noteCodexInputStart } from '@/lib/session/codex-turn-binding';
 import { runInSendScope, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import type { CopilotTool } from '@/lib/cli-tools/copilot';
@@ -204,6 +205,11 @@ export interface SendUserMessageParams {
    * Omitted (every caller but the send route's ask), the typed text is unchanged.
    */
   askEnvelopeId?: string;
+  /**
+   * Issue #4961: the caller's own records of this send (its relay, its ask), settled in one
+   * transaction with a claimed brief when nothing was sent. Omitted, the brief is settled alone.
+   */
+  notSentCompanions?: NotSentCompanions;
 }
 
 /**
@@ -495,6 +501,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     ...('briefDetail' in params && params.briefDetail ? { detail: params.briefDetail } : {}),
     ...('briefBoundary' in params && params.briefBoundary ? { boundaryId: params.briefBoundary } : {}),
     ...('briefLaunch' in params && params.briefLaunch ? { launched: params.briefLaunch } : {}),
+    notSentCompanions: params.notSentCompanions,
     content,
     typedBody: (text) => typedBodyFor(cliTool, text, absoluteImagePath),
   });

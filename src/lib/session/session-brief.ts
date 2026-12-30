@@ -73,6 +73,13 @@ import {
 import { SEND_VERIFIED_MAX_BYTES, SEND_VERIFIED_MAX_LINES } from '@/config/send-verified-limits';
 import { BRIEF_BUDGET } from '@/types/brief';
 import type { SendAttemptState } from '@/lib/session/send-attempt-types';
+import {
+  resetNotSentSettlementsForTest,
+  settleNotSentTogether,
+  type NotSentCompanions,
+  type NotSentPart,
+  type NotSentSettlement,
+} from '@/lib/session/not-sent-settlement';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('session/session-brief');
@@ -375,10 +382,11 @@ function writeAtEntrance<T>(site: BriefWriteSite, write: () => T): T {
 /** This process. A claim another process left behind is read as `unknown` (design §3.5). */
 const PROCESS_NONCE = randomUUID();
 /**
- * Claims a send of this process holds right now. pr3f (PM decision 3): a strict claim whose putting
- * back (`not_sent` → `pending`) failed stays here, so the next strict send of this process finds it
- * `claimed` (409) instead of recovering it as `unknown` (used up, never typed). After a restart the
- * recovery reads it `unknown` (design §3.2, a risk kept).
+ * Claims a send of this process holds right now, and (Issue #4961) those of a send that was not
+ * sent whose putting back (`not_sent` → `pending`) failed: kept here, whatever the send's mode, so
+ * that the next plan does not recover them as `unknown` (used up, never typed) before the putting
+ * back is tried again. Until then a strict send finds the row `claimed` (409) and any other goes
+ * with its body alone. After a restart the recovery reads it `unknown` (design §3.2, a risk kept).
  */
 const liveClaims = new Set<string>();
 
@@ -528,6 +536,8 @@ export interface SendBriefInput {
    * of a `decline` ({@link SendBrief.plan}).
    */
   launched?: { previous: { id: string; state: string } | null; openedIds: readonly string[] } | null;
+  /** Issue #4961: the send's other records, put back in the same transaction as a claim not sent. */
+  notSentCompanions?: NotSentCompanions;
 }
 
 /**
@@ -1235,17 +1245,45 @@ export class SendBrief {
    */
   private unclaim(db: Database.Database, plan: Plan): void {
     if (!this.claimed) return;
-    let putBack = false;
-    try {
-      this.write('settle.claim', db, () => {
-        putBack = settleBoundaryClaim(db, plan.boundary.id, plan.claimToken, 'not_sent', null, Date.now());
-      });
-    } catch (error) {
-      this.warn('session-brief-unclaim-failed', error);
-    } finally {
-      if (putBack) liveClaims.delete(plan.claimToken);
-      this.claimed = null;
-    }
+    this.putBack(db, plan);
+    this.claimed = null;
+  }
+
+  /**
+   * Issue #4961: put the claim back together with the send's other records. The write goes through
+   * the gate on every try, so a later one is withheld too when the worktree is no longer the pinned
+   * one; withheld changes no row, and is no reason to leave the relay and the ask unsettled.
+   */
+  private putBack(db: Database.Database, plan: Plan): { settlement: NotSentSettlement; withheld: BriefWriteWithheld | null } {
+    const boundaryId = plan.boundary.id;
+    const token = plan.claimToken;
+    const gate: { withheld: BriefWriteWithheld | null } = { withheld: null };
+    let firstTry = true;
+    const brief: NotSentPart = {
+      record: 'brief',
+      id: boundaryId,
+      apply: (on) => {
+        let changed = false;
+        const verdict = this.write('settle.claim', on, () => {
+          changed = settleBoundaryClaim(on, boundaryId, token, 'not_sent', null, Date.now());
+        });
+        gate.withheld = verdict === 'write' ? null : verdict;
+        return changed;
+      },
+      // A first try that changed no row is the caller's to judge (a strict claim stays held).
+      committed: (changed) => {
+        if (changed || !firstTry) liveClaims.delete(token);
+      },
+      dropped: () => {
+        liveClaims.delete(token);
+      },
+    };
+    const companions = this.input.notSentCompanions;
+    const { worktreeId, instanceId } = this.input;
+    const settlement = settleNotSentTogether(db, { worktreeId, instanceId }, [brief, ...(companions?.parts() ?? [])]);
+    firstTry = false;
+    companions?.settledIn(settlement);
+    return { settlement, withheld: gate.withheld };
   }
 
   /**
@@ -1365,20 +1403,19 @@ export class SendBrief {
     const db = this.db;
     if (!db) return;
     let outcome = outcomeOf(state);
-    if (this.claimed && this.planned?.skipAs && this.settled === null) {
+    if (outcome === 'not_sent') {
+      if (this.claimed && this.planned && this.settled === null) this.putBackInLock(db, this.planned);
+    } else if (this.claimed && this.planned?.skipAs && this.settled === null) {
       this.settleUnbriefedInLock(db, this.planned, this.planned.skipAs, outcome);
     } else if (this.claimed && this.planned && this.settled === null) {
       const planned = this.planned;
       const claimed = this.claimed;
       let withheld: BriefWriteWithheld | null = null;
-      let putBack = false;
-      let held = false;
       try {
         const now = Date.now();
         const delivered = { bytes: bytesOf(claimed.body), mode: planned.built.mode, includedIds: claimed.includedNoticeIds };
         const settling = this.write('settle.claim', db, () => {
-          const settled = settleBoundaryClaim(db, planned.boundary.id, planned.claimToken, outcome, delivered, now);
-          if (outcome === 'not_sent') putBack = settled;
+          settleBoundaryClaim(db, planned.boundary.id, planned.claimToken, outcome, delivered, now);
           if (outcome === 'sent') {
             const copied = copyDeliveryToRelaunchBoundaries(db, this.input.worktreeId, this.input.instanceId, planned.claimToken, delivered, now);
             if (copied > 0 && planned.boundary.kind !== 'launch' && planned.boundary.kind !== 'auto_restart') {
@@ -1404,17 +1441,13 @@ export class SendBrief {
       } catch (error) {
         this.warn('session-brief-settle-failed', error);
       } finally {
-        // pr3f (PM decision 3): a strict claim not put back stays this process's (the next strict
-        // send is 409 `claimed`); D1's goes as before (recovered `unknown` by the next request).
-        held = this.strict && outcome === 'not_sent' && !putBack;
-        if (!held) liveClaims.delete(planned.claimToken);
+        liveClaims.delete(planned.claimToken);
         this.settled = outcome;
       }
-      this.report = held
-        ? { state: 'not_sent', reason: 'claim_held', boundaryId: planned.boundary.id }
-        : outcome === 'sent'
+      this.report =
+        outcome === 'sent'
           ? { state: 'attached', boundaryId: planned.boundary.id }
-          : { state: outcome === 'unknown' ? 'unknown' : 'not_sent', ...(withheld ? { reason: withheld } : {}), boundaryId: planned.boundary.id };
+          : { state: 'unknown', ...(withheld ? { reason: withheld } : {}), boundaryId: planned.boundary.id };
     }
     if (state === 'sent' && this.isReset && this.entryLifetime) {
       // Issue #4224 (W6): not for a worktree made again after the request's entrance. A pinned
@@ -1443,22 +1476,43 @@ export class SendBrief {
   }
 
   /**
-   * Issue #4227 (S-B, design §3.2 "`decline` の予約"): a body that went in (`sent`) or may have
-   * (`unknown`) uses the row up as `skipped(declined)`; one that did not (`not_sent`) puts it back
-   * to `pending` (`superseded` when a newer row opened) — "don't read" is not used up unsent.
-   * pr3f (S-B-commit): `full`'s empty brief the same way, as `skipped(empty)`. When the putting back
-   * fails, the claim stays this process's (PM decision 3) and the report says so (`claim_held`).
+   * A body that was not sent: the claimed row goes back to `pending` (`superseded` when a newer row
+   * opened), whatever was claimed for — a brief, "don't read" or an empty `full` is not used up
+   * unsent. Withheld, the row stays claimed and the provider is told `unknown`. A row not put back
+   * is said by a strict choice only (`claim_held`: its next send may be refused).
    */
-  private settleUnbriefedInLock(db: Database.Database, planned: Plan, reason: 'declined' | 'empty', state: BoundaryOutcome): void {
+  private putBackInLock(db: Database.Database, plan: Plan): void {
+    const boundaryId = plan.boundary.id;
+    const { settlement, withheld } = this.putBack(db, plan);
+    if (withheld) {
+      liveClaims.delete(plan.claimToken);
+      this.settled = 'unknown';
+      this.report = { state: 'unknown', reason: withheld, boundaryId };
+      return;
+    }
+    const held = this.strict && settlement.changed.brief !== true;
+    if (settlement.state === 'settled' && !held) liveClaims.delete(plan.claimToken);
+    this.settled = 'not_sent';
+    this.report = held ? { state: 'not_sent', reason: 'claim_held', boundaryId } : { state: 'not_sent', boundaryId };
+  }
+
+  /**
+   * Issue #4227 (S-B, design §3.2 "`decline` の予約"): a body that went in (`sent`) or may have
+   * (`unknown`) uses the row up as `skipped(declined)`; pr3f (S-B-commit): `full`'s empty brief the
+   * same way, as `skipped(empty)`. One that was not sent is {@link putBackInLock}'s.
+   */
+  private settleUnbriefedInLock(
+    db: Database.Database,
+    planned: Plan,
+    reason: 'declined' | 'empty',
+    state: Exclude<BoundaryOutcome, 'not_sent'>
+  ): void {
     let outcome = state;
     let withheld: BriefWriteWithheld | null = null;
-    let putBack = false;
-    let held = false;
     try {
       const now = Date.now();
       const settling = this.write('settle.claim', db, () => {
-        if (outcome === 'not_sent') putBack = settleBoundaryClaim(db, planned.boundary.id, planned.claimToken, 'not_sent', null, now);
-        else settleDeclinedClaim(db, planned.boundary.id, planned.claimToken, now, reason);
+        settleDeclinedClaim(db, planned.boundary.id, planned.claimToken, now, reason);
       });
       if (settling !== 'write') {
         withheld = settling;
@@ -1467,18 +1521,11 @@ export class SendBrief {
     } catch (error) {
       this.warn('session-brief-settle-failed', error);
     } finally {
-      held = outcome === 'not_sent' && !putBack;
-      if (!held) liveClaims.delete(planned.claimToken);
+      liveClaims.delete(planned.claimToken);
       this.settled = outcome;
     }
     const boundaryId = planned.boundary.id;
-    this.report = held
-      ? { state: 'not_sent', reason: 'claim_held', boundaryId }
-      : outcome === 'not_sent'
-        ? { state: 'not_sent', boundaryId }
-        : withheld
-          ? { state: 'unknown', reason: withheld, boundaryId }
-          : { state: 'skipped', reason, boundaryId };
+    this.report = withheld ? { state: 'unknown', reason: withheld, boundaryId } : { state: 'skipped', reason, boundaryId };
   }
 
   /** The lock's `finally`: a claim that never settled may have been typed (`unknown`). */
@@ -1524,7 +1571,8 @@ export class SendBrief {
   }
 }
 
-/** Test hook: forget the claims this process holds (a "restarted" server). */
+/** Test hook: forget the claims this process holds, and what it would try again (a "restarted" server). */
 export function resetLiveBriefClaimsForTest(): void {
   liveClaims.clear();
+  resetNotSentSettlementsForTest();
 }

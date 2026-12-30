@@ -107,7 +107,15 @@ import {
   takeOpencodeResumeNotice,
 } from './send-role';
 import { getLaunchRoleEvidence } from '@/lib/session/role-launch';
-import { planAskForSend, settleAskSend } from '@/lib/ask/ask-send';
+import { notSentAskPart, planAskForSend, settleAskSend } from '@/lib/ask/ask-send';
+import {
+  retryNotSentSettlement,
+  retryNotSentSettlements,
+  settleNotSentTogether,
+  type NotSentPart,
+  type NotSentSeat,
+  type NotSentSettlement,
+} from '@/lib/session/not-sent-settlement';
 import type { AskSendAnswer } from '@/types/ask-correlation';
 import type { StoredRoleState } from '@/types/agent-roles';
 import {
@@ -186,13 +194,16 @@ async function answerSend(
   const relay: RouteRelayState = { binding: null, attempt: null, sent: null };
   const role: RouteRoleState = { settings: null };
   const brief: RouteBriefState = { report: null };
-  const sendAnswer = await handleSend(request, context, relay, role, brief, ask, operation);
+  const notSent: RouteNotSentState = { at: null, settlement: null };
+  const sendAnswer = await handleSend(request, context, relay, role, brief, ask, operation, notSent);
   // Issue #4673 (design §2-4): a replay is the first one's final answer already. Passed through
   // the wrapper again it would gain a `not_sent` this request has no record for.
   if (operation.answered) return sendAnswer;
+  // Issue #4961: before the first await below, so no other request sees one of them settled alone.
+  settleRouteNotSent(notSent, relay, ask, brief);
   // Issue #4344: a reserved ask learns how its send ended, and every answer after
   // the field was read says what became of it. No `ask`, nothing added.
-  const answered = ask.answer ? await withBody(sendAnswer, { ask: settleRouteAsk(ask, relay) }) : sendAnswer;
+  const answered = ask.answer ? await withBody(sendAnswer, { ask: settleRouteAsk(ask, relay, notSent) }) : sendAnswer;
   // Issue #4274: `brief` only when one was attached, a flag asked, or the delivery of
   // a claimed one is unknown — a send with neither answers byte for byte as before.
   const handled = brief.report ? await withBody(answered, { brief: brief.report }) : answered;
@@ -278,21 +289,63 @@ interface RouteAskState {
   turnOpenAtSend: boolean | null;
 }
 
+/** Issue #4344: whether the ask's send was not sent — the service not entered, stopped before any key, or recorded `not-sent`. */
+function askNotSent(ask: RouteAskState, relay: RouteRelayState): boolean {
+  return !relay.sent && (!ask.delivering || ask.notTyped || relay.attempt === 'not-sent');
+}
+
 /**
- * Issue #4344: the reserved ask's send outcome, recorded once, and the `ask` the
- * answer carries. Sent: the row and the turn reading. Not entered, or recorded
- * `not-sent`: `not_sent`. Anything else is `send_unknown` — never resent.
+ * Issue #4344: the reserved ask's send outcome, and the `ask` the answer carries. Sent: the
+ * row and the turn reading. Not sent (Issue #4961): recorded with the send's other records by
+ * {@link settleRouteNotSent}, and only read here — still `reserved` when that is not settled.
+ * Anything else is `send_unknown` — never resent.
  */
-function settleRouteAsk(ask: RouteAskState, relay: RouteRelayState): AskSendAnswer {
+function settleRouteAsk(ask: RouteAskState, relay: RouteRelayState, notSent: RouteNotSentState): AskSendAnswer {
   const answer = ask.answer as AskSendAnswer;
   if (!ask.askId) return answer;
+  const recorded = askNotSent(ask, relay);
+  if (recorded && notSent.settlement?.state !== 'settled') return answer;
   const db = getDbInstance();
   const sendState = relay.sent
     ? settleAskSend(db, ask.askId, { sendState: 'sent', sentMessageId: relay.sent.messageId, turnOpenAtSend: ask.turnOpenAtSend })
-    : settleAskSend(db, ask.askId, {
-        sendState: !ask.delivering || ask.notTyped || relay.attempt === 'not-sent' ? 'not_sent' : 'send_unknown',
-      });
+    : settleAskSend(db, ask.askId, recorded ? null : { sendState: 'send_unknown' });
   return sendState ? { ...answer, sendState } : answer;
+}
+
+/** Issue #4961: where this request's records that say "not sent" are settled. */
+interface RouteNotSentState {
+  /** The destination, once resolved: whose held settlements these join. */
+  at: { db: ReturnType<typeof getDbInstance>; seat: NotSentSeat } | null;
+  /** The one settlement of this request: the send service's, made under the input lock, or the route's. */
+  settlement: NotSentSettlement | null;
+}
+
+/** Issue #4961: the relay and the ask of a send that was not sent, those this request has. */
+function notSentParts(relayPart: NotSentPart | null | undefined, askId: string | null): NotSentPart[] {
+  return [...(relayPart ? [relayPart] : []), ...(askId ? [notSentAskPart(askId)] : [])];
+}
+
+/**
+ * Issue #4961: settle together what this request has to say "not sent". The send service did it
+ * with the brief under the input lock when it had claimed one; if that failed it is tried once
+ * more here, and a brief put back by it is no longer held. Otherwise the relay and the ask go in
+ * one transaction — each only if it says "not sent" itself. What still fails is left to the next
+ * send's entrance. Never throws, never awaits.
+ */
+function settleRouteNotSent(notSent: RouteNotSentState, relay: RouteRelayState, ask: RouteAskState, brief: RouteBriefState): void {
+  if (!notSent.at) return;
+  const { db, seat } = notSent.at;
+  const { settlement } = notSent;
+  if (settlement) {
+    retryNotSentSettlement(db, settlement);
+    if (brief.report?.reason === 'claim_held' && settlement.changed.brief === true) {
+      brief.report = { state: brief.report.state, boundaryId: brief.report.boundaryId };
+    }
+    return;
+  }
+  const relayPart = relay.sent ? null : relay.binding?.notSentPart(relay.attempt);
+  const parts = notSentParts(relayPart, askNotSent(ask, relay) ? ask.askId : null);
+  if (parts.length > 0) notSent.settlement = settleNotSentTogether(db, seat, parts);
 }
 
 /** Issue #4274: what the send service said about this send's brief. */
@@ -337,6 +390,7 @@ async function handleSend(
   brief: RouteBriefState,
   ask: RouteAskState,
   operation: RouteOperationState,
+  notSent: RouteNotSentState,
 ): Promise<NextResponse> {
   // Issue #4065: the input generation counter at the request's outermost
   // entry, before the body is read and before every wait below. A refusal of
@@ -409,6 +463,12 @@ async function handleSend(
     const briefPin = pinBriefRequest(db, briefWorktreePin, instanceId ?? cliToolId);
     // Issue #4116: in the same step as the resolution, before anything waits.
     const roleRosterMark = readRoleRosterMark(db, id, body);
+
+    // Issue #4961: what earlier sends to this destination left unsettled, before this one
+    // reserves or plans anything: the same ask again reads its end, and the brief can be carried.
+    const seat: NotSentSeat = { worktreeId: id, instanceId: instanceId ?? cliToolId };
+    notSent.at = { db, seat };
+    retryNotSentSettlements(db, seat);
 
     // Issue #4344: before any side effect — the reservation, or why there is none.
     const askPlan = await planAskForSend(db, body.ask, {
@@ -724,6 +784,13 @@ async function handleSend(
       inputBoundary: roleConditionBoundary(roleGate, roleTarget, relay.binding?.hooks()),
       // Issue #4344: the reserved ask's envelope goes on the typed text (M3); none without one.
       askEnvelopeId: ask.askId ?? undefined,
+      // Issue #4961: asked for only when nothing was sent, before the attempt is told (`onAttempt`).
+      notSentCompanions: {
+        parts: () => notSentParts(relay.binding?.notSentPart('not-sent'), ask.askId),
+        settledIn: (settlement) => {
+          notSent.settlement = settlement;
+        },
+      },
       operationKey: validated.value.operationKey,
     }));
 

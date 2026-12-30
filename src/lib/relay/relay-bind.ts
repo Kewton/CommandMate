@@ -51,6 +51,7 @@ import type {
   InputBoundaryKind,
 } from '@/lib/session/instance-input-lock';
 import type { SendAttemptState } from '@/lib/session/send-attempt-types';
+import type { NotSentPart } from '@/lib/session/not-sent-settlement';
 import { relayObservationSource, relayServerBootId } from '@/lib/relay/relay-boot';
 import type { RelayObsState } from '@/lib/relay/types';
 import { createLogger } from '@/lib/logger';
@@ -219,6 +220,11 @@ export class RelaySendBinding {
    * ledger. False when its write threw or moved nothing; {@link finishSettled} says it.
    */
   private dispatchHoldSettled = true;
+  /**
+   * Issue #4961: whether the settlement {@link notSentPart} went into moved the relay's row;
+   * null when none was asked for. False until that settlement commits.
+   */
+  private notSentSettled: boolean | null = null;
 
   constructor(
     private readonly db: Database.Database,
@@ -342,11 +348,14 @@ export class RelaySendBinding {
    * Issue #4535 (I4): {@link finish} with whether the ledger now says it. The
    * outcome is the attempt's fact and does not depend on the write: a settle that
    * throws or moves no row (the relay was closed meanwhile) is `settled: false`.
+   * Issue #4961: a `not_sent` whose write went into {@link notSentPart}'s settlement is only
+   * reported here — writing it now would settle the relay without the send's other records.
    */
   finishSettled(result: RelaySendResult): RelaySendSettlement {
     // Issue #4498: only a sent attempt is judged (and takes the entry); drop the rest.
     if (result.kind !== 'sent') observedTools.delete(this.target.relayId);
     const { outcome, write } = this.decide(result);
+    if (outcome === 'not_sent' && this.notSentSettled !== null) return { outcome, settled: this.notSentSettled };
     // No write of its own: the dispatch's hold, written when it failed, says it.
     if (write === null) return { outcome, settled: this.dispatchHoldSettled };
     try {
@@ -358,6 +367,25 @@ export class RelaySendBinding {
       });
       return { outcome, settled: false };
     }
+  }
+
+  /**
+   * Issue #4961: this relay's part of settling a send that was not sent, for a caller that puts
+   * it in that settlement at once. Null when the relay does not say `not_sent` of a failure
+   * recorded as `attempt` (a dispatch may have delivered): {@link finishSettled} records that alone.
+   */
+  notSentPart(attempt: SendAttemptState | null): NotSentPart | null {
+    const { outcome, write } = this.decide({ kind: 'failed', attempt });
+    if (outcome !== 'not_sent' || write === null) return null;
+    this.notSentSettled = false;
+    return {
+      record: 'relay',
+      id: this.target.relayId,
+      apply: (db) => settleRelaySendState(db, write),
+      committed: (changed) => {
+        this.notSentSettled = changed;
+      },
+    };
   }
 
   /** The outcome of `result`, and the ledger write that records it (null for none). */

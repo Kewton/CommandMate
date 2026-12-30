@@ -16,6 +16,7 @@ import {
   reserveAsk,
 } from '@/lib/db/ask-correlation-db';
 import { createLogger } from '@/lib/logger';
+import type { NotSentPart } from '@/lib/session/not-sent-settlement';
 import type { AskSendAnswer, AskSendState } from '@/types/ask-correlation';
 import { applyCarriedAskEvidence, askAttributionCapable, askBodyDigest, isAskCommandBody } from './ask-correlation';
 
@@ -87,21 +88,38 @@ export async function planAskForSend(
 }
 
 /**
+ * Issue #4961: the ask's part of settling a send that was not sent. Evidence carried through
+ * the reservation needs no judging here: `not_sent` ends the ask's attribution itself.
+ */
+export function notSentAskPart(askId: string): NotSentPart {
+  return {
+    record: 'ask',
+    id: askId,
+    apply: (db) => recordAskSendOutcome(db, askId, { sendState: 'not_sent' }),
+  };
+}
+
+/**
  * Record how a reserved ask's send ended (§4 `recordSendOutcome`), after the
  * input. Never throws: the send already happened, and its answer must not turn
  * into a failure because the ledger could not be written.
  *
- * @returns The send state written (for the answer), or null when nothing was
+ * Issue #4961: `outcome` null — already recorded, by the settlement {@link notSentAskPart}
+ * went into — writes nothing and only reads the row for the answer.
+ *
+ * @returns The send state the row has now (for the answer), or null when it could not be written or read
  */
 export function settleAskSend(
   db: Database.Database,
   askId: string,
-  outcome: { sendState: Exclude<AskSendState, 'reserved'>; sentMessageId?: string | null; turnOpenAtSend?: boolean | null },
+  outcome: { sendState: Exclude<AskSendState, 'reserved'>; sentMessageId?: string | null; turnOpenAtSend?: boolean | null } | null,
 ): AskSendState | null {
   try {
-    recordAskSendOutcome(db, askId, outcome);
-    // I8: evidence carried through the reservation is judged now (cells 4・5).
-    applyCarriedAskEvidence(db, askId);
+    if (outcome) {
+      recordAskSendOutcome(db, askId, outcome);
+      // I8: evidence carried through the reservation is judged now (cells 4・5).
+      applyCarriedAskEvidence(db, askId);
+    }
     return getAskCorrelation(db, askId)?.sendState ?? null;
   } catch (error) {
     logger.warn('ask-correlation-send-outcome-failed', { askId, error: error instanceof Error ? error.message : String(error) });
