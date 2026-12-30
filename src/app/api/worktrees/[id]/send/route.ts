@@ -515,7 +515,7 @@ async function handleSend(
     const ownership = await checkSessionOwnership(sessionName, worktree.path);
     if (ownership.verdict === 'foreign') {
       recordNotSent('foreign-session');
-      return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+      return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
     }
 
     // Issue #4115: a role this send names is validated and saved here, before the

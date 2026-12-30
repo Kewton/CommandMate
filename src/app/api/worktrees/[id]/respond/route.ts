@@ -355,7 +355,7 @@ export async function POST(
         // not this prompt's pane. Refused before anything is typed or recorded.
         const ownership = await checkSessionOwnership(sessionName, worktree.path);
         if (ownership.verdict === 'foreign') {
-          return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+          return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
         }
 
         // Issue #3907: a person is answering at the pane, as on `/prompt-response`

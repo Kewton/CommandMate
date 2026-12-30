@@ -559,7 +559,7 @@ export async function POST(
       const sessionName = resolveSessionName(cliToolId, id, instanceId);
       const ownership = await checkSessionOwnership(sessionName, worktree.path);
       if (ownership.verdict === 'foreign') {
-        return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+        return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
       }
 
       // Issue #4466 PR1a: what ran after the last await — the shutdown, `onlyIfOff`, the

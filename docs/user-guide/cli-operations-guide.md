@@ -982,7 +982,8 @@ API は `POST /api/relays/:id/resolve`（本文 `{ "payloadId", "attemptId", "ac
 - **欄**: `GET /api/relays`（`owed`・`awaiting`・`open`・`held`）と `GET /api/relays/:id` の各 relay に
   `lastDeliveryBlock`（`{ reason, kind, payloadId, observedAt }`）が付きます。`reason` は `prompt_waiting`
   （A の確認の案内）・`generating`（A が生成中）・`session_stopped`（A のセッションが止まっている）・
-  `foreign_session`（同じ名前のセッションが別のサーバーのもの）です。いまの状態ではなく、`observedAt` の時刻の
+  `foreign_session`（同じ名前のセッションが別のサーバーのもの。tmux が答えず、どのサーバーのものか確かめられない
+  ときも同じ値。Issue #5027）です。いまの状態ではなく、`observedAt` の時刻の
   試行で見たことです。案内を閉じると、次の配送の周回（約 15 秒ごと）で配送されて消え、画面は 20 秒ごとの読み直しで追従します
 - **対象の payload**: いまの payload（`kind`・`payloadId`）に対する観測だけを出します。payload が置き換わった・
   配送された・取り消された・期限切れになった・保留（`deliveryHold`）になったときは `null` です
@@ -3124,8 +3125,12 @@ tmux が答えず、セッションの状態が分からないだけのときは
   Enter の後に聞けないまま期限が来れば exit 41 です（答えが届いたか分かりません。打ち直す前に画面を見てください）。
   矢印キーの後に聞けないまま期限が来れば、Enter を打たずに exit 41 です（`highlight_not_reached`。答えは確定していません。選択の位置だけ動いていることがあります）
 - ブラウザで開いたばかりの端末の枠は、読めるまで接続中の表示のままです（「動いていない」とは出ません）
-- 送信の前などの**持ち主の確認**に tmux が答えないときは、上の 409 のままです。`send`・`capture --pane`・停止などと、`capture` の API で
-  持ち主を確かめる `attach` では、自分のサーバーのセッションでも「別の CommandMate サーバのもの」と出ることがあります
+- 送信の前などの**持ち主の確認**に tmux が答えないときは、503 ではなく、上と同じ 409（`code` も同じ `session_owned_by_other_server`）で
+  断ります。ただし本文に `unreadable: true` が付き、`send`・`capture --pane`・停止などは「別の CommandMate サーバのもの」ではなく、
+  「tmux が答えず、どのサーバーのセッションか確かめられなかった」という意味の英語を出します（exit 99 は同じ）。断られた要求が
+  頼んだ事は、していません。少し待ってから打ち直してください。`attach` も同じ理由を出し、
+  上の「持ち主を確かめられなかった」ときと同じく read-only で attach し、`--live` と tmux の中からの切り替えは断ります。
+  CLI とサーバーのどちらかがこの版より古いときは、今までどおり「別の CommandMate サーバのもの」と出ます
 
 ### セッション名を知る
 

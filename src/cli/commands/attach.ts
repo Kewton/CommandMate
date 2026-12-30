@@ -160,12 +160,13 @@ async function resolveAttachSessionName(
  *   about a DIFFERENT name than the one `attach` connects to (`other-name`), or
  *   gave no ownership answer at all (`no-answer`: any non-2xx such as the 404
  *   for a namespaced session that does not exist, a server older than #2865,
- *   no server).
+ *   no server), or refused this very name because tmux did not answer it
+ *   (`no-tmux-answer`, Issue #5027).
  */
 export type AttachOwnership =
   | { verdict: 'owned' }
   | { verdict: 'foreign'; payload: ApiErrorPayload }
-  | { verdict: 'unconfirmed'; why: 'other-name' | 'no-answer'; checkedName: string | null };
+  | { verdict: 'unconfirmed'; why: 'other-name' | 'no-answer' | 'no-tmux-answer'; checkedName: string | null };
 
 /**
  * Ask the server whether the session `attach` is about to open is its own
@@ -219,6 +220,7 @@ export async function checkAttachOwnership(
       const payload = error.payload ?? { code: FOREIGN_SESSION_ERROR_CODE };
       const checkedName = typeof payload.sessionName === 'string' ? payload.sessionName : null;
       if (checkedName === target.sessionName || (checkedName === null && target.published)) {
+        if (payload.unreadable === true) return { verdict: 'unconfirmed', why: 'no-tmux-answer', checkedName };
         return { verdict: 'foreign', payload };
       }
       return { verdict: 'unconfirmed', why: 'other-name', checkedName };
@@ -230,7 +232,7 @@ export async function checkAttachOwnership(
 /**
  * What to do with an attach the server did not vouch for (Issue #3334): a
  * session another server owns (`foreign`), or one whose owner could not be
- * confirmed because the server checked a different name (`unconfirmed`).
+ * confirmed (`unconfirmed`: the server checked a different name, or could not tell).
  *
  * Attaching is the one path where the operator named the session themselves,
  * and looking at it can be what they came for — so the attach is not refused,
@@ -252,12 +254,15 @@ export function planGuardedAttach(
 ): { proceedReadOnly: boolean; lines: string[] } {
   const reason = ownership.verdict === 'foreign'
     ? foreignSessionMessage(ownership.payload)
-    : `Could not confirm that tmux session "${sessionName}" is this CommandMate server's: `
-      + (ownership.why === 'no-answer'
-        ? 'the server gave no ownership answer for it (an older server, a session it does not have, or no server).'
-        : ownership.checkedName
-          ? `the server checked "${ownership.checkedName}", not that name.`
-          : 'the server did not publish the session name it uses, so its check was about a different name.');
+    : ownership.why === 'no-tmux-answer'
+      ? `Could not confirm that session "${sessionName}" is this CommandMate server's: `
+        + 'the server got no answer from tmux. Try again in a moment.'
+      : `Could not confirm that tmux session "${sessionName}" is this CommandMate server's: `
+        + (ownership.why === 'no-answer'
+          ? 'the server gave no ownership answer for it (an older server, a session it does not have, or no server).'
+          : ownership.checkedName
+            ? `the server checked "${ownership.checkedName}", not that name.`
+            : 'the server did not publish the session name it uses, so its check was about a different name.');
   if (options.live) {
     return {
       proceedReadOnly: false,
