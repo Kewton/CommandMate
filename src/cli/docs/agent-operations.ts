@@ -42,12 +42,14 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     waiting  - Confirmation prompt active (Yes/No, etc.)
 
   REASON values (Issue #1926):
-    The evidence behind the STATUS beside it. '<reason> (no evidence)' marks a
-    frame the detection layer could not classify, so the STATUS is a fallback
-    rather than a reading. '-' means the server gives no reason: it predates
-    #1926, the session is not running, or the tool has two or more instances and
-    the per-tool aggregate dropped it. 'commandmate ls --json' keeps the
-    per-tool rows under sessionStatusByCli.<tool>.
+    The evidence behind the STATUS beside it. '<reason> (no evidence)' means
+    nothing positive backs that STATUS: the screen could not be classified, or
+    no answer came from tmux (STATUS is then usually ready, which does not mean
+    finished), or it was classified and no rule vouches for it (input_prompt).
+    '-' means the server gives no reason: it predates #1926, the session is not
+    running, its screen could not be captured, or the tool has two or more
+    instances and the per-tool aggregate dropped it. 'commandmate ls --json' has
+    each instance's under sessionStatusByInstance.<id>.
 
   AUTO_YES values (Issue #2575):
     Time left on the instance that will lose Auto-Yes FIRST, among the instances

@@ -57,8 +57,9 @@ export type BranchWaitingKind = 'prompt' | 'menu' | 'unclassified';
 export const EXITED_STATUS_REASON = 'exited';
 
 /**
- * The status word the breakdown tooltip prints for an instance whose frame no
- * rule could classify (Issue #2775), in place of the `ready` its triple derives.
+ * The status word the breakdown tooltip prints for an instance whose status
+ * could not be told (`isUnclassified`, Issue #2775), in place of the `ready` its
+ * triple derives.
  *
  * Not a `BranchStatus` member, and deliberately so: a sixth value would ripple
  * into the colours, the sort order (`STATUS_PRIORITY`) and the emphasis tiers,
@@ -303,8 +304,8 @@ export interface SidebarBranchItem {
    */
   exitedInstanceIds?: string[];
   /**
-   * Agent-instance ids whose frame no rule could classify (Issue #2775), i.e.
-   * whose `cliStatus` entry is a `ready` that nothing actually read.
+   * Agent-instance ids whose status could not be told (`isUnclassified`, Issue
+   * #2775), i.e. whose `cliStatus` entry is a `ready` that nothing actually read.
    *
    * Same shape and same reasoning as {@link exitedInstanceIds}: the entry keeps
    * the `BranchStatus` its triple derives, and this list is what the row reads

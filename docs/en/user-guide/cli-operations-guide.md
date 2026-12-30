@@ -136,20 +136,21 @@ commandmate-main       main                  idle     -                         
 ### REASON Column (Issue #1926)
 
 The **evidence** behind the STATUS beside it. The same `ready` can mean "the agent came back to its
-composer" (`input_prompt`) or "the frame could not be read and the output stopped" (`no_recent_output`,
-which is shown with `running`) — two different things the table could not tell apart before.
+composer" (`input_prompt`) or "the frame could not be classified and the output stopped"
+(`no_recent_output (no evidence)`) — two different things that STATUS alone cannot tell apart.
 
 | Value | Meaning |
 |---|---|
 | `input_prompt` | A composer (input prompt) was detected |
 | `thinking_indicator` | A thinking indicator was detected |
 | `prompt_detected` | A confirmation prompt was parsed |
-| `<reason> (no evidence)` | **No positive evidence** (`statusEvidence: 'none'`). The STATUS beside it is a fallback rather than a reading. This covers a frame the detection layer could not classify (`running` with reason `no_recent_output` / `unknown_frame` / `default`) and also a classified frame with no positive proof (for example an idle composer no tool-specific rule vouches for, `input_prompt`) |
-| `-` | The server gives no reason: it predates #1926, the session is not running, or the tool has two or more instances and the aggregate dropped the reason |
+| `<reason> (no evidence)` | **No positive evidence** (`statusEvidence: 'none'`). The STATUS beside it is a fallback rather than a reading. There are three cases. (1) The frame could not be classified (reason `no_recent_output` / `unknown_frame` / `default`; STATUS is normally `ready`, and `running` while codex's hooks say its turn is still open). (2) tmux did not answer, so the screen could not be read (reason and STATUS as in (1); Issue #5027). (3) The frame was classified, with no positive proof (for example an idle composer no tool-specific rule vouches for, `input_prompt`) |
+| `-` | The server gives no reason: it predates #1926, the session is not running, its screen could not be captured, or the tool has two or more instances and the aggregate dropped the reason |
 
-> A `(no evidence)` row does not mean "finished". Check the raw pane with
-> `commandmate capture <id> --pane`. When the same state holds for 60 seconds,
-> `commandmate wait` returns exit 10 (`type: 'unclassified'`).
+> A `(no evidence)` row does not prove "finished". Check the raw pane with
+> `commandmate capture <id> --pane`. `commandmate wait` returns exit 10 (`type: 'unclassified'`) when (1)
+> holds for 60 seconds, and exit 99 when (2) stays unreadable past 60 seconds. (3) is a classified frame, so it
+> leads to neither.
 
 `--json` passes **the server's row through verbatim**: the reason and the evidence live under
 `sessionStatusByCli.<tool>` and are not lifted to the top level, so the payload matches
@@ -162,7 +163,7 @@ commandmate ls --json \
 
 | Field | Meaning |
 |---|---|
-| `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including a frame that could not be read) |
+| `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including when the screen could not be read) |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | The scraper's reason code. Whether the pane is working (`isProcessing`) also folds in the agent's own hooks (`Stop` and the rest) by the rules `capture --json` applies, so right after a `Stop` it can read `isProcessing: false` while the working row is still on screen and this reason still says `thinking_indicator` (Issue #3377) |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | The last **positively confirmed** status and when. Held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
 | `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. The `ls` table has no mark for it (Issue #5027) |

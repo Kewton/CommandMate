@@ -47,6 +47,7 @@ import {
   forgetEndedSession,
   forgetReplacedSession,
   heldStatus,
+  readDisplayLiveness,
   recheckSession,
   type SessionListReading,
 } from '@/lib/cli-tools/session-display-snapshot';
@@ -105,6 +106,10 @@ const logger = createLogger('lib/session/worktree-status-helper');
  * (and, for claude, only after `isSessionHealthy` agrees), so a worktree with
  * nothing running costs zero captures however many tools exist.
  *
+ * Since Issue #5027 the two reads of a session share a screen, taken or cached,
+ * so these count what was asked for; tmux is reached at most that often, except
+ * when the screen could not settle the liveness and one more is taken.
+ *
  * Passed in and mutated rather than returned, so that adding instrumentation
  * does not change `WorktreeSessionStatus` — which is published verbatim to
  * every client of `GET /api/worktrees`.
@@ -112,16 +117,15 @@ const logger = createLogger('lib/session/worktree-status-helper');
 export interface StatusDetectionMetrics {
   /** Probes constructed: one per CLI tool primary, plus one per alias instance. */
   probeCount: number;
-  /** `capture-pane` calls actually issued (throwing ones included). */
+  /** Screens asked for to read a status from (throwing ones included). */
   captureCount: number;
   /**
-   * Liveness probes actually issued — one `capture-pane` each.
+   * Liveness probes made.
    *
    * Issue #2070 widened this from "claude primaries/aliases only": the check it
-   * counts is no longer claude's alone, so a worktree with a running codex now
-   * costs the same two round trips a running claude has always cost. It is
-   * still one probe per RUNNING session and zero for a worktree with nothing
-   * running, which is the property this counter exists to make visible.
+   * counts is no longer claude's alone. It is still one probe per RUNNING
+   * session and zero for a worktree with nothing running, which is the property
+   * this counter exists to make visible.
    */
   healthCheckCount: number;
 }
@@ -218,7 +222,9 @@ export interface CliToolSessionStatus {
    * **The key is omitted rather than set to null when nothing is known**, for
    * the reason {@link model} gives: these objects are compared with `toEqual` in
    * existing suites, and a session that is not running (or whose capture threw)
-   * has no frame to have read. Same per-instance rule too — see
+   * has no frame to have read. One status has the key without a frame (Issue
+   * #5027): the session is on the list, its liveness could not be read, and no
+   * earlier status is held. Same per-instance rule too — see
    * {@link mergeSessionStatus}.
    */
   statusEvidence?: StatusEvidence;
@@ -231,7 +237,8 @@ export interface CliToolSessionStatus {
    * REASON column.
    *
    * Deliberately the SCRAPER's reason, not a `hook_` one: the reason is read
-   * from `detectSessionStatus` alone, and labelling a scraper verdict with a
+   * from `detectSessionStatus` alone (but for the status without a frame that
+   * {@link statusEvidence} names, which is `default`), and labelling a scraper verdict with a
    * structured reason would misreport which layer decided. The merged reason is
    * on `CurrentOutputResponse.sessionStatusReason`. Since Issue #3377 the
    * agent's turn is folded into `isProcessing` (through `mergeStructuredStatus`,
@@ -256,7 +263,8 @@ export interface CliToolSessionStatus {
    * NOT `statusEvidence === 'none'`: an idle composer whose idle rule declined
    * to vouch for it is `'none'` and classified (Issue #2011).
    *
-   * **Present, and `true`, only for an unclassified frame; omitted otherwise** —
+   * **Present, and `true`, only for an unclassified frame and for the status
+   * without one that {@link statusEvidence} names; omitted otherwise** —
    * the key-omission rule {@link model} follows, for its reason (existing suites
    * compare these objects with `toEqual`), so every classified status object is
    * byte-identical to its pre-#2775 self. Unlike the four #1926 fields it
@@ -577,11 +585,13 @@ interface InstanceFrameState {
   // Issue #1926: what the frame said and whether it said it positively. Both
   // stay null when there was no frame to read — the session is not running, or
   // the capture threw — and the keys are then omitted from the result, which is
-  // the same rule `model` follows and for the same reason.
+  // the same rule `model` follows and for the same reason. One case without a
+  // frame sets these two and `isUnclassified` (Issue #5027): the session is on
+  // the list, its liveness could not be read, and no earlier status is held.
   statusEvidence: StatusEvidence | null;
   sessionStatusReason: string | null;
-  // Issue #2775: whether no rule could read the frame. False when there was no
-  // frame to read, like the two above, and published only when true.
+  // Issue #2775: whether no rule could read the frame. Without a frame it is
+  // false, but for the case above, and it is published only when true.
   isUnclassified: boolean;
   // Issue #3798: the frame as the waiting episodes read it (whether only a
   // person can end the wait, and which prompt it shows). Null when there was no
@@ -968,12 +978,27 @@ async function detectInstanceSessionStatus(
     }
   }
 
+  let ownFrameAt: number | null = null;
   if (isRunning && startingSince === null) {
     if (metrics) metrics.healthCheckCount++;
-    const liveness = await probeToolSessionLiveness(sessionName, cliToolId);
+    const { verdict: liveness, ownFrameAt: takenAt } =
+      listReading !== undefined
+        ? await readDisplayLiveness(sessionName, cliToolId, listReading)
+        : { verdict: await probeToolSessionLiveness(sessionName, cliToolId), ownFrameAt: null };
+    ownFrameAt = takenAt;
     if (!liveness.alive) {
       if (listReading !== undefined) {
-        if (liveness.unreadable) return held() ?? unreadInstanceStatus(frame, instance, false);
+        if (liveness.unreadable) {
+          const kept = held();
+          if (kept !== null) return kept;
+          // The list said that the session is there; what it does is not known.
+          // The reason says so where there is no word for it: `commandmate ls`
+          // prints `ready`, which alone would read as "finished".
+          frame.isUnclassified = true;
+          frame.statusEvidence = 'none';
+          frame.sessionStatusReason = STATUS_REASON.DEFAULT;
+          return unreadInstanceStatus(frame, instance, true);
+        }
         forgetEndedSession(sessionName, listReading);
       }
       isRunning = false;
@@ -996,13 +1021,19 @@ async function detectInstanceSessionStatus(
       // status poll does not instantiate all seven tools for one number.
       const captureLines = resolveCaptureSpec(cliToolId).statusLines;
       // Issue #2060: counted BEFORE the await, so a capture that throws is still
-      // counted as a tmux round-trip that was paid for.
+      // counted. It is what was asked for: one the cache answers does not go to tmux.
       if (metrics) metrics.captureCount++;
       const captured = await captureObservedFrame(() =>
         captureSessionOutput(worktreeId, cliToolId, captureLines, instanceId),
       );
       const output = captured.frame;
       frameTime = captured.frameTime;
+      // Issue #5027: from the cache, but put there by this very probe, after its
+      // start. Without this a wait that opens in the millisecond the last one
+      // closed in would be missed.
+      if (ownFrameAt !== null && frameTime.frameCapturedAt === ownFrameAt) {
+        frameTime = { ...frameTime, frameFetchedAfterStart: true };
+      }
       // Issue #5027: exactly `''` is what a timed-out capture leaves. A blank pane
       // is not that: tmux prints a newline for each of its rows.
       screen = output === '' ? 'empty' : 'captured';
