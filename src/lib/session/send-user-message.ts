@@ -245,6 +245,11 @@ export type SendBriefParams =
        * `decline`, its one row may stand in for `briefBoundary` (the brief's plan decides).
        */
       briefLaunch?: LaunchBoundaryRecord | null;
+      /**
+       * Issue #4961: boundaries the send route's entrance put back after a choice of the screen,
+       * for this send. A plain `auto` does not carry their brief: nobody was asked about it.
+       */
+      briefUnasked?: readonly string[];
     };
 
 /** What {@link sendUserMessage} takes: the parameters and the brief's. */
@@ -501,6 +506,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     ...('briefDetail' in params && params.briefDetail ? { detail: params.briefDetail } : {}),
     ...('briefBoundary' in params && params.briefBoundary ? { boundaryId: params.briefBoundary } : {}),
     ...('briefLaunch' in params && params.briefLaunch ? { launched: params.briefLaunch } : {}),
+    ...('briefUnasked' in params && params.briefUnasked ? { unaskedBoundaryIds: params.briefUnasked } : {}),
     notSentCompanions: params.notSentCompanions,
     content,
     typedBody: (text) => typedBodyFor(cliTool, text, absoluteImagePath),

@@ -328,9 +328,11 @@ function notSentParts(relayPart: NotSentPart | null | undefined, askId: string |
 /**
  * Issue #4961: settle together what this request has to say "not sent". The send service did it
  * with the brief under the input lock when it had claimed one; if that failed it is tried once
- * more here, and a brief put back by it is no longer held. Otherwise the relay and the ask go in
- * one transaction — each only if it says "not sent" itself. What still fails is left to the next
- * send's entrance. Never throws, never awaits.
+ * more here. Settled after a failure, by this or by another send's entrance, the brief's claim is
+ * let go whether or not its row changed, so it is no longer said to be held; one settled at once
+ * with no row changed still is. Otherwise the relay and the ask go in one transaction — each only
+ * if it says "not sent" itself. What still fails is left to the next send's entrance. Never
+ * throws, never awaits.
  */
 function settleRouteNotSent(notSent: RouteNotSentState, relay: RouteRelayState, ask: RouteAskState, brief: RouteBriefState): void {
   if (!notSent.at) return;
@@ -338,7 +340,7 @@ function settleRouteNotSent(notSent: RouteNotSentState, relay: RouteRelayState, 
   const { settlement } = notSent;
   if (settlement) {
     retryNotSentSettlement(db, settlement);
-    if (brief.report?.reason === 'claim_held' && settlement.changed.brief === true) {
+    if (brief.report?.reason === 'claim_held' && settlement.wasHeld && settlement.state === 'settled') {
       brief.report = { state: brief.report.state, boundaryId: brief.report.boundaryId };
     }
     return;
@@ -465,10 +467,11 @@ async function handleSend(
     const roleRosterMark = readRoleRosterMark(db, id, body);
 
     // Issue #4961: what earlier sends to this destination left unsettled, before this one
-    // reserves or plans anything: the same ask again reads its end, and the brief can be carried.
+    // reserves or plans anything: the same ask again reads its end, and the brief can be carried —
+    // but not unasked, when it is back from a choice of the screen (`briefUnasked`).
     const seat: NotSentSeat = { worktreeId: id, instanceId: instanceId ?? cliToolId };
     notSent.at = { db, seat };
-    retryNotSentSettlements(db, seat);
+    const briefUnasked = retryNotSentSettlements(db, seat);
 
     // Issue #4344: before any side effect — the reservation, or why there is none.
     const askPlan = await planAskForSend(db, body.ask, {
@@ -769,6 +772,7 @@ async function handleSend(
       briefBoundary: body.briefBoundary,
       // Issue #4610: never from the body — what this request's own start opened.
       briefLaunch: launched,
+      briefUnasked,
       onBrief: (report) => {
         brief.report = report;
       },

@@ -41,6 +41,8 @@ export interface NotSentSeat {
 export interface NotSentPart {
   record: NotSentRecord;
   id: string;
+  /** A brief the person chose about on the screen: {@link retryNotSentSettlements} says when it is back. */
+  chosenOnScreen?: true;
   /**
    * Write it, synchronously, with the same IDs and tokens on every try. Answers whether a
    * row changed; none is not a failure (it was closed meanwhile). A throw rolls all back.
@@ -57,6 +59,8 @@ export interface NotSentSettlement {
   readonly seat: NotSentSeat;
   readonly parts: readonly NotSentPart[];
   state: 'settled' | 'pending' | 'dropped';
+  /** Whether its first try failed, so that it was held for another. Stays true once settled. */
+  wasHeld: boolean;
   /** Once settled: whether each record's row changed. */
   changed: Partial<Record<NotSentRecord, boolean>>;
 }
@@ -98,6 +102,7 @@ function tell(settlement: NotSentSettlement, notify: (part: NotSentPart) => void
 }
 
 function hold(settlement: NotSentSettlement): void {
+  settlement.wasHeld = true;
   const key = seatKey(settlement.seat);
   const held = heldBySeat.get(key) ?? [];
   held.push(settlement);
@@ -142,6 +147,7 @@ export function settleNotSentTogether(db: Database.Database, seat: NotSentSeat, 
     seat,
     parts: [...parts].sort((a, b) => RECORD_ORDER.indexOf(a.record) - RECORD_ORDER.indexOf(b.record)),
     state: 'pending',
+    wasHeld: false,
     changed: {},
   };
   trySettle(db, settlement);
@@ -159,15 +165,24 @@ export function retryNotSentSettlement(db: Database.Database, settlement: NotSen
 /**
  * The entrance of a send: try again what earlier sends to this seat left, oldest first.
  * One that fails does not keep the next from its try, and none refuses this send.
+ *
+ * Answers the IDs of the briefs put back here that the person had chosen about on the screen: the
+ * screen looked before they were back and did not ask, so this send must not carry them unasked.
  */
-export function retryNotSentSettlements(db: Database.Database, seat: NotSentSeat): void {
+export function retryNotSentSettlements(db: Database.Database, seat: NotSentSeat): string[] {
+  const unasked: string[] = [];
   const held = heldBySeat.get(seatKey(seat));
-  if (!held) return;
+  if (!held) return unasked;
   const enteredAt = Date.now();
   for (const settlement of [...held]) {
-    if (Date.now() - enteredAt >= NOT_SENT_RETRY_BUDGET_MS) return;
+    if (Date.now() - enteredAt >= NOT_SENT_RETRY_BUDGET_MS) break;
     retryNotSentSettlement(db, settlement);
+    if (settlement.changed.brief !== true) continue;
+    for (const part of settlement.parts) {
+      if (part.record === 'brief' && part.chosenOnScreen) unasked.push(part.id);
+    }
   }
+  return unasked;
 }
 
 /** Test hook: forget what is held (a "restarted" server). */

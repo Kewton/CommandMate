@@ -538,6 +538,11 @@ export interface SendBriefInput {
   launched?: { previous: { id: string; state: string } | null; openedIds: readonly string[] } | null;
   /** Issue #4961: the send's other records, put back in the same transaction as a claim not sent. */
   notSentCompanions?: NotSentCompanions;
+  /**
+   * Issue #4961: rows this request's entrance put back after a choice of the screen. The screen
+   * looked before they were back and asked nothing, so a plain `auto` leaves them for the next one.
+   */
+  unaskedBoundaryIds?: readonly string[];
 }
 
 /**
@@ -849,6 +854,8 @@ export class SendBrief {
         this.skip(current.id, 'incarnation_changed', 'plan.dead-row');
         return;
       }
+      // Issue #4961: not carried unasked. The row stays `pending` (the screen asks next time), unreported.
+      if (mode === 'auto' && !this.strict && usable && current && this.input.unaskedBoundaryIds?.includes(current.id)) return;
       if (this.strict && current) {
         boundary = { id: current.id, kind: current.kind, late: current.late, openedAt: current.openedAt, existing: true };
       } else if (usable && current) {
@@ -1262,6 +1269,7 @@ export class SendBrief {
     const brief: NotSentPart = {
       record: 'brief',
       id: boundaryId,
+      ...(this.strict ? { chosenOnScreen: true as const } : {}),
       apply: (on) => {
         let changed = false;
         const verdict = this.write('settle.claim', on, () => {
