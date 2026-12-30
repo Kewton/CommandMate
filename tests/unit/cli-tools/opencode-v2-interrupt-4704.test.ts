@@ -13,7 +13,10 @@
  * reads the requests that go out and the keys that are typed, in one order
  * (`events`), not a mock standing in for either.
  *
- * Rows T1–T17 are the ones the Issue's plan and its review list.
+ * Rows T1–T18 are the ones the Issue's plan and its review list. Rows A1–A12 are
+ * the approval a conversation is waiting on: stopping it takes the approval off the
+ * server's list but leaves its dialog on the screen (seen on 2.6.7), so it is
+ * rejected first.
  *
  * @vitest-environment node
  */
@@ -71,6 +74,10 @@ const SECOND = { port: 4322, password: 'pw-of-the-second' };
 const S1 = 'ses_d5f8f2646ffevPF4thQgo981Nt';
 const S2 = 'ses_d5f8f2646ffevPF4thQgo982Nt';
 const S3 = 'ses_d5f8f2646ffevPF4thQgo983Nt';
+const P1 = 'per_2c5c39b65001b20M3HRBQseJh1';
+const P2 = 'per_2c5c39b65001b20M3HRBQseJh2';
+/** The file an approval is about: part of what it holds, so not for the log. */
+const APPROVAL_FILE = 'probe-4704.txt';
 
 /** An HTTP answer, or a server that never answers / is not there. */
 type Answer = { status: number; body: string } | 'timeout' | 'refused';
@@ -80,11 +87,36 @@ const active = (...ids: string[]): Answer => ok({ data: Object.fromEntries(ids.m
 const STOPPED = ok({ interrupted: true });
 const NOT_RUNNING = ok({ interrupted: false });
 
+/**
+ * One entry of `GET /api/session/{id}/permission`: the fields `permission.asked` carried on
+ * OpenCode 2.6.7 (2026-12-30). That list itself has not been captured with an approval in it.
+ */
+const approval = (id: string, sessionID: string, directory = '/repo/wt-4704'): Record<string, unknown> => ({
+  id,
+  sessionID,
+  action: 'edit',
+  resources: [`${directory}/${APPROVAL_FILE}`],
+  save: ['*'],
+  metadata: { files: [{ file: APPROVAL_FILE, patch: '-probe\n+hello\n', status: 'modified' }] },
+  source: { type: 'tool', messageID: 'msg_2c5c39b5d001iq97yE2gOB3UHm', id: 'call_1798614260576' },
+});
+const waiting = (sessionID: string, ...ids: string[]): Answer => ok({ data: ids.map((id) => approval(id, sessionID)) });
+const REJECTED: Answer = { status: 204, body: '' };
+/** Somebody else answered it, or it is gone. */
+const GONE: Answer = { status: 404, body: '{"_tag":"PermissionNotFoundError"}' };
+
 interface Script {
   /** The answers to `GET /api/session/active`, in turn. One more read than this is an error. */
   active: Answer[];
   /** The answers to each conversation's `POST …/interrupt`, in turn; one more POST than this is an error. */
   stop?: Record<string, Answer | Answer[]>;
+  /**
+   * The answer to a conversation's `GET …/permission`: none waiting, unless it is given here.
+   * It is read once: a second read of it is an error.
+   */
+  approvals?: Record<string, Answer>;
+  /** The answer to each approval's `POST …/reply`, once; an approval that is not here has none. */
+  reply?: Record<string, Answer>;
 }
 
 /** One is stopped and running again, the other is never confirmed. */
@@ -93,19 +125,40 @@ const LEFT_RUNNING: Script = {
   stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, NOT_RUNNING] },
 };
 
+/** Its approval is rejected, and by the stop nothing is running. */
+const APPROVAL_REJECTED: Script = {
+  active: [active(S1)],
+  stop: { [S1]: NOT_RUNNING },
+  approvals: { [S1]: waiting(S1, P1) },
+  reply: { [P1]: REJECTED },
+};
+const APPROVAL_GONE: Script = { ...APPROVAL_REJECTED, active: [active(S1), active(S1)], reply: { [P1]: GONE } };
+
 const requests: { url: string; init: RequestInit }[] = [];
 
 function serve(script: Script): void {
   const reads = [...script.active];
   const stops = new Map(Object.entries(script.stop ?? {}).map(([id, replies]) => [id, Array.isArray(replies) ? [...replies] : [replies]]));
+  const lists = new Map(Object.keys(script.stop ?? {}).map((id) => [id, [script.approvals?.[id] ?? waiting(id)]]));
+  const replies = new Map(Object.entries(script.reply ?? {}).map(([id, answer]) => [id, [answer]]));
+  const answerTo = (method: string | undefined, path: string): Answer | undefined => {
+    if (method === 'GET' && path === '/api/session/active') return reads.shift();
+    const [, id, route] = /^\/api\/session\/([^/]+)\/(.+)$/.exec(path) ?? [];
+    if (id === undefined) return undefined;
+    const conversation = decodeURIComponent(id);
+    if (method === 'GET' && route === 'permission') return lists.get(conversation)?.shift();
+    // With or without a query: which one it is, the rows read off the URL.
+    if (method === 'POST' && route.split('?')[0] === 'interrupt') return stops.get(conversation)?.shift();
+    const approvalId = /^permission\/([^/]+)\/reply$/.exec(route)?.[1];
+    return method === 'POST' && approvalId !== undefined ? replies.get(decodeURIComponent(approvalId))?.shift() : undefined;
+  };
   vi.stubGlobal(
     'fetch',
     vi.fn((url: string, init: RequestInit): Promise<Response> => {
       requests.push({ url, init });
       h.events.push(`${init.method} ${url}`);
       h.onEffect();
-      const id = /\/api\/session\/([^/]+)\/interrupt$/.exec(url)?.[1];
-      const reply = id === undefined ? reads.shift() : stops.get(id)?.shift();
+      const reply = answerTo(init.method, url.replace(/^http:\/\/127\.0\.0\.1:\d+/, ''));
       if (reply === undefined) {
         h.events.push('UNEXPECTED REQUEST');
         return Promise.reject(new TypeError('unexpected request'));
@@ -116,14 +169,19 @@ function serve(script: Script): void {
           init.signal!.addEventListener('abort', () => reject(init.signal!.reason));
         });
       }
-      return Promise.resolve(new Response(reply.body, { status: reply.status }));
+      // A 204 is only constructible without a body.
+      return Promise.resolve(new Response(reply.body === '' ? null : reply.body, { status: reply.status }));
     })
   );
 }
 
 const url = (port: number, path: string): string => `http://127.0.0.1:${port}/api/session/${path}`;
 const READ = `GET ${url(PRIMARY.port, 'active')}`;
-const stop = (id: string): string => `POST ${url(PRIMARY.port, `${id}/interrupt`)}`;
+const stop = (id: string): string => `POST ${url(PRIMARY.port, `${id}/interrupt?resume=true`)}`;
+/** The read of the approvals a conversation is waiting on. */
+const ask = (id: string): string => `GET ${url(PRIMARY.port, `${id}/permission`)}`;
+const reject = (id: string, approval: string): string =>
+  `POST ${url(PRIMARY.port, `${id}/permission/${approval}/reply`)}`;
 const ESCAPE = `Escape ${PANE}`;
 const authorization = (password: string): string => `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
 
@@ -181,59 +239,60 @@ describe('[#4704] the server settles it: no key is typed', () => {
   it('T1: the running conversation is stopped, and that is all', async () => {
     serve({ active: [active(S1)], stop: { [S1]: STOPPED } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1)]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1)]);
     expect(requests.map((r) => new Headers(r.init.headers).get('authorization'))).toEqual([
       authorization(PRIMARY.password),
       authorization(PRIMARY.password),
+      authorization(PRIMARY.password),
     ]);
-    expect(requests[1].init.body).toBe('{}');
+    expect(requests[2].init.body).toBe('{}');
   });
 
   it('T2: `false`, and the second read no longer lists it', async () => {
     serve({ active: [active(S1), active()], stop: { [S1]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ]);
   });
 
   it('T2b: `false`, and only another conversation is running by the second read', async () => {
     serve({ active: [active(S1), active(S3)], stop: { [S1]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ]);
   });
 
   it('T4: the stop is not answered, and the second read no longer lists it', async () => {
     serve({ active: [active(S1), active()], stop: { [S1]: 'timeout' } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ]);
   });
 
   it('T7: two are running: both are stopped', async () => {
     serve({ active: [active(S1, S2)], stop: { [S1]: STOPPED, [S2]: STOPPED } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2)]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2)]);
   });
 
   it('T7b: the stops go out side by side: neither waits for the other’s answer', async () => {
     serve({ active: [active(S1, S2), active()], stop: { [S1]: 'timeout', [S2]: 'timeout' } });
     const done = new OpenCodeV2Tool().interrupt(WORKTREE);
     await vi.advanceTimersByTimeAsync(1_999);
-    expect(h.events).toEqual([READ, stop(S1), stop(S2)]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2)]);
     await vi.advanceTimersByTimeAsync(1);
     await done;
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2), READ]);
   });
 
   it('T8b: `true` and `false`, and the second read lists only the one that was stopped', async () => {
     // Its next turn, for all this can tell: the server said it stopped the one asked about.
     serve({ active: [active(S1, S2), active(S1)], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2), READ]);
   });
 });
 
 describe('[#4704] T16: a stopped conversation is running again: its next turn gets no Escape', () => {
   // The keys go to the pane, which may be showing that next turn; only a request can name the other one.
-  const FIRST = [READ, stop(S1), stop(S2), READ];
+  const FIRST = [READ, ask(S1), ask(S2), stop(S1), stop(S2), READ];
 
   it.each<[string, Answer]>([
     ['T16: `false`', NOT_RUNNING],
@@ -262,7 +321,7 @@ describe('[#4704] T16: a stopped conversation is running again: its next turn ge
       stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, STOPPED], [S3]: NOT_RUNNING },
     });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), stop(S3), READ, stop(S2)]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), ask(S3), stop(S1), stop(S2), stop(S3), READ, stop(S2)]);
   });
 
   it('T16e: two are asked again side by side, and one `true` is not enough', async () => {
@@ -273,12 +332,327 @@ describe('[#4704] T16: a stopped conversation is running again: its next turn ge
     });
     const done = new OpenCodeV2Tool().interrupt(WORKTREE);
     await vi.advanceTimersByTimeAsync(1_999);
-    const all = [READ, stop(S1), stop(S2), stop(S3), READ, stop(S2), stop(S3)];
+    const all = [READ, ask(S1), ask(S2), ask(S3), stop(S1), stop(S2), stop(S3), READ, stop(S2), stop(S3)];
     expect(h.events).toEqual(all);
     await vi.advanceTimersByTimeAsync(1);
     await done;
     expect(h.events).toEqual(all);
     expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'left-running' }))]);
+  });
+});
+
+/** What went out about one conversation, in order. */
+const about = (id: string): string[] => h.events.filter((e) => e.includes(id));
+
+describe('[#4704] a waiting approval is rejected, then its conversation is stopped', () => {
+  it('A1: one approval', async () => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: waiting(S1, P1) }, reply: { [P1]: REJECTED } });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+  });
+
+  it('A1b: `reject` is the only answer sent, and it carries no `message`', async () => {
+    serve({
+      active: [active(S1, S2)],
+      stop: { [S1]: STOPPED, [S2]: STOPPED },
+      approvals: { [S1]: waiting(S1, P1), [S2]: waiting(S2, P2) },
+      reply: { [P1]: REJECTED, [P2]: REJECTED },
+    });
+    await interrupt();
+    const sent = requests.map((r) => `${r.init.method} ${r.url} ${String(r.init.body)}`);
+    expect([...sent].sort()).toEqual(
+      [
+        `${READ} undefined`,
+        `${ask(S1)} undefined`,
+        `${ask(S2)} undefined`,
+        `${reject(S1, P1)} {"decision":"reject"}`,
+        `${reject(S2, P2)} {"decision":"reject"}`,
+        `${stop(S1)} {}`,
+        `${stop(S2)} {}`,
+      ].sort()
+    );
+  });
+
+  it('A2: two approvals: both, then the stop', async () => {
+    serve({
+      active: [active(S1)],
+      stop: { [S1]: STOPPED },
+      approvals: { [S1]: waiting(S1, P1, P2) },
+      reply: { [P1]: REJECTED, [P2]: REJECTED },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), reject(S1, P2), stop(S1)]);
+  });
+
+  it('A3: two are running, one of them waits on an approval', async () => {
+    serve({
+      active: [active(S1, S2)],
+      stop: { [S1]: STOPPED, [S2]: STOPPED },
+      approvals: { [S2]: waiting(S2, P2) },
+      reply: { [P2]: REJECTED },
+    });
+    await interrupt();
+    expect(about(S1)).toEqual([ask(S1), stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), reject(S2, P2), stop(S2)]);
+    expect(h.events).toHaveLength(6);
+  });
+
+  it('A3b: both do, one of them in another directory: each is answered under its own conversation', async () => {
+    serve({
+      active: [active(S1, S2)],
+      stop: { [S1]: STOPPED, [S2]: STOPPED },
+      approvals: { [S1]: waiting(S1, P1), [S2]: ok({ data: [approval(P2, S2, '/elsewhere')] }) },
+      reply: { [P1]: REJECTED, [P2]: REJECTED },
+    });
+    await interrupt();
+    expect(about(S1)).toEqual([ask(S1), reject(S1, P1), stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), reject(S2, P2), stop(S2)]);
+    expect(h.events).toHaveLength(7);
+  });
+
+  it('A4: each ID stays one path segment', async () => {
+    serve({
+      active: [active('ses/../a?b#c')],
+      stop: { 'ses/../a?b#c': STOPPED },
+      approvals: { 'ses/../a?b#c': waiting('ses/../a?b#c', 'per/../d?e#f') },
+      reply: { 'per/../d?e#f': REJECTED },
+    });
+    await interrupt();
+    expect(h.events).toEqual([
+      READ,
+      ask('ses%2F..%2Fa%3Fb%23c'),
+      reject('ses%2F..%2Fa%3Fb%23c', 'per%2F..%2Fd%3Fe%23f'),
+      stop('ses%2F..%2Fa%3Fb%23c'),
+    ]);
+  });
+
+  it('A5: the stop waits for the rejection’s answer, 2 seconds at most', async () => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: waiting(S1, P1) }, reply: { [P1]: 'timeout' } });
+    const done = new OpenCodeV2Tool().interrupt(WORKTREE);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1)]);
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+  });
+
+  it.each<[string, Answer, Answer]>([
+    ['first', 'timeout', REJECTED],
+    ['second', REJECTED, 'timeout'],
+  ])('A5b: two rejections go out side by side, and the stop waits for both (the %s is not answered)', async (_label, first, second) => {
+    serve({
+      active: [active(S1)],
+      stop: { [S1]: STOPPED },
+      approvals: { [S1]: waiting(S1, P1, P2) },
+      reply: { [P1]: first, [P2]: second },
+    });
+    const done = new OpenCodeV2Tool().interrupt(WORKTREE);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), reject(S1, P2)]);
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), reject(S1, P2), stop(S1)]);
+  });
+
+  it.each<[string, Answer, string[]]>([
+    ['approvals are not listed', 'timeout', []],
+    ['rejection is not answered', waiting(S1, P1), [reject(S1, P1)]],
+  ])('A6: one conversation’s %s in time: the other is stopped without waiting for it', async (_label, list, rejects) => {
+    serve({
+      active: [active(S1, S2)],
+      stop: { [S1]: STOPPED, [S2]: STOPPED },
+      approvals: { [S1]: list },
+      reply: { [P1]: 'timeout' },
+    });
+    const done = new OpenCodeV2Tool().interrupt(WORKTREE);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(about(S1)).toEqual([ask(S1), ...rejects]);
+    expect(about(S2)).toEqual([ask(S2), stop(S2)]);
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
+    expect(about(S1)).toEqual([ask(S1), ...rejects, stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), stop(S2)]);
+  });
+
+  const LISTED = JSON.stringify({ data: [approval(P1, S1)] });
+  it.each<[string, Answer]>([
+    ['404, whatever the body', { status: 404, body: LISTED }],
+    ['500, whatever the body', { status: 500, body: LISTED }],
+    ['no `data`', ok({})],
+    ['`data` null', ok({ data: null })],
+    ['`data` an object', ok({ data: { [P1]: approval(P1, S1) } })],
+    ['the body an array', ok([approval(P1, S1)])],
+    ['not JSON', { status: 200, body: '<html>' }],
+    ['not answered in time', 'timeout'],
+    ['refused', 'refused'],
+  ])('A7: the list is %s: nothing is rejected, and it is stopped all the same', async (_label, list) => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: list }, reply: { [P1]: REJECTED } });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), stop(S1)]);
+  });
+
+  const NOT_REJECTED: [string, Answer][] = [
+    ['404', GONE],
+    ['500', { status: 500, body: '{}' }],
+    ['not answered in time', 'timeout'],
+    ['refused', 'refused'],
+  ];
+  it.each(NOT_REJECTED)('A8: the rejection is %s: it is stopped all the same', async (_label, reply) => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: waiting(S1, P1) }, reply: { [P1]: reply } });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+  });
+
+  it.each(NOT_REJECTED)('A8b: the rejection is %s, which stops nothing: `false` and still listed is Escape twice', async (_label, reply) => {
+    serve({
+      active: [active(S1), active(S1)],
+      stop: { [S1]: NOT_RUNNING },
+      approvals: { [S1]: waiting(S1, P1) },
+      reply: { [P1]: reply },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1), READ, ESCAPE, ESCAPE]);
+  });
+
+  it('A8c: a 404 and `false`: the second read is what settles it', async () => {
+    serve({
+      active: [active(S1), active()],
+      stop: { [S1]: NOT_RUNNING },
+      approvals: { [S1]: waiting(S1, P1) },
+      reply: { [P1]: GONE },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1), READ]);
+  });
+
+  /** Entries that name no approval. */
+  const UNUSABLE = [null, P2, {}, { ...approval(P2, S1), id: 7 }];
+  it('A9: an entry without an ID is passed over, and the others are rejected', async () => {
+    serve({
+      active: [active(S1)],
+      stop: { [S1]: STOPPED },
+      approvals: { [S1]: ok({ data: [...UNUSABLE, approval(P1, S1)] }) },
+      reply: { [P1]: REJECTED },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+  });
+
+  it('A9b: no entry has one: nothing is rejected, and nothing counts as rejected', async () => {
+    serve({ active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING }, approvals: { [S1]: ok({ data: UNUSABLE }) } });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ, ESCAPE, ESCAPE]);
+  });
+
+  // The second answer is there for a version that reads again: the turn is being cleared away by then.
+  it.each<[string, string, Answer, Answer]>([
+    ['true', 'list it', STOPPED, active(S1)],
+    ['true', 'not list it', STOPPED, active()],
+    ['false', 'list it', NOT_RUNNING, active(S1)],
+    ['false', 'not list it', NOT_RUNNING, active()],
+    ['no answer', 'list it', 'timeout', active(S1)],
+    ['no answer', 'not list it', 'timeout', active()],
+  ])('A10: rejected is stopped, with %s to the stop and a second read that would %s', async (_stop, _again, stopReply, reread) => {
+    vi.stubEnv('CM_LOG_LEVEL', 'info');
+    serve({
+      active: [active(S1), reread],
+      stop: { [S1]: stopReply },
+      approvals: { [S1]: waiting(S1, P1) },
+      reply: { [P1]: REJECTED },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'stopped' }))]);
+  });
+
+  it.each<[string, Answer, Answer]>([
+    ['the first', REJECTED, GONE],
+    ['the second', GONE, REJECTED],
+  ])('A10b: one of two rejections is enough: %s', async (_label, first, second) => {
+    serve({
+      active: [active(S1), active(S1)],
+      stop: { [S1]: NOT_RUNNING },
+      approvals: { [S1]: waiting(S1, P1, P2) },
+      reply: { [P1]: first, [P2]: second },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), reject(S1, P2), stop(S1)]);
+  });
+
+  it.each<[string, Answer, string]>([
+    ['true', STOPPED, 'stopped'],
+    ['false', NOT_RUNNING, 'left-running'],
+    ['no answer', 'timeout', 'left-running'],
+  ])('A11: one is rejected, the other is not confirmed, both still listed: only the other is asked again (%s), no key', async (_label, again, outcome) => {
+    vi.stubEnv('CM_LOG_LEVEL', 'info');
+    serve({
+      active: [active(S1, S2), active(S1, S2)],
+      stop: { [S1]: NOT_RUNNING, [S2]: [NOT_RUNNING, again] },
+      approvals: { [S1]: waiting(S1, P1) },
+      reply: { [P1]: REJECTED },
+    });
+    await interrupt();
+    expect(about(S1)).toEqual([ask(S1), reject(S1, P1), stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), stop(S2), stop(S2)]);
+    expect(h.events.slice(-2)).toEqual([READ, stop(S2)]);
+    expect(h.events).toHaveLength(8);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome }))]);
+  });
+
+  it('A11b: the one asked again had an approval: it is neither listed nor rejected a second time', async () => {
+    // By then an approval of its may be its next turn's.
+    serve({
+      active: [active(S1, S2), active(S1, S2)],
+      stop: { [S1]: NOT_RUNNING, [S2]: [NOT_RUNNING, STOPPED] },
+      approvals: { [S1]: waiting(S1, P1), [S2]: waiting(S2, P2) },
+      reply: { [P1]: REJECTED, [P2]: GONE },
+    });
+    await interrupt();
+    expect(about(S1)).toEqual([ask(S1), reject(S1, P1), stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), reject(S2, P2), stop(S2), stop(S2)]);
+    expect(h.events.slice(-2)).toEqual([READ, stop(S2)]);
+    expect(h.events).toHaveLength(9);
+  });
+
+  it.each<[string, Answer, string[]]>([
+    ['the one that was rejected: nothing more', active(S1), []],
+    ['the other: Escape twice', active(S2), [ESCAPE, ESCAPE]],
+  ])('A11c: one is rejected, the other is not confirmed, and the second read lists only %s', async (_label, reread, keys) => {
+    serve({
+      active: [active(S1, S2), reread],
+      stop: { [S1]: NOT_RUNNING, [S2]: NOT_RUNNING },
+      approvals: { [S1]: waiting(S1, P1) },
+      reply: { [P1]: REJECTED },
+    });
+    await interrupt();
+    expect(about(S1)).toEqual([ask(S1), reject(S1, P1), stop(S1)]);
+    expect(about(S2)).toEqual([ask(S2), stop(S2)]);
+    expect(h.events.slice(h.events.lastIndexOf(READ))).toEqual([READ, ...keys]);
+    expect(h.events).toHaveLength(7 + keys.length);
+  });
+
+  it('A12: a question is open, which is on no approval list: nothing is sent to the question', async () => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: ok({ data: [] }) } });
+    await interrupt();
+    expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
+      '/api/session/active',
+      `/api/session/${S1}/permission`,
+      `/api/session/${S1}/interrupt`,
+    ]);
+  });
+
+  it('A12b: the second instance’s approval is answered on its own server, with its own password', async () => {
+    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: waiting(S1, P1) }, reply: { [P1]: REJECTED } });
+    await interrupt('opencode-v2-2');
+    expect(h.events).toEqual([
+      `GET ${url(SECOND.port, 'active')}`,
+      `GET ${url(SECOND.port, `${S1}/permission`)}`,
+      `POST ${url(SECOND.port, `${S1}/permission/${P1}/reply`)}`,
+      `POST ${url(SECOND.port, `${S1}/interrupt?resume=true`)}`,
+    ]);
+    expect(requests.map((r) => new Headers(r.init.headers).get('authorization'))).toEqual(
+      Array.from({ length: 4 }, () => authorization(SECOND.password))
+    );
   });
 });
 
@@ -300,13 +674,13 @@ describe('[#4704] the server does not settle it: Escape twice', () => {
   it('T3: `false`, and the second read still lists it', async () => {
     serve({ active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ, ESCAPE, ESCAPE]);
   });
 
   it('T5: neither the stop nor the second read is answered', async () => {
     serve({ active: [active(S1), 'timeout'], stop: { [S1]: 'timeout' } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ, ESCAPE, ESCAPE]);
   });
 
   it.each<[string, Answer]>([
@@ -316,19 +690,19 @@ describe('[#4704] the server does not settle it: Escape twice', () => {
   ])('T6: the stop is answered %s, and the second read still lists it', async (_label, reply) => {
     serve({ active: [active(S1), active(S1)], stop: { [S1]: reply } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), stop(S1), READ, ESCAPE, ESCAPE]);
   });
 
   it('T8: two are running, one is not stopped and still listed', async () => {
     serve({ active: [active(S1, S2), active(S2)], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
   });
 
   it('T8c: neither of two is confirmed, and one of them is still listed', async () => {
     serve({ active: [active(S1, S2), active(S2)], stop: { [S1]: NOT_RUNNING, [S2]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
   });
 
   it.each<[string, Answer]>([
@@ -337,7 +711,7 @@ describe('[#4704] the server does not settle it: Escape twice', () => {
   ])('T18: one of two is stopped, and the second read is %s', async (_label, reread) => {
     serve({ active: [active(S1, S2), reread], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } });
     await interrupt();
-    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
+    expect(h.events).toEqual([READ, ask(S1), ask(S2), stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
   });
 
   it.each<[string, Answer]>([
@@ -410,9 +784,11 @@ describe('[#4704] T12: only the instance asked for is touched', () => {
     await interrupt('opencode-v2-2');
     expect(h.events).toEqual([
       `GET ${url(SECOND.port, 'active')}`,
-      `POST ${url(SECOND.port, `${S1}/interrupt`)}`,
+      `GET ${url(SECOND.port, `${S1}/permission`)}`,
+      `POST ${url(SECOND.port, `${S1}/interrupt?resume=true`)}`,
     ]);
     expect(requests.map((r) => new Headers(r.init.headers).get('authorization'))).toEqual([
+      authorization(SECOND.password),
       authorization(SECOND.password),
       authorization(SECOND.password),
     ]);
@@ -439,6 +815,7 @@ describe('[#4704] T14: the cached capture is dropped, last, on every route', () 
     ['nothing running', { active: [active()] }],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }],
     ['left running', LEFT_RUNNING],
+    ['approval rejected', APPROVAL_REJECTED],
     ['second read not answered', { active: [active(S1), 'timeout'], stop: { [S1]: 'timeout' } }],
     ['first read refused', { active: ['refused'] }],
   ])('%s', async (_label, script) => {
@@ -484,6 +861,9 @@ describe('[#4704] T15: neither the password nor a conversation’s ID is logged'
     ['gone by the second read', { active: [active(S1), active()], stop: { [S1]: NOT_RUNNING } }],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }],
     ['left running', LEFT_RUNNING],
+    ['approval rejected', APPROVAL_REJECTED],
+    ['approval not rejected', APPROVAL_GONE],
+    ['approvals not listed', { ...APPROVAL_GONE, approvals: { [S1]: { status: 500, body: JSON.stringify({ data: [approval(P1, S1)] }) } } }],
     ['first read 401', { active: [{ status: 401, body: '' }] }],
     ['first read refused', { active: ['refused'] }],
   ])('%s', async (_label, script) => {
@@ -494,7 +874,7 @@ describe('[#4704] T15: neither the password nor a conversation’s ID is logged'
     createLogger('test-4704').debug('probe-line');
     const logged = [console.log, console.warn, console.error].flatMap((f) => vi.mocked(f).mock.calls).flat().join('\n');
     expect(logged).toContain('probe-line');
-    for (const secret of [PRIMARY.password, authorization(PRIMARY.password).slice('Basic '.length), S1, S2]) {
+    for (const secret of [PRIMARY.password, authorization(PRIMARY.password).slice('Basic '.length), S1, S2, P1, APPROVAL_FILE]) {
       expect(logged).not.toContain(secret);
     }
   });
@@ -505,6 +885,8 @@ describe('[#4704] the log names the route that was taken, once', () => {
     ['stopped', { active: [active(S1)], stop: { [S1]: STOPPED } }, 'stopped'],
     ['gone by the second read', { active: [active(S1), active()], stop: { [S1]: NOT_RUNNING } }, 'stopped'],
     ['nothing running', { active: [active()] }, 'idle'],
+    ['approval rejected', APPROVAL_REJECTED, 'stopped'],
+    ['approval not rejected, still listed', APPROVAL_GONE, 'undecided'],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }, 'undecided'],
     ['one of two still listed', { active: [active(S1, S2), active(S2)], stop: { [S1]: NOT_RUNNING, [S2]: NOT_RUNNING } }, 'undecided'],
     ['one stopped, the other still listed', { active: [active(S1, S2), active(S2)], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } }, 'undecided'],
@@ -560,5 +942,11 @@ describe('[#4704] I7: a send in progress is neither waited for nor ended (#3952)
     vi.mocked(getAssignedOpencodeV2Port).mockReturnValue(null);
     expect(await interruptDuringSend()).toEqual([true]);
     expect(h.events).toEqual([ESCAPE, ESCAPE]);
+  });
+
+  it('I7c: so does the rejection of an approval, and no key is typed', async () => {
+    serve(APPROVAL_REJECTED);
+    expect(await interruptDuringSend()).toEqual([true]);
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
   });
 });

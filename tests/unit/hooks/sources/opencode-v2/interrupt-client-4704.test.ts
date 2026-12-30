@@ -1,6 +1,7 @@
 /**
- * Issue #4704: the two calls an interrupt makes to an OpenCode V2 server —
- * which conversations are running, and stop this one.
+ * Issue #4704: two of the calls an interrupt makes to an OpenCode V2 server —
+ * which conversations are running, and stop this one. The approvals it rejects in
+ * between are in `tests/unit/cli-tools/opencode-v2-interrupt-4704.test.ts`.
  *
  * Only `fetch` and the clock are stubbed. The four answers below are the ones
  * OpenCode 2.4.4 gave when it was captured (2026-12-23), copied as they came.
@@ -14,6 +15,7 @@ import {
   fetchOpencodeV2ActiveSessions,
   fetchOpencodeV2PendingPermissions,
   interruptOpencodeV2Session,
+  replyOpencodeV2Permission,
 } from '@/lib/hooks/sources/opencode-v2/client';
 
 const PORT = 4311;
@@ -143,7 +145,7 @@ describe('[#4704] interruptOpencodeV2Session', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe(`${BASE}/api/session/${SESSION}/interrupt`);
+    expect(url).toBe(`${BASE}/api/session/${SESSION}/interrupt?resume=true`);
     expect(init.method).toBe('POST');
     expect(init.body).toBe('{}');
     const headers = new Headers(init.headers);
@@ -155,7 +157,7 @@ describe('[#4704] interruptOpencodeV2Session', () => {
   it('encodes the ID into one path segment', async () => {
     answer(CAPTURED.interruptRunning);
     await interruptOpencodeV2Session(PORT, PASSWORD, 'ses/../a?b#c');
-    expect(fetchMock.mock.calls[0][0]).toBe(`${BASE}/api/session/ses%2F..%2Fa%3Fb%23c/interrupt`);
+    expect(fetchMock.mock.calls[0][0]).toBe(`${BASE}/api/session/ses%2F..%2Fa%3Fb%23c/interrupt?resume=true`);
   });
 
   it('reads the captured answers: true stopped it, false found nothing running', async () => {
@@ -188,5 +190,19 @@ describe('[#4704] negative control: the calls that were there keep their wait', 
   it('a pending-approvals read still gives up after 5 seconds', async () => {
     hang();
     expect(await settledAt(() => fetchOpencodeV2PendingPermissions(PORT, PASSWORD))).toEqual({ value: null, after: 5_000 });
+  });
+
+  it.each<[string, string | undefined, string]>([
+    ['without a message', undefined, '{"decision":"once"}'],
+    ['with one', 'not that file', '{"decision":"once","message":"not that file"}'],
+  ])('an approval’s answer %s still gives up after 5 seconds, and is sent as it was', async (_label, message, body) => {
+    hang();
+    expect(await settledAt(() => replyOpencodeV2Permission(PORT, PASSWORD, SESSION, 'per_a', 'once', message))).toEqual({
+      value: false,
+      after: 5_000,
+    });
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init.body])).toEqual([
+      [`${BASE}/api/session/${SESSION}/permission/per_a/reply`, body],
+    ]);
   });
 });
