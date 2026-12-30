@@ -471,9 +471,14 @@ async function syncSchedules(): Promise<void> {
     const startGeneration = manager.generation ?? 0;
     const startStopCounts = new Map(manager.worktreeStopCounts);
     const worktrees = getAllWorktrees();
+    // Issue #5042: a failed worktree-list read is "unknown", not "no worktrees".
+    // Ending the pass here leaves every timer and DB row as it was.
+    if (worktrees === null) return;
 
     // Track which scheduleIds are still valid
     const activeScheduleIds = new Set<string>();
+    // Issue #5042: worktrees whose read or write failed in this pass.
+    const failedWorktreeIds = new Set<string>();
 
     for (const worktree of worktrees) {
       try {
@@ -519,7 +524,12 @@ async function syncSchedules(): Promise<void> {
         manager.cmateFileCache.set(worktree.path, mtime);
 
         const config = await readCmateFile(worktree.path);
-        if (!config) continue;
+        if (!config) {
+          // Issue #5042: the file vanished between stat and read. Drop the cached
+          // mtime so the next pass reads it again when it comes back unchanged.
+          manager.cmateFileCache.delete(worktree.path);
+          continue;
+        }
 
         const scheduleRows = config.get('Schedules');
         if (!scheduleRows) continue;
@@ -644,7 +654,34 @@ async function syncSchedules(): Promise<void> {
           }
         }
       } catch (error) {
+        const code =
+          error instanceof Error && 'code' in error
+            ? (error as NodeJS.ErrnoException).code
+            : undefined;
+        const outsideWorktree = code === 'CMATE_OUTSIDE_WORKTREE';
+        // Issue #5042: re-read this worktree on the next pass, except for the
+        // outside-worktree refusal, which is deliberate and keeps the one-line log.
+        if (!outsideWorktree) {
+          manager.cmateFileCache.delete(worktree.path);
+        }
         logger.error('schedule:sync-failed', { worktreeId: worktree.id, error: error instanceof Error ? error.message : String(error) });
+
+        // Issue #3735: stopAllSchedules() ran during this pass. Abandon it here
+        // so no worktree after this one is read or written.
+        if ((manager.generation ?? 0) !== startGeneration) {
+          logger.info('sync:aborted-by-stop-all', { worktreeId: worktree.id });
+          return;
+        }
+        if (outsideWorktree) continue;
+
+        // Issue #5042: a failed worktree keeps whatever is running now, and the
+        // stale-removal step below leaves its DB rows alone.
+        failedWorktreeIds.add(worktree.id);
+        for (const [scheduleId, state] of manager.schedules) {
+          if (state.worktreeId === worktree.id) {
+            activeScheduleIds.add(scheduleId);
+          }
+        }
       }
     }
 
@@ -658,7 +695,8 @@ async function syncSchedules(): Promise<void> {
     }
 
     // Disable DB records for schedules no longer in CMATE.md
-    const worktreeIds = worktrees.map(w => w.id);
+    // Issue #5042: a worktree whose read failed this pass is left untouched.
+    const worktreeIds = worktrees.map(w => w.id).filter(id => !failedWorktreeIds.has(id));
     disableStaleSchedules(activeScheduleIds, worktreeIds);
   } finally {
     manager.isSyncing = false;

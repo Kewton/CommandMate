@@ -3596,9 +3596,10 @@ Each of these prints a message and exits 0 without changing anything.
   - If the server cannot be stopped after the session was closed, it prints `Failed to stop the server. Update aborted (the remote session is already closed).` and exits 4.
   - If the restart is refused after the new version was installed, it prints the reason after `Update failed:` and exits 99. The server is stopped and the new version is installed. Clean up the session, then start the server.
   - If the update fails after the session was closed, the session does not come back.
-  - The first time you update from a version before this check was added, the CLI of that earlier version runs the update, so there is no check before the server is stopped. If a session is open, run `commandmate remote stop` first.
+  - The first time you update from a version before this check was added, the CLI of that earlier version runs the update, so there is no check before the server is stopped. If you have ever used `commandmate remote`, even if the session has expired, do not use `commandmate update`; follow the steps in "Caveats" under [Upgrading](./cli-setup-guide.md#upgrading) in the CLI setup guide.
 - **With auth, IP restrictions, or a self-signed certificate**: the readiness check degrades to "the server responds" and exits 0 with a warning. Set `CM_AUTH_TOKEN` for the strict check.
 - **EACCES**: do not re-run with `sudo`. Fix the npm global directory permissions as described in the [CLI setup guide](./cli-setup-guide.md#permission-error-eacces).
+- **The first update from v0.65.0 or earlier to v0.66.0 or later**: a session left open is not checked for, and it may exit 3 with the same message both when the server ended with a reason and when the database migration is still running. For what to do before upgrading and how to tell them apart, see "Caveats" under [Upgrading](./cli-setup-guide.md#upgrading) in the CLI setup guide.
 - **Rollback**: on failure the command prints `npm install -g commandmate@<previous-version>`.
 
 ---

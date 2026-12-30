@@ -92,13 +92,13 @@ export const InterruptButton = memo(function InterruptButton({
       );
     };
     try {
-      // Issue #901: include instanceId so interrupt targets only this split's
-      // session. The primary instance (`=== cliToolId` or omitted) sends no
-      // `instanceId`, preserving the CLI broadcast behavior.
+      // Issue #5041: always name the seat. The primary seat's id is `cliToolId`;
+      // omitting `instanceId` lets the route fan out to every seat of the same tool
+      // (Issue #901 used to omit it for the primary seat).
       // Issue #4684: one press, one key: a resend of this request carries it.
       const body = {
         cliToolId,
-        ...(instanceId && instanceId !== cliToolId ? { instanceId } : {}),
+        instanceId: instanceId || cliToolId,
         operationKey: newSendOperationKey(),
       };
       // Issue #4345 1c 再指示 1: the 401 reaches the gateway before the status is folded.

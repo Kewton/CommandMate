@@ -98,8 +98,11 @@ export async function validateCmatePath(
     !realFilePath.startsWith(realWorktreeDir + path.sep) &&
     realFilePath !== path.join(realWorktreeDir, CMATE_FILENAME)
   ) {
-    throw new Error(
-      `Path traversal detected: ${filePath} is not within ${worktreeDir}`
+    throw Object.assign(
+      new Error(
+        `Path traversal detected: ${filePath} is not within ${worktreeDir}`
+      ),
+      { code: 'CMATE_OUTSIDE_WORKTREE' }
     );
   }
 
@@ -335,7 +338,9 @@ export function parseSchedulesSection(rows: string[][]): ScheduleEntry[] {
     // Disabled rows do not run, so they are not warned about (the same rule as
     // `collectScheduleWarnings`). schedule-manager re-parses when CMATE.md's
     // mtime changes (and when its mtime cache is empty, e.g. at startup), not on
-    // every sync, so this does not repeat every minute.
+    // every sync, so this does not repeat every minute. Issue #5042: the
+    // exception is a branch whose DB write keeps failing -- it is re-parsed on
+    // every pass, so this warning repeats too.
     //
     // Dependency direction: this server-only module imports the fs-free
     // cmate-validator, never the reverse -- the validator is bundled into
