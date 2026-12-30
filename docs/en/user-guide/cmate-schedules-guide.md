@@ -392,6 +392,11 @@ Invalid entries are skipped with a warning log. Other valid entries are processe
 - **Check CMATE.md Location**: Ensure it is placed in the worktree root directory
 - **Check CommandMate Status**: Make sure the server is running
 
+### When CMATE.md Cannot Be Read
+
+- While it cannot be read (for example, because of a permission error), the last schedules it could read keep running (the server logs `schedule:sync-failed` every minute)
+- To stop them, restore readability and then set Enabled to `false` or delete CMATE.md
+
 ### Permission Confirmation Messages Appear
 
 - Set the Permission column explicitly
