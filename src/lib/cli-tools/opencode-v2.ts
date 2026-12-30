@@ -872,11 +872,12 @@ export class OpenCodeV2Tool extends BaseCLITool {
    *
    * Known limit: the keys typed when the server does not settle it can end the
    * next turn of a conversation that did not count as stopped (`false`: its turn
-   * had just ended; or no answer in time), be there one or more; and, when the
-   * second read cannot be read (no answer, another shape, an entry not
-   * `running`), of one that did. The window is from the end of its turn to the
-   * keys: seconds, at worst, as the other answers and the second read are waited
-   * for. Chosen over failing to stop: a message can be sent again.
+   * had just ended, or was already being stopped; or no answer in time), be there
+   * one or more; and, when the second read cannot be read (no answer, another
+   * shape, an entry not `running`), of one that did. The window is from the end
+   * of its turn to the keys: seconds, at worst, as the other answers and the
+   * second read are waited for. Chosen over failing to stop: a message can be
+   * sent again.
    *
    * Known limit: an approval that opens after its conversation's list was read,
    * or that could not be rejected, can stay on the screen after its turn ended,

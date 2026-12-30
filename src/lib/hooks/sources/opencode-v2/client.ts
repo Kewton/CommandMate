@@ -591,11 +591,14 @@ export async function fetchOpencodeV2SessionPermissionIds(
  *
  * Measured on 2.4.4, without the query: 200 either way, `{interrupted: true}`
  * when it stopped something and `{interrupted: false}` when nothing was running
- * — so the value is the answer, not the status.
+ * — so the value is the answer, not the status. `false` is also the answer when
+ * the turn was already being stopped (read in OpenCode's source at 2.6.7, not
+ * measured).
  *
  * `resume=true` is what the TUI's own second Escape sends: a message that was
  * waiting for the turn to end runs next, where without it the message stays
- * waiting (read in OpenCode's source at 2.6.7, not measured).
+ * waiting. In a conversation that was stopped by rejecting an approval, it can
+ * stay waiting all the same (both read in that source, not measured).
  *
  * @returns The value, or null when the server did not give one (any status but
  *   200, a timeout, another shape)

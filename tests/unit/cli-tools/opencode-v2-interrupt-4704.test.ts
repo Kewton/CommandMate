@@ -88,8 +88,18 @@ const STOPPED = ok({ interrupted: true });
 const NOT_RUNNING = ok({ interrupted: false });
 
 /**
- * One entry of `GET /api/session/{id}/permission`: the fields `permission.asked` carried on
- * OpenCode 2.6.7 (2026-12-30). That list itself has not been captured with an approval in it.
+ * `GET /api/session/{id}/permission` with one approval waiting, captured from OpenCode 2.4.4
+ * (2026-12-23): every field as it came. The conversation is {@link S1}.
+ */
+const CAPTURED_APPROVAL = 'per_2a072317a001q1hPnQKASLkGh7';
+const CAPTURED_APPROVALS: Answer = {
+  status: 200,
+  body: String.raw`{"data":[{"id":"per_2a072317a001q1hPnQKASLkGh7","sessionID":"ses_d5f8f2646ffevPF4thQgo981Nt","action":"edit","resources":["probe.txt"],"save":["*"],"metadata":{"files":[{"file":"probe.txt","patch":"Index: probe.txt\n===================================================================\n--- probe.txt\n+++ probe.txt\n@@ -1,1 +1,1 @@\n-probe\n+hello from the script\n","status":"modified","additions":1,"deletions":1}]},"source":{"type":"tool","messageID":"msg_2a0723170001LkbjwiQNtuxd2N","id":"call_1797988168052"}}]}`,
+};
+
+/**
+ * One entry of that list, made for a row. `permission.asked` carried the same fields on
+ * OpenCode 2.6.7 (2026-12-30); the list itself has not been captured there with an approval in it.
  */
 const approval = (id: string, sessionID: string, directory = '/repo/wt-4704'): Record<string, unknown> => ({
   id,
@@ -346,9 +356,14 @@ const about = (id: string): string[] => h.events.filter((e) => e.includes(id));
 
 describe('[#4704] a waiting approval is rejected, then its conversation is stopped', () => {
   it('A1: one approval', async () => {
-    serve({ active: [active(S1)], stop: { [S1]: STOPPED }, approvals: { [S1]: waiting(S1, P1) }, reply: { [P1]: REJECTED } });
+    serve({
+      active: [active(S1)],
+      stop: { [S1]: STOPPED },
+      approvals: { [S1]: CAPTURED_APPROVALS },
+      reply: { [CAPTURED_APPROVAL]: REJECTED },
+    });
     await interrupt();
-    expect(h.events).toEqual([READ, ask(S1), reject(S1, P1), stop(S1)]);
+    expect(h.events).toEqual([READ, ask(S1), reject(S1, CAPTURED_APPROVAL), stop(S1)]);
   });
 
   it('A1b: `reject` is the only answer sent, and it carries no `message`', async () => {
