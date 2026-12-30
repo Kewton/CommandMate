@@ -13,7 +13,7 @@
  * reads the requests that go out and the keys that are typed, in one order
  * (`events`), not a mock standing in for either.
  *
- * Rows T1–T15 are the ones the Issue's plan lists.
+ * Rows T1–T17 are the ones the Issue's plan and its review list.
  *
  * @vitest-environment node
  */
@@ -83,14 +83,21 @@ const NOT_RUNNING = ok({ interrupted: false });
 interface Script {
   /** The answers to `GET /api/session/active`, in turn. One more read than this is an error. */
   active: Answer[];
-  /** The answer to each conversation's `POST …/interrupt`. */
-  stop?: Record<string, Answer>;
+  /** The answers to each conversation's `POST …/interrupt`, in turn; one more POST than this is an error. */
+  stop?: Record<string, Answer | Answer[]>;
 }
+
+/** One is stopped and running again, the other is never confirmed. */
+const LEFT_RUNNING: Script = {
+  active: [active(S1, S2), active(S1, S2)],
+  stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, NOT_RUNNING] },
+};
 
 const requests: { url: string; init: RequestInit }[] = [];
 
 function serve(script: Script): void {
   const reads = [...script.active];
+  const stops = new Map(Object.entries(script.stop ?? {}).map(([id, replies]) => [id, Array.isArray(replies) ? [...replies] : [replies]]));
   vi.stubGlobal(
     'fetch',
     vi.fn((url: string, init: RequestInit): Promise<Response> => {
@@ -98,7 +105,7 @@ function serve(script: Script): void {
       h.events.push(`${init.method} ${url}`);
       h.onEffect();
       const id = /\/api\/session\/([^/]+)\/interrupt$/.exec(url)?.[1];
-      const reply = id === undefined ? reads.shift() : script.stop?.[id];
+      const reply = id === undefined ? reads.shift() : stops.get(id)?.shift();
       if (reply === undefined) {
         h.events.push('UNEXPECTED REQUEST');
         return Promise.reject(new TypeError('unexpected request'));
@@ -130,6 +137,10 @@ async function interrupt(instanceId?: string): Promise<void> {
   const failed = await outcome;
   if (failed !== null) throw failed.error;
 }
+
+/** The lines the interrupt logged about itself. */
+const outcomeLines = (): unknown[] =>
+  vi.mocked(console.log).mock.calls.flat().filter((line) => String(line).includes('opencode-v2-interrupt'));
 
 const cached = (session: string): string | null => getCachedCapture(session, 1);
 
@@ -220,6 +231,57 @@ describe('[#4704] the server settles it: no key is typed', () => {
   });
 });
 
+describe('[#4704] T16: a stopped conversation is running again: its next turn gets no Escape', () => {
+  // The keys go to the pane, which may be showing that next turn; only a request can name the other one.
+  const FIRST = [READ, stop(S1), stop(S2), READ];
+
+  it.each<[string, Answer]>([
+    ['T16: `false`', NOT_RUNNING],
+    ['T16b: no answer', 'timeout'],
+  ])('%s from the other, still listed: it is asked once more, and no key is typed', async (_label, reply) => {
+    serve({ active: [active(S1, S2), active(S1, S2)], stop: { [S1]: STOPPED, [S2]: [reply, STOPPED] } });
+    await interrupt();
+    expect(h.events).toEqual([...FIRST, stop(S2)]);
+  });
+
+  it.each<[string, Answer, string]>([
+    ['true', STOPPED, 'stopped'],
+    ['false', NOT_RUNNING, 'left-running'],
+    ['no answer', 'timeout', 'left-running'],
+  ])('T16c: the second stop is answered %s: no key, no third try', async (_label, reply, outcome) => {
+    vi.stubEnv('CM_LOG_LEVEL', 'info');
+    serve({ active: [active(S1, S2), active(S1, S2)], stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, reply] } });
+    await interrupt();
+    expect(h.events).toEqual([...FIRST, stop(S2)]);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome }))]);
+  });
+
+  it('T16d: only the one still listed is asked again', async () => {
+    serve({
+      active: [active(S1, S2, S3), active(S1, S2)],
+      stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, STOPPED], [S3]: NOT_RUNNING },
+    });
+    await interrupt();
+    expect(h.events).toEqual([READ, stop(S1), stop(S2), stop(S3), READ, stop(S2)]);
+  });
+
+  it('T16e: two are asked again side by side, and one `true` is not enough', async () => {
+    vi.stubEnv('CM_LOG_LEVEL', 'info');
+    serve({
+      active: [active(S1, S2, S3), active(S1, S2, S3)],
+      stop: { [S1]: STOPPED, [S2]: [NOT_RUNNING, 'timeout'], [S3]: [NOT_RUNNING, STOPPED] },
+    });
+    const done = new OpenCodeV2Tool().interrupt(WORKTREE);
+    await vi.advanceTimersByTimeAsync(1_999);
+    const all = [READ, stop(S1), stop(S2), stop(S3), READ, stop(S2), stop(S3)];
+    expect(h.events).toEqual(all);
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
+    expect(h.events).toEqual(all);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'left-running' }))]);
+  });
+});
+
 describe('[#4704] nothing is running: the one Escape it always was', () => {
   it('T9 (negative control): exactly one Escape on the pane', async () => {
     serve({ active: [active()] });
@@ -281,6 +343,24 @@ describe('[#4704] the server does not settle it: Escape twice', () => {
     serve({ active: [reply] });
     await interrupt();
     expect(h.events).toEqual([READ, ESCAPE, ESCAPE]);
+  });
+
+  it.each<[string, Answer]>([
+    ['`idle`', ok({ data: { [S1]: { type: 'running' }, [S2]: { type: 'idle' } } })],
+    ['without a `type`', ok({ data: { [S1]: { type: 'running' }, [S2]: {} } })],
+    ['a string', ok({ data: { [S1]: { type: 'running' }, [S2]: 'running' } })],
+  ])('T17: one entry of the first read is %s: no stop is sent', async (_label, reply) => {
+    serve({ active: [reply] });
+    await interrupt();
+    expect(h.events).toEqual([READ, ESCAPE, ESCAPE]);
+  });
+
+  it('T17b: an entry that is not `running` leaves it undecided: nothing but the read is asked', async () => {
+    vi.stubEnv('CM_LOG_LEVEL', 'info');
+    serve({ active: [ok({ data: { [S1]: { type: 'running' }, [S2]: { type: 'idle' } } })] });
+    await interrupt();
+    expect(requests.map((r) => r.url)).toEqual([url(PRIMARY.port, 'active')]);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'undecided' }))]);
   });
 
   it.each<[string, () => void]>([
@@ -349,6 +429,7 @@ describe('[#4704] T14: the cached capture is dropped, last, on every route', () 
     ['gone by the second read', { active: [active(S1), active()], stop: { [S1]: NOT_RUNNING } }],
     ['nothing running', { active: [active()] }],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }],
+    ['left running', LEFT_RUNNING],
     ['second read not answered', { active: [active(S1), 'timeout'], stop: { [S1]: 'timeout' } }],
     ['first read refused', { active: ['refused'] }],
   ])('%s', async (_label, script) => {
@@ -393,6 +474,7 @@ describe('[#4704] T15: neither the password nor a conversation’s ID is logged'
     ['stopped', { active: [active(S1)], stop: { [S1]: STOPPED } }],
     ['gone by the second read', { active: [active(S1), active()], stop: { [S1]: NOT_RUNNING } }],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }],
+    ['left running', LEFT_RUNNING],
     ['first read 401', { active: [{ status: 401, body: '' }] }],
     ['first read refused', { active: ['refused'] }],
   ])('%s', async (_label, script) => {
@@ -403,7 +485,7 @@ describe('[#4704] T15: neither the password nor a conversation’s ID is logged'
     createLogger('test-4704').debug('probe-line');
     const logged = [console.log, console.warn, console.error].flatMap((f) => vi.mocked(f).mock.calls).flat().join('\n');
     expect(logged).toContain('probe-line');
-    for (const secret of [PRIMARY.password, authorization(PRIMARY.password).slice('Basic '.length), S1]) {
+    for (const secret of [PRIMARY.password, authorization(PRIMARY.password).slice('Basic '.length), S1, S2]) {
       expect(logged).not.toContain(secret);
     }
   });
@@ -422,8 +504,7 @@ describe('[#4704] the log names the route that was taken, once', () => {
     vi.stubEnv('CM_LOG_LEVEL', 'info');
     serve(script);
     await interrupt();
-    const lines = vi.mocked(console.log).mock.calls.flat().filter((line) => String(line).includes('opencode-v2-interrupt'));
-    expect(lines).toEqual([expect.stringContaining(JSON.stringify({ outcome }))]);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome }))]);
   });
 
   it.each<[string, () => void]>([
@@ -436,14 +517,13 @@ describe('[#4704] the log names the route that was taken, once', () => {
     arrange();
     await interrupt();
     expect(requests).toEqual([]);
-    const lines = vi.mocked(console.log).mock.calls.flat().filter((line) => String(line).includes('opencode-v2-interrupt'));
-    expect(lines).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'undecided' }))]);
+    expect(outcomeLines()).toEqual([expect.stringContaining(JSON.stringify({ outcome: 'undecided' }))]);
   });
 });
 
 describe('[#4704] I7: a send in progress is neither waited for nor ended (#3952)', () => {
-  it('interrupt finishes while a send holds the input lock, and the send keeps its ticket', async () => {
-    serve({ active: [active()] });
+  /** Interrupt while a send holds the pane's input lock; whether the send still holds its ticket after. */
+  async function interruptDuringSend(): Promise<boolean[]> {
     let release!: () => void;
     const tickets: InstanceInputTicket[] = [];
     const send = withInstanceInputLock(PANE, async (held) => {
@@ -452,9 +532,22 @@ describe('[#4704] I7: a send in progress is neither waited for nor ended (#3952)
     });
     await vi.advanceTimersByTimeAsync(0);
     await interrupt();
-    expect(h.events.filter((e) => e.startsWith('Escape'))).toEqual([ESCAPE]);
-    expect(tickets.map((ticket) => ticket.isCurrent())).toEqual([true]);
+    const current = tickets.map((ticket) => ticket.isCurrent());
     release();
     await send;
+    return current;
+  }
+
+  it('interrupt finishes while a send holds the input lock, and the send keeps its ticket', async () => {
+    serve({ active: [active()] });
+    expect(await interruptDuringSend()).toEqual([true]);
+    expect(h.events.filter((e) => e.startsWith('Escape'))).toEqual([ESCAPE]);
+  });
+
+  it('I7b: so do the two Escapes of the fallback', async () => {
+    serve({ active: [] });
+    vi.mocked(getAssignedOpencodeV2Port).mockReturnValue(null);
+    expect(await interruptDuringSend()).toEqual([true]);
+    expect(h.events).toEqual([ESCAPE, ESCAPE]);
   });
 });
