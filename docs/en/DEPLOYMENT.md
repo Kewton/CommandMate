@@ -463,11 +463,11 @@ chmod 644 data/db.sqlite
 
 ## Update Procedure
 
+**If you upgrade from v0.65.0 or earlier and have ever used `commandmate remote`, do not use any of the ways below (`commandmate update`, manual, or git clone). Follow the steps in [Caveats](./user-guide/cli-setup-guide.md#caveats) instead.**
+
 ### npm Global Install
 
 `commandmate update` stops the server, updates the package, restarts it, and verifies that it responds.
-
-**If you upgrade from v0.65.0 or earlier and have ever used `commandmate remote`, do not use `commandmate update`. Follow the steps in [Caveats](./user-guide/cli-setup-guide.md#caveats) in the CLI setup guide.**
 
 ```bash
 # Check for updates (changes nothing)

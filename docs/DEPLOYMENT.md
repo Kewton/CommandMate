@@ -460,11 +460,11 @@ chmod 644 data/db.sqlite
 
 ## アップデート手順
 
+**v0.65.0 以前から上げ、`commandmate remote` を使ったことがあれば、下のどのやり方（`commandmate update`・手動・git clone）でもなく、「[アップグレード時の注意](./user-guide/cli-setup-guide.md#アップグレード時の注意)」の手順で上げてください。**
+
 ### npm グローバルインストールの場合
 
 `commandmate update` が停止 → 更新 → 再起動 → 応答確認までを実行します。
-
-**v0.65.0 以前から上げ、`commandmate remote` を使ったことがあれば、`commandmate update` は使わず、CLIセットアップガイドの「[アップグレード時の注意](./user-guide/cli-setup-guide.md#アップグレード時の注意)」の手順で上げてください。**
 
 ```bash
 # 更新の有無を確認（何も変更しない）
