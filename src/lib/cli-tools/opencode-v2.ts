@@ -969,8 +969,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * @returns Whether it is confirmed: the interrupt answered `true` (the value,
    *   not the 200 it gives either way), or a rejection was accepted. That ends
    *   the turn by itself (seen on 2.4.4, from the TUI), so the interrupt may well
-   *   find nothing running. A 404
-   *   to a rejection is not one: something else answered that approval
+   *   find nothing running. A 404 to a rejection does not count: that approval
+   *   was no longer waiting
    */
   private async stopConversation(port: number, password: string, sessionId: string): Promise<boolean> {
     const approvals = (await fetchOpencodeV2SessionPermissionIds(port, password, sessionId)) ?? [];

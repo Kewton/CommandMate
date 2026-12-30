@@ -466,7 +466,7 @@ export async function fetchOpencodeV2SessionForms(
  * Measured on 2.0.18: 204, then `permission.replied` on the stream and the
  * TUI's dialog closes.
  *
- * @param timeoutMs - How long it may take
+ * @param timeoutMs - How long it may take ({@link OPENCODE_V2_DECISION_TIMEOUT_MS} when left out)
  * @returns Whether the server accepted the reply (2xx)
  */
 export async function replyOpencodeV2Permission(
@@ -519,8 +519,9 @@ export async function replyOpencodeV2Form(
 // =============================================================================
 
 /**
- * How long one interrupt request may take (Issue #4704). Shorter than an
- * approval's: somebody pressed stop, and the keyboard is still to be tried.
+ * How long each request of an interrupt may take (Issue #4704), the rejection of
+ * an approval included. Shorter than {@link OPENCODE_V2_DECISION_TIMEOUT_MS}:
+ * somebody pressed stop, and the keyboard may still have to be tried.
  */
 export const OPENCODE_V2_INTERRUPT_TIMEOUT_MS = 2_000;
 
