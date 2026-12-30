@@ -15,7 +15,9 @@
  *    `GET /api/session/{id}/form`) and answer it
  *    (`POST …/permission/{requestID}/reply`, `POST …/form/{formID}/reply`);
  *  - the interrupt calls (Issue #4704): which conversations are running
- *    (`GET /api/session/active`) and stop one (`POST /api/session/{id}/interrupt`).
+ *    (`GET /api/session/active`), what approvals one waits on
+ *    (`GET /api/session/{id}/permission`) and stop one
+ *    (`POST /api/session/{id}/interrupt?resume=true`).
  *
  * All authenticate with Basic `opencode:<password>`, the password read from
  * the instance's file (`./secrets`) at call time. The value is put into a
@@ -464,6 +466,7 @@ export async function fetchOpencodeV2SessionForms(
  * Measured on 2.0.18: 204, then `permission.replied` on the stream and the
  * TUI's dialog closes.
  *
+ * @param timeoutMs - How long it may take
  * @returns Whether the server accepted the reply (2xx)
  */
 export async function replyOpencodeV2Permission(
@@ -472,14 +475,16 @@ export async function replyOpencodeV2Permission(
   sessionId: string,
   requestId: string,
   decision: OpencodeV2PermissionReply,
-  message?: string
+  message?: string,
+  timeoutMs?: number
 ): Promise<boolean> {
   const response = await requestOpencodeV2(
     port,
     password,
     'POST',
     `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`,
-    message === undefined ? { decision } : { decision, message }
+    message === undefined ? { decision } : { decision, message },
+    timeoutMs
   );
   return response !== null && response.status >= 200 && response.status < 300;
 }
@@ -551,11 +556,45 @@ export async function fetchOpencodeV2ActiveSessions(
 }
 
 /**
- * `POST /api/session/{id}/interrupt` — stop what that conversation is running.
+ * `GET /api/session/{id}/permission` — the approvals one conversation waits on.
  *
- * Measured on 2.4.4: 200 either way, `{interrupted: true}` when it stopped
- * something and `{interrupted: false}` when nothing was running — so the value
- * is the answer, not the status.
+ * Not {@link fetchOpencodeV2PendingPermissions}: that list is one directory's,
+ * and a running conversation may be in another. An entry without a string `id`
+ * is left out, as there is nothing to answer it by.
+ *
+ * @returns Their IDs, empty when it waits on none; null when the server did not
+ *   answer the list (any status but 200, a timeout, another shape)
+ */
+export async function fetchOpencodeV2SessionPermissionIds(
+  port: number,
+  password: string,
+  sessionId: string
+): Promise<string[] | null> {
+  const entries = listData(
+    await requestOpencodeV2(
+      port,
+      password,
+      'GET',
+      `/api/session/${encodeURIComponent(sessionId)}/permission`,
+      undefined,
+      OPENCODE_V2_INTERRUPT_TIMEOUT_MS
+    )
+  );
+  if (entries === null) return null;
+  return entries.flatMap((entry) => (isPlainObject(entry) && typeof entry.id === 'string' ? [entry.id] : []));
+}
+
+/**
+ * `POST /api/session/{id}/interrupt?resume=true` — stop what that conversation
+ * is running.
+ *
+ * Measured on 2.4.4, without the query: 200 either way, `{interrupted: true}`
+ * when it stopped something and `{interrupted: false}` when nothing was running
+ * — so the value is the answer, not the status.
+ *
+ * `resume=true` is what the TUI's own second Escape sends: a message that was
+ * waiting for the turn to end runs next, where without it the message stays
+ * waiting (read in OpenCode's source at 2.6.7, not measured).
  *
  * @returns The value, or null when the server did not give one (any status but
  *   200, a timeout, another shape)
@@ -569,7 +608,7 @@ export async function interruptOpencodeV2Session(
     port,
     password,
     'POST',
-    `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+    `/api/session/${encodeURIComponent(sessionId)}/interrupt?resume=true`,
     {},
     OPENCODE_V2_INTERRUPT_TIMEOUT_MS
   );

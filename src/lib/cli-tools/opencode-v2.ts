@@ -101,8 +101,11 @@ import {
 import {
   fetchOpencodeV2ActiveSessions,
   fetchOpencodeV2Config,
+  fetchOpencodeV2SessionPermissionIds,
   interruptOpencodeV2Session,
+  OPENCODE_V2_INTERRUPT_TIMEOUT_MS,
   probeOpencodeV2Server,
+  replyOpencodeV2Permission,
 } from '@/lib/hooks/sources/opencode-v2/client';
 import { getOpencodeV2PasswordFilePath, readOpencodeV2Password } from '@/lib/hooks/sources/opencode-v2/secrets';
 import { getAssignedOpencodeV2Port } from '@/lib/hooks/sources/opencode-v2/ports';
@@ -868,12 +871,16 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * (#3952). A failed request never comes out of it; a failed key does.
    *
    * Known limit: the keys typed when the server does not settle it can end the
-   * next turn of a conversation that did not say `true` (`false`: its turn had
-   * just ended; or no answer in time), be there one or more; and, when the second
-   * read cannot be read (no answer, another shape, an entry not `running`), of
-   * one that did. The window is from the end of its turn to the keys: seconds,
-   * at worst, as the other answers and the second read are waited for. Chosen
-   * over failing to stop: a message can be sent again.
+   * next turn of a conversation that did not count as stopped (`false`: its turn
+   * had just ended; or no answer in time), be there one or more; and, when the
+   * second read cannot be read (no answer, another shape, an entry not
+   * `running`), of one that did. The window is from the end of its turn to the
+   * keys: seconds, at worst, as the other answers and the second read are waited
+   * for. Chosen over failing to stop: a message can be sent again.
+   *
+   * Known limit: an approval that opens after its conversation's list was read,
+   * or that could not be rejected, can stay on the screen after its turn ended,
+   * and the instance then reads as waiting on it until somebody closes it there.
    *
    * @param worktreeId - Worktree ID
    * @param instanceId - Agent instance ID (defaults to the primary instance)
@@ -899,16 +906,17 @@ export class OpenCodeV2Tool extends BaseCLITool {
   /**
    * Stop every conversation the instance's server says is running (Issue #4704).
    *
-   * All of them: nothing in the list says which one the TUI is showing, and the
-   * subscription's last-heard-from conversation may be a subagent's. A stop
-   * counts by the value the server answers, not by the 200 it gives either way;
-   * one that did not say `true` counts once a second read no longer lists it.
+   * All of them, side by side: nothing in the list says which one the TUI is
+   * showing, and the subscription's last-heard-from conversation may be a
+   * subagent's. One that {@link stopConversation} did not confirm counts once a
+   * second read no longer lists it.
    *
-   * A conversation that said `true` and is listed again is in its next turn. A
-   * key goes to whatever the TUI shows, which may be that turn, so from there
-   * only requests are used: one more to each that is still unconfirmed.
+   * A conversation that was confirmed and is listed again is taken to be in its
+   * next turn. A key goes to whatever the TUI shows, which may be that turn, so
+   * from there only requests are used: one more stop to each that is still
+   * unconfirmed. Its approvals are not read again: they may be its next turn's.
    *
-   * @returns `stopped`: each one said it stopped, or was no longer running when
+   * @returns `stopped`: each one was confirmed, or was no longer running when
    *   read again. `idle`: nothing was running, no stop was sent. `left-running`:
    *   one may still be running, and no key may be typed (a stopped one is in its
    *   next turn). `undecided`: the server cannot be asked, did not answer, or
@@ -928,8 +936,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
       if (running === null) return 'undecided';
       if (running.length === 0) return 'idle';
 
-      const answers = await Promise.all(running.map((id) => interruptOpencodeV2Session(port, password, id)));
-      const confirmed = running.filter((_id, index) => answers[index] === true);
+      const answers = await Promise.all(running.map((id) => this.stopConversation(port, password, id)));
+      const confirmed = running.filter((_id, index) => answers[index]);
       const unconfirmed = running.filter((id) => !confirmed.includes(id));
       if (unconfirmed.length === 0) return 'stopped';
 
@@ -945,6 +953,34 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // Nothing on this route may keep the keys from going out.
       return 'undecided';
     }
+  }
+
+  /**
+   * Stop one conversation: reject every approval it waits on, then interrupt it
+   * (Issue #4704).
+   *
+   * In that order: an interrupt takes an approval off the server's list without
+   * telling the TUI, whose dialog then stays (seen on 2.6.7), and an approval
+   * off the list can no longer be answered. The answer is always `reject`, and
+   * without a `message`: with one the turn goes on (read in OpenCode's source at
+   * 2.6.7, not measured). Whatever becomes of the list or the rejections, the
+   * interrupt is sent.
+   *
+   * @returns Whether it is confirmed: the interrupt answered `true` (the value,
+   *   not the 200 it gives either way), or a rejection was accepted. That ends
+   *   the turn by itself (seen on 2.4.4, from the TUI), so the interrupt may well
+   *   find nothing running. A 404
+   *   to a rejection is not one: something else answered that approval
+   */
+  private async stopConversation(port: number, password: string, sessionId: string): Promise<boolean> {
+    const approvals = (await fetchOpencodeV2SessionPermissionIds(port, password, sessionId)) ?? [];
+    const rejected = await Promise.all(
+      approvals.map((id) =>
+        replyOpencodeV2Permission(port, password, sessionId, id, 'reject', undefined, OPENCODE_V2_INTERRUPT_TIMEOUT_MS)
+      )
+    );
+    const interrupted = await interruptOpencodeV2Session(port, password, sessionId);
+    return interrupted === true || rejected.includes(true);
   }
 
   /**
