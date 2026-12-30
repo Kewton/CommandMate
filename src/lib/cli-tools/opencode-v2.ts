@@ -49,6 +49,7 @@ import {
   hasSession,
   capturePane,
   sendKeys,
+  sendSpecialKey,
   sendSpecialKeys,
   killSession,
   exactTarget,
@@ -113,6 +114,7 @@ import {
 import { OPENCODE_V2_EXIT_COMMAND_TEXT, verifyGracefulExit } from './graceful-exit';
 import {
   TUI_TEXT_INPUT_WAIT_MS,
+  OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS,
   OPENCODE_V2_EXIT_WAIT_MS,
   OPENCODE_V2_COMPOSER_WAIT_MS,
   OPENCODE_V2_MODEL_STABLE_MS,
@@ -857,8 +859,10 @@ export class OpenCodeV2Tool extends BaseCLITool {
    *
    * One Escape, the default, stops nothing here: V2 only draws `esc again to
    * interrupt`, takes it back after six seconds, and the reply runs to its end
-   * (measured on 2.4.4). With nothing running it stays that one Escape, which
-   * closes a dialog or leaves shell mode as it always did.
+   * (measured on 2.4.4). A second Escape while that label is up does stop it,
+   * so that is the fallback, at v1's {@link OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS}.
+   * With nothing running it stays the one Escape, which closes a dialog or
+   * leaves shell mode as it always did.
    *
    * Like every tool's, it neither waits for nor ends a send in progress
    * (#3952). A failed request never comes out of it; a failed key does.
@@ -878,7 +882,13 @@ export class OpenCodeV2Tool extends BaseCLITool {
     const sessionName = this.getSessionName(worktreeId, instanceId);
     try {
       const outcome = await this.interruptOverServer(worktreeId, instanceId);
-      if (outcome === 'idle' || outcome === 'undecided') await super.interrupt(worktreeId, instanceId);
+      if (outcome === 'idle') {
+        await super.interrupt(worktreeId, instanceId);
+      } else if (outcome === 'undecided') {
+        await sendSpecialKey(sessionName, 'Escape');
+        await new Promise((resolve) => setTimeout(resolve, OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS));
+        await sendSpecialKey(sessionName, 'Escape');
+      }
       logger.info('opencode-v2-interrupt', { outcome });
     } finally {
       // Whatever was done, or failed half-way, the cached capture is from before it.
