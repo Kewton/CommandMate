@@ -91,6 +91,7 @@ describe('Issue #5041: 中断ボタンは押した席 1 つだけに届く（cla
     h.live.delete('claude');
     await press('claude');
     expectOneKeyedRequest();
+    expect(answers[0].status).toBe(404);
     expect(h.escaped).toEqual([]);
   });
 
