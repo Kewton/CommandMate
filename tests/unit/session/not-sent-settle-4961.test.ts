@@ -93,6 +93,8 @@ import { resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { resetRelayDeliveryState } from '@/lib/relay/relay-delivery';
 import { recoverBoundRelays } from '@/lib/relay/relay-bound-reply';
 import { withdrawRelay } from '@/lib/relay/relay-service';
+import { handoffStartPreview, type StartPreviewDeps } from '@/lib/handoff/preview';
+import { BRIEF_SOURCE_IDS } from '@/types/brief';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { getAssignedOpencodePort } from '@/lib/hooks/sources/opencode/ports';
@@ -196,7 +198,7 @@ function watchSettlements(db: Database.Database) {
 
 /** The fake provider: `state.body` is what it has to say, `state.told` what it heard of each send. */
 function fakeProvider(options: { reserves?: boolean } = {}) {
-  const state = { body: BRIEF, told: [] as string[] };
+  const state = { body: BRIEF, told: [] as string[], onTold: null as (() => Promise<void> | void) | null };
   const reserve: BriefProvider['reserve'] = ({ body, includedNoticeIds }) => ({ body, includedNoticeIds });
   const provider: BriefProvider = {
     id: 'fake', minBytes: 16, defaultBytes: 4096,
@@ -206,14 +208,24 @@ function fakeProvider(options: { reserves?: boolean } = {}) {
       mode: request.membership.mode,
     }),
     ...(options.reserves ? { reserve } : {}),
-    settle: ({ outcome }) => void state.told.push(outcome),
+    settle: ({ outcome }) => {
+      state.told.push(outcome);
+      return state.onTold?.();
+    },
   };
   setBriefProviderForTest(provider);
   return state;
 }
 
-/** A worktree whose `tool` is running and idle; with `boundary`, one its next send briefs. */
-function setup(options: { tool?: Tool; boundary?: boolean } = {}) {
+/** Where the worktree belongs, without asking git. */
+const MEMBERSHIP = {
+  resolveCommonDir: async () => '/common/.git',
+  pathExists: () => true,
+  observe: async () => ({ branch: 'feature/a', detached: false, head: '0'.repeat(40), commonDir: '/common/.git', known: true }),
+};
+
+/** A worktree whose `tool` is running and idle; with `boundary`, one its next send briefs; with `popup`, the screen asks first. */
+function setup(options: { tool?: Tool; boundary?: boolean; popup?: boolean } = {}) {
   const tool = options.tool ?? 'claude';
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], now: NOW });
   resetWorld();
@@ -238,13 +250,9 @@ function setup(options: { tool?: Tool; boundary?: boolean } = {}) {
   }
   setAgentInstances(db, WT, [{ id: tool, cliTool: tool, alias: tool, order: 0 }]);
   const mem = getMemSettings(db, repo.id);
-  saveMemSettings(db, repo.id, { version: mem.version, features: { ...mem.features, injectOnStart: true }, rules: [{ match: 'glob', pattern: '**', mode: 'on' }] });
+  saveMemSettings(db, repo.id, { version: mem.version, features: { ...mem.features, injectOnStart: true, ...(options.popup ? { popup: true } : {}) }, rules: [{ match: 'glob', pattern: '**', mode: 'on' }] });
   setBoundaryDatabaseForTest(db);
-  setBriefMemTargetDepsForTest({
-    resolveCommonDir: async () => '/common/.git',
-    pathExists: () => true,
-    observe: async () => ({ branch: 'feature/a', detached: false, head: '0'.repeat(40), commonDir: '/common/.git', known: true }),
-  });
+  setBriefMemTargetDepsForTest(MEMBERSHIP);
   fakeProvider();
   setAskVersionProbeForTest(async () => '99.0.0');
   const newBoundary = (openedAt: number): string =>
@@ -420,6 +428,21 @@ async function nextCarried(w: World): Promise<boolean> {
   return next.carried;
 }
 
+const PREVIEW_DEPS: StartPreviewDeps = {
+  mem: MEMBERSHIP,
+  brief: {
+    target: MEMBERSHIP,
+    readers: Object.fromEntries(BRIEF_SOURCE_IDS.map((id) => [id, () => ({ status: 'ok' as const, items: [] })])),
+  },
+};
+
+/** Whether the screen would ask before its next send. The fake clock stands still, so no deadline passes. */
+async function asks(w: World): Promise<unknown> {
+  const { status, body } = await handoffStartPreview(w.db, WT, w.tool, PREVIEW_DEPS);
+  must(status === 200, 'the preview was read');
+  return (body as { show?: unknown }).show;
+}
+
 defineTableTest<Observed>({
   name: 'the records of a send that was not sent, by the update that failed (Issue #4961)',
   axes: {
@@ -555,6 +578,45 @@ describe('an update that changes no row is not a failure', () => {
       owners: { brief: { id: moved }, relay: { id: moved }, ask: { id: moved } },
     });
   });
+
+  it('[対照] the worktree’s id is moved during the send and the update of the relay fails too: all three stay as they were', async () => {
+    const w = setup();
+    const m = message(w, 1);
+    let moved = false;
+    w.agent.onEntry = () => {
+      w.db.transaction(() => migrateWorktreeIdPreservingChildren(w.db, WT, `${WT}-renamed`))();
+      moved = true;
+    };
+    const fault = w.faults.arm('relay');
+    const answer = await refused(w, m);
+    must(moved, 'the worktree’s id was moved during the send');
+    must(fault.hits >= 1, 'the update of the relay failed');
+    expect({ ...said(w, answer), after: recordsOf(w, m) }).toStrictEqual({
+      sendOutcome: 'not_sent',
+      relaySettled: false,
+      briefReport: { state: 'unknown', reason: 'worktree_changed', boundaryId: 'A' },
+      askState: 'reserved',
+      after: UNTOUCHED,
+    });
+  });
+
+  it('[対照] “don’t read”, its claim taken over during the send: the brief is said to be held, and the relay and the ask are settled', async () => {
+    const w = setup();
+    const m = message(w, 1);
+    let replaced = 0;
+    w.agent.onEntry = () => {
+      replaced = w.db.prepare("UPDATE session_brief_boundaries SET claim_token = 'another 4961' WHERE id = ? AND state = 'claimed'").run(m.boundaryId).changes;
+    };
+    const answer = await refused(w, m, decline(w));
+    must(replaced === 1, 'the claim of the brief was replaced during the send');
+    expect({ ...said(w, answer), after: recordsOf(w, m) }).toStrictEqual({
+      sendOutcome: 'not_sent',
+      relaySettled: 'absent',
+      briefReport: { state: 'not_sent', reason: 'claim_held', boundaryId: 'A' },
+      askState: 'not_sent',
+      after: { ...SETTLED, brief: 'claimed' },
+    });
+  });
 });
 
 describe('the records of another send are not touched', () => {
@@ -606,7 +668,7 @@ describe('the records of another send are not touched', () => {
 });
 
 describe('the choices of the screen', () => {
-  it('[先に赤] the whole brief, with a notice reserved: put back by the next send, which carries it', async () => {
+  it('[先に赤] the whole brief, with a notice reserved: put back by the next send, which goes without it', async () => {
     const w = setup();
     const provider = fakeProvider({ reserves: true });
     const m = message(w, 1);
@@ -623,12 +685,12 @@ describe('the choices of the screen', () => {
       briefReport: { state: 'not_sent', reason: 'claim_held', boundaryId: 'A' },
       askState: 'reserved',
       after: UNTOUCHED,
-      next: { ...DELIVERED, carried: true },
-      told: ['not_sent', 'sent'],
+      next: { ...SETTLED, carried: false },
+      told: ['not_sent'],
     });
   });
 
-  it('[先に赤] the whole brief that came out empty: put back by the next send, which carries what there is by then', async () => {
+  it('[先に赤] the whole brief that came out empty: put back by the next send, which goes without what there is by then', async () => {
     const w = setup();
     const provider = fakeProvider();
     provider.body = '';
@@ -647,8 +709,41 @@ describe('the choices of the screen', () => {
       briefReport: { state: 'not_sent', reason: 'claim_held', boundaryId: 'A' },
       askState: 'reserved',
       after: UNTOUCHED,
-      next: { ...DELIVERED, carried: true },
+      next: { ...SETTLED, carried: false },
     });
+  });
+
+  it.each([['“don’t read”', decline], ['the whole brief', full]] as const)(
+    '[先に赤] %s, not put back when the screen looks: the next send goes without the brief, and the screen asks before the one after',
+    async (_title, choice) => {
+      const w = setup({ popup: true });
+      const m = message(w, 1, { relay: false, ask: false });
+      const fault = w.faults.arm('brief');
+      await refused(w, m, choice(w));
+      must(fault.hits >= 1, 'the update of the brief failed');
+
+      w.faults.clear();
+      const before = await asks(w);
+      const { answer, status, typed, carried } = await plainSend(w);
+      const next = { status, typed, carried, briefReport: said(w, answer).briefReport, brief: briefRow(w, w.boundaryId)?.state };
+      expect({ before, next, after: await asks(w) }).toStrictEqual({
+        before: false,
+        next: { status: 201, typed: 1, carried: false, briefReport: '-', brief: 'pending' },
+        after: true,
+      });
+    },
+  );
+
+  it('[対照] “don’t read”, not put back until a send that asks for the brief: that one carries it', async () => {
+    const w = setup();
+    const m = message(w, 1, { relay: false, ask: false });
+    const fault = w.faults.arm('brief');
+    await refused(w, m, decline(w));
+    must(fault.hits >= 1, 'the update of the brief failed');
+
+    w.faults.clear();
+    const { status, typed, carried } = await delivered(w, message(w, 2, { relay: false, ask: false }), { brief: 'force' });
+    expect({ status, typed, carried, brief: briefRow(w, w.boundaryId)?.state }).toStrictEqual({ status: 201, typed: 1, carried: true, brief: 'sent' });
   });
 
   it('[先に赤] “don’t read” chosen again for the same boundary is sent, not refused as held', async () => {
@@ -743,6 +838,64 @@ describe('what stays as it was', () => {
   });
 });
 
+describe('between the first try and the answer', () => {
+  it('[対照] another send settles the records while the first is not answered yet: the first one’s answer says so', async () => {
+    const w = setup();
+    const provider = fakeProvider();
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let stopped = false;
+    provider.onTold = () => {
+      if (stopped) return undefined;
+      stopped = true;
+      return gate;
+    };
+    const m = message(w, 1);
+    const fault = w.faults.arm('brief', { times: 1 });
+    w.agent.refusing = true;
+    let answered = false;
+    const work = post(w, m, full(w)).finally(() => { answered = true; });
+    await until(() => stopped, 'the first send stopped where its provider is told');
+    must(fault.hits === 1, 'the update of the brief failed once');
+
+    await nextCarried(w);
+    must(!answered, 'the first send is not answered yet');
+    const { relay, ask } = recordsOf(w, m);
+
+    release();
+    const answer = await settled(work);
+    expect({ ...said(w, answer), beforeTheAnswer: { relay, ask } }).toStrictEqual({
+      sendOutcome: 'not_sent',
+      relaySettled: 'absent',
+      briefReport: { state: 'not_sent', boundaryId: 'A' },
+      askState: 'not_sent',
+      beforeTheAnswer: { relay: 'failed', ask: 'not_sent' },
+    });
+  });
+
+  it('[先に赤] the worktree’s id is moved after the first try: the relay and the ask are settled, and the brief is not said to be held', async () => {
+    const w = setup();
+    const provider = fakeProvider();
+    let moved = false;
+    provider.onTold = () => {
+      w.db.transaction(() => migrateWorktreeIdPreservingChildren(w.db, WT, `${WT}-renamed`))();
+      moved = true;
+    };
+    const m = message(w, 1);
+    const fault = w.faults.arm('brief', { times: 1 });
+    const answer = await refused(w, m, full(w));
+    must(fault.hits === 1, 'the update of the brief failed once');
+    must(moved, 'the worktree’s id was moved after the first try');
+    expect({ ...said(w, answer), after: recordsOf(w, m) }).toStrictEqual({
+      sendOutcome: 'not_sent',
+      relaySettled: 'absent',
+      briefReport: { state: 'not_sent', boundaryId: 'A' },
+      askState: 'not_sent',
+      after: { ...SETTLED, brief: 'claimed' },
+    });
+  });
+});
+
 describe('settled later, at the entrance of the next send', () => {
   /** Two refused sends whose records were not settled; the second one's update passes from here on. */
   async function twoUnsettled(w: World) {
@@ -802,6 +955,24 @@ describe('settled later, at the entrance of the next send', () => {
     });
   });
 
+  it('[対照] a send that asked for the brief: when it fails again the next goes out with its body alone, and the one after carries it', async () => {
+    const w = setup();
+    const m = message(w, 1);
+    const fault = w.faults.arm('brief');
+    await refused(w, m, { brief: 'force' });
+    must(fault.hits >= 1, 'the update of the brief failed');
+    const { hits } = fault;
+    const { status, typed, carried } = await plainSend(w);
+    const next = { status, typed, carried, triedAgain: fault.hits > hits, records: recordsOf(w, m) };
+
+    w.faults.clear();
+    const carriedAfter = await nextCarried(w);
+    expect({ next, later: { ...recordsOf(w, m), carried: carriedAfter } }).toStrictEqual({
+      next: { status: 201, typed: 1, carried: false, triedAgain: true, records: UNTOUCHED },
+      later: { ...DELIVERED, carried: true },
+    });
+  });
+
   it('[先に赤] the same ask again is answered as not sent, and nothing is typed', async () => {
     const w = setup();
     const m = message(w, 1, { relay: false });
@@ -839,6 +1010,22 @@ describe('settled later, at the entrance of the next send', () => {
     const carried = await nextCarried(w);
     expect({ after, next: { ...recordsOf(w, m), carried }, newer: briefRow(w, newer)?.state }).toStrictEqual({
       after: UNTOUCHED,
+      next: { ...SETTLED, brief: 'superseded', carried: true },
+      newer: 'sent',
+    });
+  });
+
+  it('[対照] a boundary opened after “don’t read” was not put back: the earlier one ends superseded, and the new one’s brief is carried', async () => {
+    const w = setup();
+    const m = message(w, 1);
+    const fault = w.faults.arm('brief');
+    await refused(w, m, decline(w));
+    must(fault.hits >= 1, 'the update of the brief failed');
+    const newer = w.newBoundary(Date.now());
+
+    w.faults.clear();
+    const carried = await nextCarried(w);
+    expect({ next: { ...recordsOf(w, m), carried }, newer: briefRow(w, newer)?.state }).toStrictEqual({
       next: { ...SETTLED, brief: 'superseded', carried: true },
       newer: 'sent',
     });

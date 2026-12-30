@@ -5,6 +5,9 @@
  * One rule: the brief, the relay and the ask of one send are settled together, or all stay as they
  * were. The answer says `not_sent` either way; whether the records were written is said beside it.
  * What could not be written is written by the time the next send goes out.
+ *
+ * A brief the person chose about on the screen is not put in front of a message without asking: when
+ * the next send is the one that puts it back, that send goes without it, and it waits to be asked about.
  */
 
 /** The brief the send takes: none, the first send's own (`auto`), or the screen's "don't read". */
@@ -81,6 +84,8 @@ export function settleOracle(row: Row): Observed {
   });
   // The request tries again only what failed under the lock, where a brief is settled.
   const unsettled = fault !== 'none' && (row.lasts === 'always' || !has.brief);
+  // Put back only by the next send, which nobody was asked about.
+  const waitsToBeAsked = unsettled && brief === 'decline';
 
   let briefReport: Observed['briefReport'] = '-';
   if (has.brief) {
@@ -99,6 +104,9 @@ export function settleOracle(row: Row): Observed {
         ? { brief: 'claimed', relay: 'awaiting', ask: 'reserved' }
         : { brief: 'pending', relay: 'failed', ask: 'not_sent' }
     ),
-    next: { ...records({ brief: 'sent', relay: 'failed', ask: 'not_sent' }), carried: has.brief },
+    next: {
+      ...records({ brief: waitsToBeAsked ? 'pending' : 'sent', relay: 'failed', ask: 'not_sent' }),
+      carried: has.brief && !waitsToBeAsked,
+    },
   };
 }
