@@ -97,7 +97,12 @@ import {
   reserveOpencodeV2Server,
   resumeOpencodeV2EventStream,
 } from '@/lib/hooks/sources/opencode-v2/runtime';
-import { fetchOpencodeV2Config, probeOpencodeV2Server } from '@/lib/hooks/sources/opencode-v2/client';
+import {
+  fetchOpencodeV2ActiveSessions,
+  fetchOpencodeV2Config,
+  interruptOpencodeV2Session,
+  probeOpencodeV2Server,
+} from '@/lib/hooks/sources/opencode-v2/client';
 import { getOpencodeV2PasswordFilePath, readOpencodeV2Password } from '@/lib/hooks/sources/opencode-v2/secrets';
 import { getAssignedOpencodeV2Port } from '@/lib/hooks/sources/opencode-v2/ports';
 import { isOpencodeV2Subscribed } from '@/lib/hooks/sources/opencode-v2/subscription';
@@ -843,6 +848,71 @@ export class OpenCodeV2Tool extends BaseCLITool {
       rethrowFenceRefusal(error);
       // Issue #4031: the cause keeps a failed `load-buffer`'s code (`classifySendFailure`).
       throw new Error(`Failed to send message to OpenCode V2: ${getErrorMessage(error)}`, { cause: error });
+    }
+  }
+
+  /**
+   * Stop the reply (Issue #4704): the server first, the keyboard when that does
+   * not settle it.
+   *
+   * One Escape, the default, stops nothing here: V2 only draws `esc again to
+   * interrupt`, takes it back after six seconds, and the reply runs to its end
+   * (measured on 2.4.4). With nothing running it stays that one Escape, which
+   * closes a dialog or leaves shell mode as it always did.
+   *
+   * Like every tool's, it neither waits for nor ends a send in progress
+   * (#3952). A failed request never comes out of it; a failed key does.
+   *
+   * @param worktreeId - Worktree ID
+   * @param instanceId - Agent instance ID (defaults to the primary instance)
+   */
+  override async interrupt(worktreeId: string, instanceId?: string): Promise<void> {
+    const sessionName = this.getSessionName(worktreeId, instanceId);
+    try {
+      const outcome = await this.interruptOverServer(worktreeId, instanceId);
+      if (outcome !== 'stopped') await super.interrupt(worktreeId, instanceId);
+      logger.info('opencode-v2-interrupt', { outcome });
+    } finally {
+      // Whatever was done, or failed half-way, the cached capture is from before it.
+      invalidateCache(sessionName);
+    }
+  }
+
+  /**
+   * Stop every conversation the instance's server says is running (Issue #4704).
+   *
+   * All of them: nothing in the list says which one the TUI is showing, and the
+   * subscription's last-heard-from conversation may be a subagent's. A stop
+   * counts by the value the server answers, not by the 200 it gives either way;
+   * one that did not say `true` counts once a second read no longer lists it.
+   *
+   * @returns `stopped`: nothing that was running is left. `idle`: nothing was
+   *   running, nothing was sent. `undecided`: the server cannot be asked, did
+   *   not answer, or still lists one that was not stopped
+   */
+  private async interruptOverServer(
+    worktreeId: string,
+    instanceId: string | undefined
+  ): Promise<'stopped' | 'idle' | 'undecided'> {
+    try {
+      const target = opencodeV2Target(worktreeId, instanceId);
+      const port = getAssignedOpencodeV2Port(target);
+      const password = readOpencodeV2Password(target);
+      if (port === null || password === null) return 'undecided';
+
+      const running = await fetchOpencodeV2ActiveSessions(port, password);
+      if (running === null) return 'undecided';
+      if (running.length === 0) return 'idle';
+
+      const answers = await Promise.all(running.map((id) => interruptOpencodeV2Session(port, password, id)));
+      const unconfirmed = running.filter((_id, index) => answers[index] !== true);
+      if (unconfirmed.length === 0) return 'stopped';
+
+      const still = await fetchOpencodeV2ActiveSessions(port, password);
+      return still !== null && !unconfirmed.some((id) => still.includes(id)) ? 'stopped' : 'undecided';
+    } catch {
+      // Nothing on this route may keep the keys from going out.
+      return 'undecided';
     }
   }
 

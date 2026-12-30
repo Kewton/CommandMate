@@ -13,7 +13,9 @@
  *  - the approval and question calls (Issue #2945): list what is pending
  *    (`GET /api/permission/request`, `GET /api/form`,
  *    `GET /api/session/{id}/form`) and answer it
- *    (`POST …/permission/{requestID}/reply`, `POST …/form/{formID}/reply`).
+ *    (`POST …/permission/{requestID}/reply`, `POST …/form/{formID}/reply`);
+ *  - the interrupt calls (Issue #4704): which conversations are running
+ *    (`GET /api/session/active`) and stop one (`POST /api/session/{id}/interrupt`).
  *
  * All authenticate with Basic `opencode:<password>`, the password read from
  * the instance's file (`./secrets`) at call time. The value is put into a
@@ -367,6 +369,7 @@ interface OpencodeV2Response {
 /**
  * One authenticated JSON request to an instance's server.
  *
+ * @param timeoutMs - How long it may take, body included
  * @returns The status and parsed body, or null when nothing answered (refused
  *   connection, timeout, a body over the bound or not JSON). Never throws.
  */
@@ -375,7 +378,8 @@ async function requestOpencodeV2(
   password: string,
   method: 'GET' | 'POST',
   path: string,
-  body?: unknown
+  body?: unknown,
+  timeoutMs: number = OPENCODE_V2_DECISION_TIMEOUT_MS
 ): Promise<OpencodeV2Response | null> {
   try {
     const response = await fetch(`${opencodeV2BaseUrl(port)}${path}`, {
@@ -387,7 +391,7 @@ async function requestOpencodeV2(
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: 'error',
-      signal: AbortSignal.timeout(OPENCODE_V2_DECISION_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await response.text();
     if (text.length > MAX_OPENCODE_V2_DECISION_BODY_CHARS) return null;
@@ -503,6 +507,73 @@ export async function replyOpencodeV2Form(
     { answer }
   );
   return response !== null && response.status >= 200 && response.status < 300;
+}
+
+// =============================================================================
+// Interrupt (Issue #4704)
+// =============================================================================
+
+/**
+ * How long one interrupt request may take (Issue #4704). Shorter than an
+ * approval's: somebody pressed stop, and the keyboard is still to be tried.
+ */
+export const OPENCODE_V2_INTERRUPT_TIMEOUT_MS = 2_000;
+
+/**
+ * `GET /api/session/active` — the conversations that are running now. The
+ * server is the instance's own, so they are all this instance's.
+ *
+ * Measured on 2.4.4: `{data: {<sessionID>: {type: 'running'}}}`, and
+ * `{data: {}}` when nothing runs.
+ *
+ * @returns Their IDs, empty when nothing runs; null when the server did not
+ *   answer that (any status but 200, a timeout, another shape)
+ */
+export async function fetchOpencodeV2ActiveSessions(
+  port: number,
+  password: string
+): Promise<string[] | null> {
+  const response = await requestOpencodeV2(
+    port,
+    password,
+    'GET',
+    '/api/session/active',
+    undefined,
+    OPENCODE_V2_INTERRUPT_TIMEOUT_MS
+  );
+  if (response === null || response.status !== 200) return null;
+  return isPlainObject(response.body) && isPlainObject(response.body.data)
+    ? Object.keys(response.body.data)
+    : null;
+}
+
+/**
+ * `POST /api/session/{id}/interrupt` — stop what that conversation is running.
+ *
+ * Measured on 2.4.4: 200 either way, `{interrupted: true}` when it stopped
+ * something and `{interrupted: false}` when nothing was running — so the value
+ * is the answer, not the status.
+ *
+ * @returns The value, or null when the server did not give one (any status but
+ *   200, a timeout, another shape)
+ */
+export async function interruptOpencodeV2Session(
+  port: number,
+  password: string,
+  sessionId: string
+): Promise<boolean | null> {
+  const response = await requestOpencodeV2(
+    port,
+    password,
+    'POST',
+    `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+    {},
+    OPENCODE_V2_INTERRUPT_TIMEOUT_MS
+  );
+  if (response === null || response.status !== 200) return null;
+  return isPlainObject(response.body) && typeof response.body.interrupted === 'boolean'
+    ? response.body.interrupted
+    : null;
 }
 
 // =============================================================================
