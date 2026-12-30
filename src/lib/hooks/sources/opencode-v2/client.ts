@@ -524,10 +524,11 @@ export const OPENCODE_V2_INTERRUPT_TIMEOUT_MS = 2_000;
  * server is the instance's own, so they are all this instance's.
  *
  * Measured on 2.4.4: `{data: {<sessionID>: {type: 'running'}}}`, and
- * `{data: {}}` when nothing runs.
+ * `{data: {}}` when nothing runs. `running` is the only type seen, so an entry
+ * of any other makes the whole answer one this cannot read, not one to skip.
  *
  * @returns Their IDs, empty when nothing runs; null when the server did not
- *   answer that (any status but 200, a timeout, another shape)
+ *   answer that (any status but 200, a timeout, another shape or type)
  */
 export async function fetchOpencodeV2ActiveSessions(
   port: number,
@@ -542,8 +543,10 @@ export async function fetchOpencodeV2ActiveSessions(
     OPENCODE_V2_INTERRUPT_TIMEOUT_MS
   );
   if (response === null || response.status !== 200) return null;
-  return isPlainObject(response.body) && isPlainObject(response.body.data)
-    ? Object.keys(response.body.data)
+  if (!isPlainObject(response.body) || !isPlainObject(response.body.data)) return null;
+  const { data } = response.body;
+  return Object.values(data).every((entry) => isPlainObject(entry) && entry.type === 'running')
+    ? Object.keys(data)
     : null;
 }
 

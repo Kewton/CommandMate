@@ -498,6 +498,8 @@ describe('[#4704] the log names the route that was taken, once', () => {
     ['nothing running', { active: [active()] }, 'idle'],
     ['still listed', { active: [active(S1), active(S1)], stop: { [S1]: NOT_RUNNING } }, 'undecided'],
     ['one of two still listed', { active: [active(S1, S2), active(S2)], stop: { [S1]: NOT_RUNNING, [S2]: NOT_RUNNING } }, 'undecided'],
+    ['one stopped, the other still listed', { active: [active(S1, S2), active(S2)], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } }, 'undecided'],
+    ['the same, beside one that was not asked', { active: [active(S1, S2), active(S2, S3)], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } }, 'undecided'],
     ['second read refused', { active: [active(S1), 'refused'], stop: { [S1]: NOT_RUNNING } }, 'undecided'],
     ['first read refused', { active: ['refused'] }, 'undecided'],
   ])('%s', async (_label, script, outcome) => {

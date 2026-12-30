@@ -863,6 +863,11 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * Like every tool's, it neither waits for nor ends a send in progress
    * (#3952). A failed request never comes out of it; a failed key does.
    *
+   * Known limit: with one conversation, a stop answered `false` (its turn had
+   * just ended) and a next turn started before the second read look like a turn
+   * that did not stop, and the keys go to that next turn. The window is from
+   * that answer to that read.
+   *
    * @param worktreeId - Worktree ID
    * @param instanceId - Agent instance ID (defaults to the primary instance)
    */
@@ -870,7 +875,7 @@ export class OpenCodeV2Tool extends BaseCLITool {
     const sessionName = this.getSessionName(worktreeId, instanceId);
     try {
       const outcome = await this.interruptOverServer(worktreeId, instanceId);
-      if (outcome !== 'stopped') await super.interrupt(worktreeId, instanceId);
+      if (outcome === 'idle' || outcome === 'undecided') await super.interrupt(worktreeId, instanceId);
       logger.info('opencode-v2-interrupt', { outcome });
     } finally {
       // Whatever was done, or failed half-way, the cached capture is from before it.
@@ -886,14 +891,20 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * counts by the value the server answers, not by the 200 it gives either way;
    * one that did not say `true` counts once a second read no longer lists it.
    *
-   * @returns `stopped`: nothing that was running is left. `idle`: nothing was
-   *   running, nothing was sent. `undecided`: the server cannot be asked, did
-   *   not answer, or still lists one that was not stopped
+   * A conversation that said `true` and is listed again is in its next turn. A
+   * key goes to whatever the TUI shows, which may be that turn, so from there
+   * only requests are used: one more to each that is still unconfirmed.
+   *
+   * @returns `stopped`: each one said it stopped, or was no longer running when
+   *   read again. `idle`: nothing was running, no stop was sent. `left-running`:
+   *   one may still be running, and no key may be typed (a stopped one is in its
+   *   next turn). `undecided`: the server cannot be asked, did not answer, or
+   *   still lists one that was not stopped
    */
   private async interruptOverServer(
     worktreeId: string,
     instanceId: string | undefined
-  ): Promise<'stopped' | 'idle' | 'undecided'> {
+  ): Promise<'stopped' | 'idle' | 'left-running' | 'undecided'> {
     try {
       const target = opencodeV2Target(worktreeId, instanceId);
       const port = getAssignedOpencodeV2Port(target);
@@ -905,11 +916,18 @@ export class OpenCodeV2Tool extends BaseCLITool {
       if (running.length === 0) return 'idle';
 
       const answers = await Promise.all(running.map((id) => interruptOpencodeV2Session(port, password, id)));
-      const unconfirmed = running.filter((_id, index) => answers[index] !== true);
+      const confirmed = running.filter((_id, index) => answers[index] === true);
+      const unconfirmed = running.filter((id) => !confirmed.includes(id));
       if (unconfirmed.length === 0) return 'stopped';
 
       const still = await fetchOpencodeV2ActiveSessions(port, password);
-      return still !== null && !unconfirmed.some((id) => still.includes(id)) ? 'stopped' : 'undecided';
+      if (still === null) return 'undecided';
+      const left = unconfirmed.filter((id) => still.includes(id));
+      if (left.length === 0) return 'stopped';
+      if (!confirmed.some((id) => still.includes(id))) return 'undecided';
+
+      const retried = await Promise.all(left.map((id) => interruptOpencodeV2Session(port, password, id)));
+      return retried.every((stopped) => stopped === true) ? 'stopped' : 'left-running';
     } catch {
       // Nothing on this route may keep the keys from going out.
       return 'undecided';
