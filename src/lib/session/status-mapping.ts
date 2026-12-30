@@ -192,10 +192,12 @@ export interface CliToolStatusFlags {
   isWaitingForResponse: boolean;
   isProcessing: boolean;
   /**
-   * The detector could not classify this session's frame at all (Issue #2775).
+   * What this session is doing could not be told: the detector could not
+   * classify its frame (Issue #2775, `isUnclassifiedFrame` in
+   * `status-evidence.ts`), or tmux did not say whether the agent of a listed
+   * session is there and no earlier status is held (Issue #5027).
    *
-   * The server's answer to `isUnclassifiedFrame` in `status-evidence.ts`, carried
-   * beside the triple rather than folded into it: {@link deriveCliStatus} never
+   * Carried beside the triple rather than folded into it: {@link deriveCliStatus} never
    * reads it, so every `BranchStatus` consumer keeps its five-value vocabulary.
    * {@link isUnclassifiedCliStatus} is the one reader. Optional because the
    * server publishes the key only when it is true.
@@ -286,7 +288,7 @@ export function deriveCliStatus(toolStatus?: CliToolStatusFlags): BranchStatus {
  * Whether one session should be drawn as "cannot tell" rather than as the
  * `BranchStatus` {@link deriveCliStatus} names for it (Issue #2775).
  *
- * True exactly when the server flagged the frame unclassified AND nothing more
+ * True exactly when the server flagged the session unclassified AND nothing more
  * significant is known, i.e. {@link deriveCliStatus} lands on `ready`. The
  * second half is not decoration:
  *
@@ -300,8 +302,8 @@ export function deriveCliStatus(toolStatus?: CliToolStatusFlags): BranchStatus {
  * Which also means a `running` with positive evidence can never be redrawn by
  * this: it has no `isUnclassified`, and even if it had, it derives `running`.
  *
- * Reads the published flag, never `(status, reason)`: the classification itself
- * has one producer, `isUnclassifiedFrame` in `status-evidence.ts`.
+ * Reads the published flag, never `(status, reason)`: the classification of a
+ * frame has one producer, `isUnclassifiedFrame` in `status-evidence.ts`.
  */
 export function isUnclassifiedCliStatus(toolStatus?: CliToolStatusFlags): boolean {
   return toolStatus?.isUnclassified === true && deriveCliStatus(toolStatus) === 'ready';

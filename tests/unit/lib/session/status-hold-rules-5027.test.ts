@@ -147,6 +147,7 @@ vi.mock('@/lib/db/db-instance', () => {
   };
 });
 
+import { buildCompositeKey } from '@/lib/auto-yes-state';
 import { resolveSessionName, setActiveSessionNamespace } from '@/lib/cli-tools/session-name';
 import { CLI_TOOL_IDS, type CLIToolType } from '@/lib/cli-tools/types';
 import { upsertWorktree } from '@/lib/db';
@@ -160,14 +161,14 @@ import {
   markSessionStarting,
   resetSessionStartingState,
 } from '@/lib/session/session-starting-state';
-import { clearLastKnownStatuses } from '@/lib/session/status-evidence';
+import { clearLastKnownStatuses, peekLastKnownStatus } from '@/lib/session/status-evidence';
 import { resetFenceForTests } from '@/lib/session/terminal-fence';
 import { clearWaitingEpisodes, getWaitingEpisode } from '@/lib/session/waiting-episode-state';
 import { resetGeometryDelegationState } from '@/lib/tmux/geometry-delegation';
 import { clearLegacyAliasesForTests } from '@/lib/tmux/legacy-session-alias';
 import { resetForeignSessionWarningsForTesting } from '@/lib/tmux/session-ownership';
 import { createSession, killSession, renameSession } from '@/lib/tmux/tmux';
-import { resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
+import { invalidateCache, resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { registerIsolatedAgentHooksDir } from '@tests/helpers/agent-hooks-dir';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 
@@ -211,9 +212,13 @@ const world = {
   listFault: null as Shape | null,
   /**
    * The second capture of a request — the screen — goes unanswered for one session,
-   * which then may be gone, or another one under the same name.
+   * which then may be gone, or another one under the same name. The first one may
+   * not be used again, as when a key was sent while it was being taken; without
+   * that there would be no second.
    */
   screenFault: null as { name: string; shape: Shape; thenGone: boolean; thenReplacedBy?: Session } | null,
+  /** How often `screenFault` came to pass. */
+  screenFaultsHit: 0,
   /** `capture-pane` calls per session since the last request began. */
   captures: new Map<string, number>(),
   /** Answers the list in the shape it had before, whatever it is asked for. */
@@ -283,6 +288,7 @@ function print(format: string, name: string | null): string {
           session_attached: '0',
           window_width: '200',
           window_height: '1000',
+          pane_height: '1000',
         };
   const line = format.replace(/#\{([a-z_]+)\}/g, (_match, key: string) => values[key] ?? '');
   return `${world.utf8 ? line : line.replace(/\t/g, '_')}\n`;
@@ -324,7 +330,9 @@ function answer(call: TmuxCall): Ending | null {
       const name = targetOf(argv);
       const nth = (world.captures.get(name) ?? 0) + 1;
       world.captures.set(name, nth);
+      if (world.screenFault?.name === name && nth === 1) invalidateCache(name);
       if (world.screenFault?.name === name && nth === 2) {
+        world.screenFaultsHit += 1;
         const { shape, thenGone, thenReplacedBy } = world.screenFault;
         if (thenGone) world.sessions.delete(name);
         if (thenReplacedBy !== undefined) world.sessions.set(name, thenReplacedBy);
@@ -389,6 +397,7 @@ interface Seen {
 
 let getDetail: DetailHandler;
 let getList: ListHandler;
+let getCurrentOutput: DetailHandler;
 let db: Database.Database;
 let worktreePath: string;
 let secondPath: string;
@@ -446,6 +455,11 @@ function show(name: string, screen: string): void {
   session.screen = screen;
 }
 
+/** A row about a screen that is not read says nothing when every screen was. */
+function assumeScreenFaultHit(): void {
+  assume(world.screenFaultsHit === 1, `${world.screenFaultsHit} screens went unanswered instead of one`);
+}
+
 /** A read tmux answers in full, and that says claude runs. */
 async function confirm(id: string = worktreeId): Promise<Statuses> {
   const statuses = await readDetail(id);
@@ -479,8 +493,10 @@ beforeAll(async () => {
   secondPath = makeTempDir('status-hold-rules-5027-second-');
   const detail = await import('@/app/api/worktrees/[id]/route');
   const list = await import('@/app/api/worktrees/route');
+  const currentOutput = await import('@/app/api/worktrees/[id]/current-output/route');
   getDetail = detail.GET as DetailHandler;
   getList = list.GET as ListHandler;
+  getCurrentOutput = currentOutput.GET as DetailHandler;
 });
 
 afterAll(() => {
@@ -512,6 +528,7 @@ beforeEach(() => {
   world.captures.clear();
   world.listFault = null;
   world.screenFault = null;
+  world.screenFaultsHit = 0;
   world.fourColumns = false;
   world.utf8 = true;
   holds.length = 0;
@@ -583,7 +600,7 @@ describe('the time a held status was confirmed (Issue #5027)', () => {
     await confirm();
     at(3_000);
     await confirm();
-    assume(world.captures.get(claudeName) === 1, 'the second read took the screen again instead of the cached one');
+    assume((world.captures.get(claudeName) ?? 0) === 0, 'the second read took a screen instead of the cached one');
     at(10_000);
     expect(claudeIn(await readUnanswered())).toStrictEqual(heldFrom(0));
   });
@@ -612,7 +629,9 @@ describe('the time a held status was confirmed (Issue #5027)', () => {
     assume(before.state === 'running', 'codex was not running to begin with');
     at(10_000);
     world.screenFault = { name: codexName, shape, thenGone: false };
-    expect(seen((await readDetail()).sessionStatusByInstance.codex)).toStrictEqual(heldFrom(0));
+    const { codex } = (await readDetail()).sessionStatusByInstance;
+    assumeScreenFaultHit();
+    expect(seen(codex)).toStrictEqual(heldFrom(0));
   });
 
   it('[先に赤] two of one tool held from different times: the tool has the older one', async () => {
@@ -634,6 +653,7 @@ describe('the time a held status was confirmed (Issue #5027)', () => {
     world.screenFault = { name: first, shape: 'exit 0 and killed', thenGone: false };
     const between = (await readDetail()).sessionStatusByInstance;
     assume(seen(between['codex-2']).state === 'running', 'the second codex was not read');
+    assumeScreenFaultHit();
     world.screenFault = null;
 
     at(20_000);
@@ -824,6 +844,7 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
     world.screenFault = { name: claudeName, shape: 'SIGTERM', thenGone: true };
     const { heldSince } = claudeIn(await readDetail());
     assume(!world.sessions.has(claudeName), 'the screen was not asked for');
+    assumeScreenFaultHit();
     expect({
       heldSince,
       wait: getWaitingEpisode(worktreeId, 'claude', 'claude') === null ? 'closed' : 'open',
@@ -839,6 +860,7 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
     world.screenFault = { name: claudeName, shape: 'SIGTERM', thenGone: false, thenReplacedBy: another };
     const { heldSince } = claudeIn(await readDetail());
     assume(world.sessions.get(claudeName) === another, 'the screen was not asked for');
+    assumeScreenFaultHit();
     expect({
       heldSince,
       wait: getWaitingEpisode(worktreeId, 'claude', 'claude') === null ? 'closed' : 'open',
@@ -872,6 +894,40 @@ describe('what tmux says about a session makes its status forgotten (Issue #5027
       starting: typeof statuses.sessionStatusByInstance.claude.startingSince === 'number',
       shown: claudeIn(statuses),
     }).toStrictEqual({ starting: true, shown: STOPPED });
+  });
+
+  it('[対照] a session made anew in another folder while the list was silent inherits nothing', async () => {
+    const lastKnown = (): 'kept' | 'dropped' =>
+      peekLastKnownStatus(buildCompositeKey(worktreeId, 'claude', 'claude')) === null ? 'dropped' : 'kept';
+    const wait = (): 'open' | 'closed' =>
+      getWaitingEpisode(worktreeId, 'claude', 'claude') === null ? 'closed' : 'open';
+
+    addSession(claudeName, CLAUDE_ASKING);
+    await confirm();
+    at(10_000);
+    const silent = claudeIn(await readUnanswered());
+    assume(silent.state === 'running', 'the status was not held while the list was silent');
+    assume(wait() === 'open' && lastKnown() === 'kept', 'there is no wait or no last status to inherit');
+
+    world.sessions.set(claudeName, { id: '$2', pid: '4242', path: secondPath, screen: CLAUDE_READY });
+    at(20_000);
+    const answered = claudeIn(await readDetail());
+    const left = { wait: wait(), lastKnown: lastKnown() };
+    at(30_000);
+    const silentAgain = claudeIn(await readUnanswered());
+    const output = await getCurrentOutput(
+      new NextRequest(`http://localhost:3000/api/worktrees/${worktreeId}/current-output?cliTool=claude`, {
+        method: 'GET',
+      }),
+      { params: Promise.resolve({ id: worktreeId }) }
+    );
+    expect({ answered, ...left, silentAgain, currentOutput: output.status }).toStrictEqual({
+      answered: STOPPED,
+      wait: 'closed',
+      lastKnown: 'dropped',
+      silentAgain: STOPPED,
+      currentOutput: 409,
+    });
   });
 
   it('[先に赤] a session made anew is not read from the screen of the one before it', async () => {

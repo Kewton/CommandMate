@@ -151,15 +151,17 @@ function pickStatusEntry(wt: WorktreeItem, status: string): CliStatusEntry | und
  * The REASON cell: why the STATUS beside it says what it says (Issue #1926).
  *
  * `-` when the server does not say — it predates #1926, the session is not
- * running, or the tool has two or more instances and the aggregate dropped the
- * reason (see `mergeSessionStatus` server-side; `--json` still carries the
- * per-tool rows).
+ * running, its screen could not be captured, or the tool has two or more
+ * instances and the aggregate dropped the reason (see `mergeSessionStatus`
+ * server-side; `--json` has each instance's in `sessionStatusByInstance`).
  *
- * `(no evidence)` marks `statusEvidence: 'none'` — the frame was interactive and
- * nothing on it could be read either way, so the STATUS beside it is a fallback
- * rather than a reading. Today that is exactly the `default` and
- * `no_recent_output` reasons; design Phase 3 widens it per tool, and the marker
- * is what makes the widening visible here without the reason token changing.
+ * `(no evidence)` marks `statusEvidence: 'none'` — nothing positive backs the
+ * STATUS beside it. Either no rule could classify the frame (`default` /
+ * `unknown_frame` / `no_recent_output`), or tmux did not say whether the agent
+ * is there (`default`, Issue #5027), or the frame was classified and no rule
+ * vouches for it (`input_prompt`). Design Phase 3 widens the last per tool, and
+ * the marker is what makes the widening visible here without the reason token
+ * changing.
  *
  * Issue #2070 adds one reason that appears beside `idle`: `exited`, meaning the
  * tmux session is still there and the agent in it is not. Before it, a codex
