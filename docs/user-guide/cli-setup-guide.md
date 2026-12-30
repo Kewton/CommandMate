@@ -769,10 +769,10 @@ TTY のない環境（CI・スクリプト等）で `--yes` を付けずに実�
 - **権限エラー（EACCES）**: `sudo` で再実行しないでください。[権限エラー（EACCES）](#権限エラーeacces) の手順で npm のグローバルディレクトリの権限を修正してから、再度 `commandmate update` を実行します。
 - **認証が有効な場合**: 再起動後の応答確認が「サーバー応答の確認のみ」に緩和され、警告付きで成功終了します。厳密に確認するには `CM_AUTH_TOKEN` を設定して実行してください（IP 制限・自己署名証明書の環境でも同様に緩和されます）。
 - **更新に失敗した場合**: 更新前のバージョンに戻すコマンド（`npm install -g commandmate@<更新前のバージョン>`）が表示されます。サーバーの停止に失敗した場合は、何も変更せずに中止されます。
-- **v0.65.0 以前から上げる前に、残った公開を閉じる**: `commandmate remote` を使ったことがあれば、期限が切れていても、先に `commandmate remote stop` を実行し、`Closed the ... session.` と出ることを確かめてください。期限が来ても、公開は自動では閉じません。公開したことがあるのに `No remote session is recorded` と出たときは、記録の無い公開が残っていることがあります。[`commandmate remote`](./cli-operations-guide.md#commandmate-remote) の「片付かない場合」の手順 3 で確かめてください。最初の 1 回の更新は前のバージョンの CLI が動かすので、公開を確かめません。閉じずに上げると、認証なしで起動する新しいサーバーが、ログに `Refusing to start` と出して起動しないことがあります。
+- **v0.65.0 以前から上げる前に、残った公開を閉じる**: `commandmate remote` を使ったことがあれば、期限が切れていても、先に `commandmate remote stop` を実行し、`Closed the ... session.` と出ることを確かめてください。期限が来ても、公開は自動では閉じません。公開したことがあるのに `No remote session is recorded` と出たときは、記録の無い公開が残っていることがあります。[`commandmate remote`](./cli-operations-guide.md#commandmate-remote) の「片付かない場合」の手順 3 で確かめてください。checkout から公開した物も、グローバルに入れた CLI では同じ文になるので、その checkout で `node bin/commandmate.js remote stop` を実行してください。`Failed to close` と出たときは、上げる前に「片付かない場合」で片付けてください。最初の 1 回の更新は前のバージョンの CLI が動かすので、公開を確かめません。閉じずに上げると、認証なしで起動する新しいサーバーが、ログに `Refusing to start` と出して起動しないことがあります。
 - **v0.65.0 以前から v0.66.0 以降へ上げて、終了コード `3` で終わったとき**: 前のバージョンの `commandmate update` は、応答を 30 秒しか待たず、その間にサーバーが終わっても気づきません。「サーバは起動しましたが応答を確認できませんでした」（`npx` で起動しているときは `The server started but did not answer in time.`）と出たときは、新しいバージョンは入っていますが、サーバーは次のどちらかです。**もう一度起動する前に**、`commandmate status` とサーバーのログ（`~/.commandmate/logs/server.log`）で見分けてください。
-  - **動いている**: 起動の途中です。v0.64.0 以前から上げたときは、データベースの移行が続いていることがあります（v0.66.0 以降のサーバーは、移行が終わるまで待ち受けを開きません）。止めずに、画面が開くまで待ちます。
-  - **動いていない**: 理由を出して終わっています。ログの最後を見て、原因を直してから起動します（[ログの読み方](./troubleshooting.md#データベースを使えずサーバーが終わる)）。
+  - **動いている**（`Status:  Running` と出る）: 起動の途中です。v0.64.0 以前から上げたときは、データベースの移行が続いていることがあります（v0.66.0 以降のサーバーは、移行が終わるまで待ち受けを開きません）。止めずに、画面が開くまで待ちます。待っている間に終わることもあるので、開かなければ、もう一度 `commandmate status` を見てください。
+  - **動いていない**（`Status:  Not running` か `Stopped` と出る）: 理由を出して終わっています。ログの最後を見て、原因を直してから起動します（[ログの読み方](./troubleshooting.md#データベースを使えずサーバーが終わる)）。ログのファイルが無ければ（v0.46.0 以前から上げたとき）、動いていないと確かめた後に `commandmate start --daemon` を実行してください。起動できなければ、理由が端末に出ます。
 
   v0.64.0 以前から上げるときに記録が多ければ、下の「手動でアップグレードする」の手順を使うと、新しいバージョンの CLI が最大 5 分待ちます。
 
@@ -810,13 +810,19 @@ commandmate --version
 
 **どのバージョンへ戻すときも、前のバージョンを入れる前に、今のバージョンで次の順に止めてください。** 動いているまま入れ替えると、サーバーが異常終了することがあります。
 
-1. `--issue` のサーバーを `commandmate stop --issue <番号>` で止める
-2. PM2・systemd で動かしているサーバーは、それぞれの止め方で止める（先に止めないと、次の `commandmate stop` が `4` で終わります）
-3. `commandmate stop` を実行し、終了コード `0` で終わることを確かめる。残った公開（`commandmate remote`）も閉じます。`4` のときは、画面の案内と [`commandmate remote`](./cli-operations-guide.md#commandmate-remote) の「片付かない場合」で、公開を片付けてから進む
+1. `--issue` のサーバーを `commandmate stop --issue <番号>` で止め、終了コード `0` で終わることを確かめる
+2. `commandmate start --daemon` のほかで動かしているサーバーを止める。PM2・systemd はそれぞれの止め方、フォアグラウンドの物（`commandmate start`・`npm start`）はその端末で Ctrl+C です。残っていると、次の `commandmate stop` が `4` で終わることがあります。別のポートの物は、`0` で終わっても動いたままなので、ここで必ず止めます
+3. `commandmate stop` を実行し、終了コード `0` で終わることを確かめる。`4` のときは、画面に出た理由で分かれます
+   - `something is answering on` を含む行: サーバーが残っています。手順 2 へ戻ります
+   - `Failed to stop` を含む行: サーバーを止められていません。止まるまで先へ進まないでください
+   - `session` を含む行: 公開（`commandmate remote`）が残っているおそれがあります。画面の案内と [`commandmate remote`](./cli-operations-guide.md#commandmate-remote) の「片付かない場合」で、片付けてから進みます
+4. `commandmate remote` を使ったことがあれば、`0` で終わっても、公開が残っていないかを確かめる。`commandmate stop` が閉じるのは、同じ入れ方の CLI で公開し、記録が残っている物だけです
+   - checkout から公開した物: その checkout で `node bin/commandmate.js remote stop` を実行します
+   - 記録の無い物: [`commandmate remote`](./cli-operations-guide.md#commandmate-remote) の「片付かない場合」の手順 3 で確かめます
 
-公開を先に閉じるのは、v0.65.0 以前の CLI が、Cloudflare の公開の途中（URL が決まる前）で止まった記録を読めないためです。前のバージョンの `commandmate remote stop` は `No remote session is recorded` と出して `0` で終わり、外への口が残ることがあります。
+公開を先に片付けるのは、v0.65.0 以前は、残った公開を確かめずに起動するためです。同じポートで認証なしで起動すると、外からそのまま届きます。前のバージョンの CLI では閉じられない公開もあります（Cloudflare の公開の途中、URL が決まる前に止まった記録を読めず、`No remote session is recorded` と出して `0` で終わります）。
 
-**v0.65.0 へ戻すとき**は、このあと v0.65.0 を入れて起動するだけです。データベースの版は同じ 75 なので、戻す必要はありません。**v0.64.0 以前へ戻すとき**は、続けて下の手順でデータベースも戻してください。
+**v0.65.0 へ戻すとき**は、このあと `npm install -g commandmate@0.65.0` で入れ、`commandmate start --daemon` で起動するだけです（`commandmate update` では戻せません）。データベースの版は同じ 75 なので、戻す必要はありません。**v0.64.0 以前へ戻すとき**は、続けて下の手順でデータベースも戻してください。
 
 版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では使えません。前のバージョンを入れる前に、同じインストールか、戻すデータベースを使うサーバーを（`--issue` のサーバーも）**すべて**止め、前のバージョンで使うデータベースを 1 つずつ、そのバージョンが開ける版まで、下の (a) か (b) で戻してください。開ける版は、v0.62.0〜v0.64.0 が 74、v0.51.1〜v0.61.3 が 72 までです。そこまで戻せないデータベースは、そのバージョンでは使えません。
 
