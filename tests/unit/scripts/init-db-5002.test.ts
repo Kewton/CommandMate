@@ -3,7 +3,7 @@
  * so what the server refuses or copies first must reach it unchanged.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,11 +32,51 @@ function write(file: string, sql: string): string {
   return file;
 }
 
+/** The database and what stands beside it, as a power cut leaves them. */
+function copyAs(name: string, from: string, beside: '-wal' | '-journal'): string {
+  const file = join(dir, name);
+  copyFileSync(from, file);
+  copyFileSync(`${from}${beside}`, `${file}${beside}`);
+  return file;
+}
+
+const COMMAND = [join(ROOT, 'node_modules/tsx/dist/cli.mjs'), join(ROOT, 'scripts/init-db.ts')];
+const INDEX = 'idx_messages_worktree_time';
+
+const LEFT_TO_SERVER =
+  'The database already exists, so nothing was changed here. The server updates it when it starts, if it needs to.';
+const UPDATE_CHECKOUT = 'In a git checkout, update the checkout instead: git pull && npm install, then run this again.';
+
+/** Without the setting that beforeAll makes for this file's own migrations. */
+function envFor(file: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CM_DB_PATH: file };
+  delete env.CM_DB_SKIP_MIGRATION_BACKUP;
+  return env;
+}
+
+/**
+ * Run db:init while another connection holds the write lock, and let that one end with `sql`.
+ * It ends a second after the line db:init prints right before its first look.
+ */
+async function dbInitUnderLock(file: string, begin: string, end: string): Promise<unknown> {
+  const other = new Database(file);
+  other.pragma('journal_mode = WAL');
+  other.exec(`BEGIN IMMEDIATE; ${begin}`);
+  const child = spawn(process.execPath, COMMAND, { cwd: ROOT, env: envFor(file) });
+  let ending: NodeJS.Timeout | undefined;
+  child.stdout.on('data', (text: Buffer) => {
+    if (String(text).includes('Database path')) ending ??= setTimeout(() => other.exec(end), 1000);
+  });
+  const status = await new Promise((resolve) => child.on('close', resolve));
+  other.close();
+  return status;
+}
+
 function dbInit(file: string): { status: number | null; out: string; err: string } {
   const { status, stdout, stderr } = spawnSync(
     process.execPath,
-    [join(ROOT, 'node_modules/tsx/dist/cli.mjs'), join(ROOT, 'scripts/init-db.ts')],
-    { cwd: ROOT, env: { ...process.env, CM_DB_PATH: file }, encoding: 'utf8', timeout: 30_000 }
+    COMMAND,
+    { cwd: ROOT, env: envFor(file), encoding: 'utf8', timeout: 30_000 }
   );
   return { status, out: stdout, err: stderr };
 }
@@ -69,12 +109,13 @@ describe('db:init は、サーバーが断る DB と移行の前の DB を変え
 
     const { status, out, err } = dbInit(file);
 
+    expect(readFileSync(file).equals(before)).toBe(true);
     expect(status).toBe(78);
     expect(err).toContain(`Reason: This database (schema v${CURRENT_SCHEMA_VERSION + 1}) was created by a newer version`);
     expect(err).toContain(`Database: ${file}`);
     expect(err).toContain('Next step: Run `commandmate update`');
+    expect(err.trimEnd().split('\n').at(-1)).toBe(UPDATE_CHECKOUT);
     expect(out).not.toContain('initialized successfully');
-    expect(readFileSync(file).equals(before)).toBe(true);
   });
 
   it.each([
@@ -87,9 +128,9 @@ describe('db:init は、サーバーが断る DB と移行の前の DB を変え
 
     const { status, out } = dbInit(file);
 
-    expect(status).toBe(0);
-    expect(out).toContain('The server updates it when it starts, after taking a copy.');
     expect(readFileSync(file).equals(before)).toBe(true);
+    expect(status).toBe(0);
+    expect(out).toContain(LEFT_TO_SERVER);
   });
 
   it('DB でないファイルは 78 で終わり、変えない', () => {
@@ -99,9 +140,92 @@ describe('db:init は、サーバーが断る DB と移行の前の DB を変え
 
     const { status, err } = dbInit(file);
 
+    expect(readFileSync(file).equals(before)).toBe(true);
     expect(status).toBe(78);
     expect(err).toContain('SQLITE_NOTADB');
+    expect(err).not.toContain(UPDATE_CHECKOUT);
+  });
+
+  it('新しい版が -wal にだけ在る DB も断り、本体と -wal を 1 バイトも変えない', () => {
+    const source = join(dir, 'wal-source.sqlite');
+    copyFileSync(databaseAt(CURRENT_SCHEMA_VERSION), source);
+    const writer = new Database(source);
+    writer.pragma('journal_mode = WAL');
+    writer.prepare('INSERT INTO schema_version VALUES (?, ?, 1)').run(CURRENT_SCHEMA_VERSION + 1, 'future');
+    const file = copyAs('wal.sqlite', source, '-wal');
+    writer.close();
+    const before = [readFileSync(file), readFileSync(`${file}-wal`)];
+
+    const { status } = dbInit(file);
+
+    expect(readFileSync(file).equals(before[0])).toBe(true);
+    expect(readFileSync(`${file}-wal`).equals(before[1])).toBe(true);
+    expect(status).toBe(78);
+  });
+
+  it('書き込みの途中で切れた DB（-journal が残る）は、変えずにサーバーに任せ、サーバーの開き方で元に戻る', () => {
+    const source = join(dir, 'journal-source.sqlite');
+    copyFileSync(databaseAt(CURRENT_SCHEMA_VERSION), source);
+    const writer = new Database(source);
+    writer.pragma('cache_size = 1'); // Pages reach the file before the commit.
+    writer.exec('BEGIN; CREATE TABLE half (text TEXT)');
+    const insert = writer.prepare('INSERT INTO half VALUES (?)');
+    for (let row = 0; row < 200; row += 1) insert.run('x'.repeat(1000));
+    const file = copyAs('journal.sqlite', source, '-journal');
+    writer.exec('ROLLBACK');
+    writer.close();
+    const before = [readFileSync(file), readFileSync(`${file}-journal`)];
+    expect(() => namesIn(file)).toThrow(expect.objectContaining({ code: 'SQLITE_READONLY_ROLLBACK' }));
+
+    const { status, out } = dbInit(file);
+
+    expect(readFileSync(file).equals(before[0])).toBe(true);
+    expect(readFileSync(`${file}-journal`).equals(before[1])).toBe(true);
+    expect(status).toBe(0);
+    expect(out).toContain(LEFT_TO_SERVER);
+    const server = new Database(file);
+    runMigrations(server, migrations);
+    server.close();
+    expect(namesIn(file)).not.toContain('half');
+  });
+
+  it('版を見た後、書く前に新しい版になった DB も断り、索引を足さない', async () => {
+    const file = join(dir, 'race.sqlite');
+    copyFileSync(databaseAt(CURRENT_SCHEMA_VERSION), file);
+    // A commit that comes before the first look only makes this the plain newer case.
+    const newer = `INSERT INTO schema_version VALUES (${CURRENT_SCHEMA_VERSION + 1}, 'future', 1)`;
+    const status = await dbInitUnderLock(file, newer, 'COMMIT');
+
+    expect(namesIn(file)).not.toContain(INDEX);
+    expect(status).toBe(78);
+  });
+
+  it('[対照] 書きの錠を短く持たれた DB は、放されるのを待って 0 で終わる', async () => {
+    const file = join(dir, 'lock.sqlite');
+    copyFileSync(databaseAt(CURRENT_SCHEMA_VERSION), file);
+
+    expect(await dbInitUnderLock(file, 'DELETE FROM schema_version', 'ROLLBACK')).toBe(0);
+    expect(namesIn(file)).toContain(INDEX);
+  });
+
+  it('今の版で一部が壊れた DB は 78 で終わり、途中までの書き込みを残さない', () => {
+    const file = join(dir, 'part-broken.sqlite');
+    copyFileSync(databaseAt(CURRENT_SCHEMA_VERSION), file);
+    write(file, 'DROP INDEX idx_worktrees_updated_at');
+    const db = new Database(file, { readonly: true });
+    const page = db.pragma('page_size', { simple: true }) as number;
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'chat_messages'").get() as {
+      rootpage: number;
+    };
+    db.close();
+    const before = readFileSync(file).fill(0x5a, (rootpage - 1) * page, rootpage * page);
+    writeFileSync(file, before);
+
+    const { status, err } = dbInit(file);
+
     expect(readFileSync(file).equals(before)).toBe(true);
+    expect(status).toBe(78);
+    expect(err).toContain('SQLITE_CORRUPT');
   });
 
   it('[対照] 無い DB は作り、今の版の DB は今までどおり索引を足す', () => {
@@ -112,7 +236,7 @@ describe('db:init は、サーバーが断る DB と移行の前の DB を変え
 
     const current = databaseAt(CURRENT_SCHEMA_VERSION);
     expect(dbInit(current)).toMatchObject({ status: 0, err: '' });
-    expect(namesIn(current)).toContain('idx_messages_worktree_time');
+    expect(namesIn(current)).toContain(INDEX);
   });
 
   it('build-and-start.sh は、db:init が断ったら 1 で終わり、ビルドも起動もしない', () => {

@@ -5,7 +5,7 @@
  *
  * Issue #5002: it writes only to a new database and to one at this build's
  * schema. A newer one is refused as the server refuses it, and one with
- * migrations to run is left to the server, which takes a copy first.
+ * migrations to run is left to the server, which copies it before it migrates.
  */
 
 import Database from 'better-sqlite3';
@@ -20,15 +20,39 @@ import { openStartupDatabase } from '../src/lib/server/startup-db';
 // database the server uses; fall back to ./db.sqlite for local/dev defaults.
 const dbPath = process.env.CM_DB_PATH || path.join(process.cwd(), 'db.sqlite');
 
-/** Read-only: whether the server has migrations to run on it, and so a copy to take. */
+const LEFT_TO_SERVER =
+  'The database already exists, so nothing was changed here. The server updates it when it starts, if it needs to.';
+
+/** Only a checkout has this script, and `commandmate update` does not update one. */
+const UPDATE_CHECKOUT =
+  'In a git checkout, update the checkout instead: git pull && npm install, then run this again.';
+
+let isNewerSchema = false;
+
+/**
+ * Whether the server has migrations to run on it, and so a copy to take.
+ *
+ * @throws The server's own error for a newer schema, before it writes
+ */
+function hasMigrationsToRun(db: Database.Database): boolean {
+  const version = getCurrentVersion(db);
+  if (version > CURRENT_SCHEMA_VERSION) {
+    isNewerSchema = true;
+    runMigrations(db, []);
+  }
+  return version < CURRENT_SCHEMA_VERSION && needsPreMigrationBackup(db, version);
+}
+
+/** The first look, read-only: a database that is not for this script stays as it is. */
 function isLeftToServer(): boolean {
   if (!fs.existsSync(dbPath)) return false;
   const existing = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
-    const version = getCurrentVersion(existing);
-    // Throws the server's own error for a newer schema, before it writes.
-    if (version > CURRENT_SCHEMA_VERSION) runMigrations(existing, []);
-    return version < CURRENT_SCHEMA_VERSION && needsPreMigrationBackup(existing, version);
+    return hasMigrationsToRun(existing);
+  } catch (error) {
+    // An interrupted write: only a connection that can write may undo it, and the server's does.
+    if ((error as { code?: unknown }).code === 'SQLITE_READONLY_ROLLBACK') return true;
+    throw error;
   } finally {
     existing.close();
   }
@@ -43,12 +67,22 @@ function listNames(db: Database.Database, type: 'table' | 'index'): void {
 
 function initialize(): void {
   if (isLeftToServer()) {
-    console.log('The database already exists. The server updates it when it starts, after taking a copy.');
+    console.log(LEFT_TO_SERVER);
     return;
   }
   const db = new Database(dbPath);
   try {
-    initDatabase(db);
+    // Looked at again under the write lock: another process may have moved the
+    // schema since. In one transaction, so a failure part way leaves nothing.
+    const left = db.transaction(() => {
+      if (hasMigrationsToRun(db)) return true;
+      initDatabase(db);
+      return false;
+    }).immediate();
+    if (left) {
+      console.log(LEFT_TO_SERVER);
+      return;
+    }
     console.log('✅ Database initialized successfully');
     console.log('\nCreated tables:');
     listNames(db, 'table');
@@ -70,6 +104,7 @@ async function main(): Promise<void> {
   );
   if (!result.ok) {
     console.error(result.message);
+    if (isNewerSchema) console.error(UPDATE_CHECKOUT);
     process.exitCode = result.exitCode;
   }
 }

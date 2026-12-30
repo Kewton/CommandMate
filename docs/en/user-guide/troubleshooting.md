@@ -137,7 +137,7 @@ commandmate start --daemon
 
 ## Server ends because it cannot use its database?
 
-Before it opens its port, the server opens the database and applies any pending migrations. When it cannot, it ends without opening the port. No screen appears at all, so look for the reason in the server log. The [table in the CLI Setup Guide](./cli-setup-guide.md#going-back-to-an-earlier-version-database-version-75) says where the log is; for PM2 and systemd, see the [Deployment Guide](../DEPLOYMENT.md#checking-logs).
+Before it opens its port, the server opens the database and applies any pending migrations. When it cannot, it ends without opening the port. No screen appears at all, so look for the reason in the server log. The [table in the CLI Setup Guide](./cli-setup-guide.md#going-back-to-an-earlier-version-database-version-75) says where the log is; for PM2 and systemd, see the [Deployment Guide](../DEPLOYMENT.md#checking-logs). When `scripts/build-and-start.sh` or `scripts/setup.sh` stops before the build, the same block is printed in the terminal (it is not kept in the log).
 
 The log ends with a block that starts with this line:
 
