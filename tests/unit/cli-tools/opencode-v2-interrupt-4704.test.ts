@@ -332,6 +332,15 @@ describe('[#4704] the server does not settle it: Escape twice', () => {
   });
 
   it.each<[string, Answer]>([
+    ['not answered in time', 'timeout'],
+    ['of an entry that is `idle`', ok({ data: { [S1]: { type: 'running' }, [S2]: { type: 'idle' } } })],
+  ])('T18: one of two is stopped, and the second read is %s', async (_label, reread) => {
+    serve({ active: [active(S1, S2), reread], stop: { [S1]: STOPPED, [S2]: NOT_RUNNING } });
+    await interrupt();
+    expect(h.events).toEqual([READ, stop(S1), stop(S2), READ, ESCAPE, ESCAPE]);
+  });
+
+  it.each<[string, Answer]>([
     ['401', { status: 401, body: '{"data":{}}' }],
     ['404', { status: 404, body: '{"data":{}}' }],
     ['not answered in time', 'timeout'],

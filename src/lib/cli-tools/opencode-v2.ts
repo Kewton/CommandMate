@@ -863,10 +863,13 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * Like every tool's, it neither waits for nor ends a send in progress
    * (#3952). A failed request never comes out of it; a failed key does.
    *
-   * Known limit: with one conversation, a stop answered `false` (its turn had
-   * just ended) and a next turn started before the second read look like a turn
-   * that did not stop, and the keys go to that next turn. The window is from
-   * that answer to that read.
+   * Known limit: the keys typed when the server does not settle it can end the
+   * next turn of a conversation that did not say `true` (`false`: its turn had
+   * just ended; or no answer in time), be there one or more; and, when the second
+   * read cannot be read (no answer, another shape, an entry not `running`), of
+   * one that did. The window is from the end of its turn to the keys: seconds,
+   * at worst, as the other answers and the second read are waited for. Chosen
+   * over failing to stop: a message can be sent again.
    *
    * @param worktreeId - Worktree ID
    * @param instanceId - Agent instance ID (defaults to the primary instance)
