@@ -55,7 +55,7 @@ describe('InterruptButton', () => {
     expect(getRequestBody()).toEqual({ cliToolId: 'claude', instanceId: 'claude-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
-  it('sends only { cliToolId } for the primary instance (instanceId === cliToolId)', async () => {
+  it('names its own seat for the primary instance (instanceId === cliToolId)', async () => {
     render(
       <InterruptButton
         worktreeId="wt-1"
@@ -70,7 +70,7 @@ describe('InterruptButton', () => {
     expect(getRequestBody()).toEqual({ cliToolId: 'claude', instanceId: 'claude', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
-  it('sends only { cliToolId } when instanceId is omitted (backward compatible)', async () => {
+  it('names the primary seat when instanceId is omitted', async () => {
     render(
       <InterruptButton
         worktreeId="wt-1"
