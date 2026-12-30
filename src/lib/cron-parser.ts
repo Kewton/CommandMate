@@ -75,7 +75,8 @@ function getLazyDbInstance(): ReturnType<typeof import('./db/db-instance').getDb
  * whereas getCmateMtime() is an internal function called only from syncSchedules().
  *
  * @param worktreePath - Path to the worktree directory (DB-derived, trusted)
- * @returns mtimeMs value, or null if the file does not exist or cannot be read
+ * @returns mtimeMs value, or null when the file is absent (ENOENT / ENOTDIR).
+ *   Other failures are rethrown for the caller to log (Issue #5042).
  */
 export function getCmateMtime(worktreePath: string): number | null {
   // Uses CMATE_FILENAME from @/config/cmate-constants directly (DR1-001, CR2-001)
@@ -86,13 +87,14 @@ export function getCmateMtime(worktreePath: string): number | null {
     if (
       error instanceof Error &&
       'code' in error &&
-      (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ((error as NodeJS.ErrnoException).code === 'ENOENT' ||
+        (error as NodeJS.ErrnoException).code === 'ENOTDIR')
     ) {
       return null;
     }
-    // Permission errors etc. - log and treat as no file (SEC4-004-note)
-    logger.warn('file:stat-failed', { filePath });
-    return null;
+    // Issue #5042: a failed stat is "unknown", not "no file". syncSchedules()
+    // logs one schedule:sync-failed line per worktree and keeps its schedules.
+    throw error;
   }
 }
 
@@ -103,15 +105,18 @@ export function getCmateMtime(worktreePath: string): number | null {
 /**
  * Get all worktrees from the database.
  *
- * @returns Array of worktree rows with id and path
+ * Issue #5042: null means the query failed ("unknown"), never "no worktrees".
+ * The caller must leave every running schedule and DB row untouched for that pass.
+ *
+ * @returns Array of worktree rows with id and path, or null when the query fails
  */
-export function getAllWorktrees(): WorktreeRow[] {
+export function getAllWorktrees(): WorktreeRow[] | null {
   try {
     const db = getLazyDbInstance();
     return db.prepare('SELECT id, path FROM worktrees').all() as WorktreeRow[];
   } catch (error) {
     logger.error('worktree:fetch-failed', { error: error instanceof Error ? error.message : String(error) });
-    return [];
+    return null;
   }
 }
 

@@ -98,8 +98,11 @@ export async function validateCmatePath(
     !realFilePath.startsWith(realWorktreeDir + path.sep) &&
     realFilePath !== path.join(realWorktreeDir, CMATE_FILENAME)
   ) {
-    throw new Error(
-      `Path traversal detected: ${filePath} is not within ${worktreeDir}`
+    throw Object.assign(
+      new Error(
+        `Path traversal detected: ${filePath} is not within ${worktreeDir}`
+      ),
+      { code: 'CMATE_OUTSIDE_WORKTREE' }
     );
   }
 
