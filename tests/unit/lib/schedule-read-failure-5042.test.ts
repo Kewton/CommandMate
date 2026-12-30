@@ -67,6 +67,19 @@ const log = vi.hoisted(() => {
   l.withContext.mockReturnValue(l);
   return l;
 });
+const beforeRealpath = vi.hoisted(() => ({ once: null as null | (() => void) }));
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return {
+    ...actual,
+    realpath: async (target: string) => {
+      const run = beforeRealpath.once;
+      beforeRealpath.once = null;
+      run?.();
+      return actual.realpath(target);
+    },
+  };
+});
 vi.mock('@/lib/logger', () => ({ createLogger: () => log }));
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => harness.handle() }));
 vi.mock('@/lib/session/claude-executor', async (importOriginal) => ({
@@ -387,6 +400,48 @@ async function startBoth(): Promise<void> {
   resetLogs();
 }
 
+const rowText = (name: string, cron: string, enabled: boolean): string =>
+  `| ${name} | ${cron} | hello | claude | ${enabled ? 'true' : 'false'} | acceptEdits |\n`;
+
+function putRows(rows: string): void {
+  fs.writeFileSync(cmate('a'), HEADER_ONLY + rows);
+  advanceMtime(cmate('a'));
+}
+
+interface ScheduleProbe {
+  timers: number;
+  timerCron: string | null;
+  rows: number;
+  enabled: number | null;
+  dbCron: string | null;
+}
+
+function probeSchedule(worktreeId: string, name: string): ScheduleProbe {
+  const active = getActiveSchedulesForWorktree(worktreeId).filter(
+    (schedule) => schedule.isCronActive && schedule.name === name
+  );
+  const rows = h.db
+    .prepare(
+      'SELECT enabled, cron_expression AS cron FROM scheduled_executions WHERE worktree_id = ? AND name = ?'
+    )
+    .all(worktreeId, name) as Array<{ enabled: number; cron: string | null }>;
+  return {
+    timers: active.length,
+    timerCron: active.length > 0 ? active[0].cronExpression : null,
+    rows: rows.length,
+    enabled: rows.length === 1 ? rows[0].enabled : null,
+    dbCron: rows.length === 1 ? rows[0].cron : null,
+  };
+}
+
+function duplicateProbe(): { nightly: ScheduleProbe; check: ScheduleProbe; syncFailed: number } {
+  return {
+    nightly: probeSchedule('a', 'nightly'),
+    check: probeSchedule('a', 'check'),
+    syncFailed: errorEvents().filter((event) => event === 'schedule:sync-failed').length,
+  };
+}
+
 describe('読みの失敗とその周辺 (Issue #5042)', () => {
   it('[先に赤] 一覧の読みが 3 回続けて失敗しても、a と b は動き続ける', async () => {
     await startBoth();
@@ -517,11 +572,138 @@ describe('読みの失敗とその周辺 (Issue #5042)', () => {
       'schedule:sync-failed',
     ]);
   });
+
+  it('[先に赤] nightly を無効にして新しい check を 2 行書いても、後の行で 1 つ登録される', async () => {
+    await startBoth();
+    putRows(
+      rowText('nightly', OLD_CRON, false) +
+        rowText('check', OLD_CRON, true) +
+        rowText('check', NEW_CRON, true)
+    );
+    await syncSchedulesNow();
+    const first = duplicateProbe();
+    resetLogs();
+    await syncSchedulesNow();
+    const second = duplicateProbe();
+    const expected = {
+      nightly: { timers: 0, timerCron: null, rows: 1, enabled: 0, dbCron: OLD_CRON },
+      check: { timers: 1, timerCron: NEW_CRON, rows: 1, enabled: 1, dbCron: NEW_CRON },
+      syncFailed: 0,
+    };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[先に赤] nightly の行を消して新しい check を 2 行書いても、後の行で 1 つ登録される', async () => {
+    await startBoth();
+    putRows(
+      rowText('check', OLD_CRON, true) + rowText('check', NEW_CRON, true)
+    );
+    await syncSchedulesNow();
+    const first = duplicateProbe();
+    resetLogs();
+    await syncSchedulesNow();
+    const second = duplicateProbe();
+    const expected = {
+      nightly: { timers: 0, timerCron: null, rows: 1, enabled: 0, dbCron: OLD_CRON },
+      check: { timers: 1, timerCron: NEW_CRON, rows: 1, enabled: 1, dbCron: NEW_CRON },
+      syncFailed: 0,
+    };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[先に赤] 新しい check が 有効 → 無効 の順でも、無効として登録される', async () => {
+    await startBoth();
+    putRows(
+      rowText('nightly', OLD_CRON, true) +
+        rowText('check', OLD_CRON, true) +
+        rowText('check', OLD_CRON, false)
+    );
+    await syncSchedulesNow();
+    const first = duplicateProbe();
+    resetLogs();
+    await syncSchedulesNow();
+    const second = duplicateProbe();
+    const expected = {
+      nightly: { timers: 1, timerCron: OLD_CRON, rows: 1, enabled: 1, dbCron: OLD_CRON },
+      check: { timers: 0, timerCron: null, rows: 1, enabled: 0, dbCron: OLD_CRON },
+      syncFailed: 0,
+    };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[先に赤] 新しい check が 無効 → 有効 の順でも、有効として登録される', async () => {
+    await startBoth();
+    putRows(
+      rowText('nightly', OLD_CRON, true) +
+        rowText('check', OLD_CRON, false) +
+        rowText('check', OLD_CRON, true)
+    );
+    await syncSchedulesNow();
+    const first = duplicateProbe();
+    resetLogs();
+    await syncSchedulesNow();
+    const second = duplicateProbe();
+    const expected = {
+      nightly: { timers: 1, timerCron: OLD_CRON, rows: 1, enabled: 1, dbCron: OLD_CRON },
+      check: { timers: 1, timerCron: OLD_CRON, rows: 1, enabled: 1, dbCron: OLD_CRON },
+      syncFailed: 0,
+    };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[対照] 在る nightly が 有効 → 無効 の順でも、無効になる', async () => {
+    await startBoth();
+    putRows(rowText('nightly', OLD_CRON, true) + rowText('nightly', OLD_CRON, false));
+    await syncSchedulesNow();
+    const first = probeSchedule('a', 'nightly');
+    resetLogs();
+    await syncSchedulesNow();
+    const second = probeSchedule('a', 'nightly');
+    const expected = { timers: 0, timerCron: null, rows: 1, enabled: 0, dbCron: OLD_CRON };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[対照] 在る nightly が 無効 → 有効 の順でも、有効になる', async () => {
+    await startBoth();
+    putRows(rowText('nightly', OLD_CRON, false) + rowText('nightly', OLD_CRON, true));
+    await syncSchedulesNow();
+    const first = probeSchedule('a', 'nightly');
+    resetLogs();
+    await syncSchedulesNow();
+    const second = probeSchedule('a', 'nightly');
+    const expected = { timers: 1, timerCron: OLD_CRON, rows: 1, enabled: 1, dbCron: OLD_CRON };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+  });
+
+  it('[先に赤] 読む直前にファイルが消えた回は外れ、同じ時刻のまま戻せば次の回で戻る', async () => {
+    await startBoth();
+    advanceMtime(cmate('a'));
+    const away = path.join(root, 'away-5042.md');
+    let moved = false;
+    beforeRealpath.once = () => {
+      moved = true;
+      fs.renameSync(cmate('a'), away);
+    };
+    await syncSchedulesNow();
+    if (!moved) throw new Error('前提: realpath の差し込みが呼ばれなかった');
+    expect(observeWorktree('a')).toEqual({ timers: 0, enabled: 0, cron: null });
+
+    fs.renameSync(away, cmate('a'));
+    await syncSchedulesNow();
+    expect(observeWorktree('a')).toEqual({ timers: 1, enabled: 1, cron: OLD_CRON });
+  });
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
   log.withContext.mockReturnValue(log);
+  beforeRealpath.once = null;
   h.failList = 0;
   otherDb = null;
   outsideFile = '';
