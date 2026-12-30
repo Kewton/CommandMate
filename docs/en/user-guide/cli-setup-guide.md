@@ -656,6 +656,7 @@ Without `--yes` in an environment that has no TTY (CI, scripts), nothing is upda
 - **Permission errors (EACCES)**: do not re-run with `sudo`. Fix the npm global directory permissions as described in [Permission Error (EACCES)](#permission-error-eacces), then run `commandmate update` again.
 - **When authentication is enabled**: the post-restart check degrades to "the server responds" and finishes with a warning instead of a strict readiness check. Set `CM_AUTH_TOKEN` for the strict check (IP restrictions and self-signed certificates degrade it the same way).
 - **If the update fails**: the command prints a rollback command for the version you had before (`npm install -g commandmate@<previous-version>`). If the server cannot be stopped, the update aborts without changing anything.
+- **The first update from v0.64.0 or earlier to v0.66.0 or later**: if the database migration takes long, `commandmate update` may print `サーバは起動しましたが応答を確認できませんでした` (the server started but its response could not be confirmed) and exit with code `3`. The CLI of the earlier version runs the update and waits only 30 seconds for a response, while a v0.66.0 or later server does not open its port until the migration is done. The new version is installed, and the migration may still be running. **Do not stop the server or start it again.** Check `commandmate status` and the server log (`~/.commandmate/logs/server.log`). If the server is running, wait until the page opens. If it has ended, the log has the reason ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)). If you have many records, the steps in "Upgrading Manually" below use the CLI of the new version, which waits up to 5 minutes.
 
 ### Upgrading Manually (fallback)
 
@@ -688,6 +689,10 @@ commandmate --version
 ```
 
 ### Going Back to an Earlier Version (database version 75)
+
+> **Close the remote session first**: if you have used `commandmate remote` and are going back to v0.65.0 or earlier, run `commandmate remote stop` with the current version before you install the earlier one, and check that it exits with code `0` (if it exits with `4`, see "What is not cleaned up" in [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)). The CLI of v0.65.0 and earlier cannot read the record of a Cloudflare session that was interrupted while it was being opened, before its URL was known. Its `commandmate remote stop` then says that no session is recorded and exits with `0`, and the session may stay reachable from outside.
+
+The database of v0.65.0 is also version 75, so you do not need to take the database back when going back to v0.65.0. The steps below are for going back to v0.64.0 or earlier.
 
 Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you install the earlier version, stop **all** servers that run from the same install or use a database you are taking back (including `--issue` servers). Then, one database at a time, take each database you will use with the earlier version back to a version it can open, with (a) or (b) below. v0.62.0 through v0.64.0 can open up to version 74, and v0.51.1 through v0.61.3 up to version 72. A database you cannot take back that far cannot be used with that version.
 

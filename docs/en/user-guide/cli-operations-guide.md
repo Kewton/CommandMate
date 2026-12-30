@@ -3599,6 +3599,7 @@ Each of these prints a message and exits 0 without changing anything.
   - The first time you update from a version before this check was added, the CLI of that earlier version runs the update, so there is no check before the server is stopped. If a session is open, run `commandmate remote stop` first.
 - **With auth, IP restrictions, or a self-signed certificate**: the readiness check degrades to "the server responds" and exits 0 with a warning. Set `CM_AUTH_TOKEN` for the strict check.
 - **EACCES**: do not re-run with `sudo`. Fix the npm global directory permissions as described in the [CLI setup guide](./cli-setup-guide.md#permission-error-eacces).
+- **The first update from v0.64.0 or earlier to v0.66.0 or later**: if the database migration takes longer than 30 seconds, it may exit 3 while the migration is still running. For what to do, see "Caveats" under [Upgrading](./cli-setup-guide.md#upgrading) in the CLI setup guide.
 - **Rollback**: on failure the command prints `npm install -g commandmate@<previous-version>`.
 
 ---
