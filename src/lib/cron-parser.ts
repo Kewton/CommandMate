@@ -185,6 +185,9 @@ export function batchUpsertSchedules(
           id, worktreeId, entry.name, entry.message, entry.cronExpression,
           entry.cliToolId, entry.enabled ? 1 : 0, now, now
         );
+        // Issue #5042: a later same-named row in this batch must UPDATE the row
+        // just inserted, not fail the whole transaction on UNIQUE(worktree_id, name).
+        existingByName.set(entry.name, id);
         resultIds.push(id);
       }
     }

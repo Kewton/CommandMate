@@ -524,7 +524,12 @@ async function syncSchedules(): Promise<void> {
         manager.cmateFileCache.set(worktree.path, mtime);
 
         const config = await readCmateFile(worktree.path);
-        if (!config) continue;
+        if (!config) {
+          // Issue #5042: the file vanished between stat and read. Drop the cached
+          // mtime so the next pass reads it again when it comes back unchanged.
+          manager.cmateFileCache.delete(worktree.path);
+          continue;
+        }
 
         const scheduleRows = config.get('Schedules');
         if (!scheduleRows) continue;
