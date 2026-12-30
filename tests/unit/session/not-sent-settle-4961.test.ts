@@ -746,6 +746,25 @@ describe('the choices of the screen', () => {
     expect({ status, typed, carried, brief: briefRow(w, w.boundaryId)?.state }).toStrictEqual({ status: 201, typed: 1, carried: true, brief: 'sent' });
   });
 
+  it('[先に赤] “don’t read”, not put back until a send for which the short brief was chosen: that one carries it', async () => {
+    const w = setup();
+    const m = message(w, 1, { relay: false, ask: false });
+    const fault = w.faults.arm('brief');
+    await refused(w, m, decline(w));
+    must(fault.hits >= 1, 'the update of the brief failed');
+
+    w.faults.clear();
+    const short = { briefDetail: 'short', briefBoundary: w.boundaryId };
+    const { answer, status, typed, carried } = await delivered(w, message(w, 2, { relay: false, ask: false }), short);
+    expect({ status, typed, carried, briefReport: said(w, answer).briefReport, brief: briefRow(w, w.boundaryId)?.state }).toStrictEqual({
+      status: 201,
+      typed: 1,
+      carried: true,
+      briefReport: { state: 'attached', boundaryId: 'A' },
+      brief: 'sent',
+    });
+  });
+
   it('[先に赤] “don’t read” chosen again for the same boundary is sent, not refused as held', async () => {
     const w = setup();
     const m = message(w, 1, { relay: false, ask: false });
