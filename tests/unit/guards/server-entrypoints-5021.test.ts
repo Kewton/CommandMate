@@ -20,8 +20,10 @@
  * DaemonManager: stop, and recordState when a start cannot be recorded. The server
  * ending by itself or by a signal leaves the session open; the next start refuses.
  *
- * Markdown is not read: what it tells a person or an agent to run is on the list
- * by itself.
+ * Markdown is not read. A server it tells a person or an agent to start goes through
+ * a command, `package.json` or a script on the list, or through systemd. The
+ * operating-system commands it gives (`systemctl stop`, `kill`) leave the session
+ * open, and the next server that starts without authentication refuses.
  *
  * Where the list says that a function checks or closes, the call that does it
  * must be in that same function. Without that the list would match a product
@@ -378,8 +380,8 @@ function collectRepository(): Collected {
     walkTree(
       join(REPO_ROOT, root),
       (full, name, stat) => {
-        // `.claude/worktrees` holds other checkouts.
-        if (stat.isDirectory()) return name !== 'node_modules' && name !== 'worktrees';
+        // `.claude/worktrees` holds other checkouts. `src/app/api/worktrees` is this one's own code.
+        if (stat.isDirectory()) return name !== 'node_modules' && full !== join(REPO_ROOT, '.claude/worktrees');
         if (!stat.isFile() || !/\.(?:[cm]?[jt]s|tsx|sh)$/.test(name) || name.endsWith('.d.ts')) return undefined;
         const file = relative(REPO_ROOT, full).split(sep).join('/');
         const text = read(file);
@@ -404,7 +406,7 @@ function collectRepository(): Collected {
   )) {
     collected.entries.push(`playwright.config.ts: ${command}`);
   }
-  // Every yaml there, not the two by name: a new one is found as well.
+  // Every yaml directly there, not the two by name: a new one that calls run-server.sh is found as well.
   walkTree(
     join(REPO_ROOT, '.commandmate'),
     (_full, name, stat) => {
@@ -457,6 +459,11 @@ function compare({ entries, calls }: Collected): Compared {
 }
 
 describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', () => {
+  it('`worktrees` という名の自分のコードも読む', () => {
+    const read = [...collectRepository().calls.keys()];
+    expect(read.some((place) => place.startsWith('src/app/api/worktrees/'))).toBe(true);
+  });
+
   it('一覧はコードと同じで、関門・断る・閉じると書いた関数は、その呼び出しを持つ', () => {
     expect(compare(collectRepository())).toStrictEqual({
       count: ENTRYPOINTS.length,
