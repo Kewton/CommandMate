@@ -45,7 +45,7 @@ import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage, isHandoffPageOperationRefused } from '@/lib/handoff/page-owner';
 
 /** Why the last Clear did not empty the composer (Issue #3954). */
-export type ClearComposerNotice = 'busy' | 'otherServer' | 'notCleared' | 'failed';
+export type ClearComposerNotice = 'busy' | 'otherServer' | 'ownerUnknown' | 'notCleared' | 'failed';
 
 /**
  * The 409 `code` for a session another CommandMate server owns; spelled out so the
@@ -190,10 +190,11 @@ export function UnsentComposerBar({
     })
       .then(async (res) => {
         if (res.status === 409) {
-          const body = await res.json().catch(() => null) as { code?: unknown } | null;
+          const body = await res.json().catch(() => null) as { code?: unknown; unreadable?: unknown } | null;
           setClearError(
             body?.code === INSTANCE_INPUT_BUSY_CODE ? 'busy'
-              : body?.code === FOREIGN_SESSION_CODE ? 'otherServer'
+              // Issue #5027: marked, the server could not ask who owns the session.
+              : body?.code === FOREIGN_SESSION_CODE ? (body.unreadable === true ? 'ownerUnknown' : 'otherServer')
               : 'failed',
             generation,
           );

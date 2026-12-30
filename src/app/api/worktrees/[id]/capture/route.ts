@@ -80,7 +80,7 @@ export async function POST(
     // Issue #2865: a same-named session another server created is not ours to read.
     const ownership = await checkSessionOwnership(sessionName, worktree.path);
     if (ownership.verdict === 'foreign') {
-      return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+      return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
     }
 
     // No auto-creation; return 404 if session does not exist

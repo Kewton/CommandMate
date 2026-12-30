@@ -17,6 +17,7 @@ export {
   foreignSessionErrorBody,
   isSessionPathOwnedBy,
   ownedSessionNameSet,
+  unconfirmedOwnerMessage,
   type SessionOwnership,
   type SessionOwnershipVerdict,
 } from '../tmux/session-ownership';

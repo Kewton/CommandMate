@@ -160,13 +160,13 @@ async function answerInterrupt(
 
   // Issue #2865: a same-named session another CommandMate server created
   // (`#{session_path}` is not this worktree) is skipped, never interrupted.
-  const skippedForeign: Array<{ sessionName: string; sessionPath: string | null }> = [];
+  const skippedForeign: Array<{ sessionName: string; sessionPath: string | null; unreadable?: true }> = [];
   for (const { cliToolId, instanceId } of targets) {
     const cliTool = manager.getTool(cliToolId);
     const sessionName = cliTool.getSessionName(worktreeId, instanceId);
     const ownership = await checkSessionOwnership(sessionName, worktree.path);
     if (ownership.verdict === 'foreign') {
-      skippedForeign.push({ sessionName, sessionPath: ownership.sessionPath });
+      skippedForeign.push({ sessionName, sessionPath: ownership.sessionPath, unreadable: ownership.unreadable });
       continue;
     }
 
@@ -187,7 +187,7 @@ async function answerInterrupt(
     const [first] = skippedForeign;
     return NextResponse.json(
       {
-        ...foreignSessionErrorBody(first.sessionName, first.sessionPath),
+        ...foreignSessionErrorBody(first.sessionName, first.sessionPath, first.unreadable),
         skippedForeignSessions: skippedForeign.map((s) => s.sessionName),
       },
       { status: 409 }

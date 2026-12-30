@@ -26,6 +26,7 @@ import { getControlModeTmuxTransport } from './tmux/control-mode-tmux-transport'
 import { checkSessionOwnership } from './cli-tools/session-ownership';
 import {
   FOREIGN_TERMINAL_SESSION_ERROR,
+  UNREADABLE_TERMINAL_SESSION_ERROR,
   findTerminalSessionRefusal,
 } from './realtime/terminal-session-ownership';
 import { isTmuxControlModeEnabled } from './tmux/tmux-control-mode-flags';
@@ -1017,7 +1018,7 @@ async function handleTerminalSubscribe(ws: WebSocket, message: WebSocketMessage)
   if (ownership.verdict === 'foreign') {
     sendTerminalEvent(ws, {
       type: 'terminal_error',
-      error: FOREIGN_TERMINAL_SESSION_ERROR,
+      error: ownership.unreadable ? UNREADABLE_TERMINAL_SESSION_ERROR : FOREIGN_TERMINAL_SESSION_ERROR,
     });
     return;
   }

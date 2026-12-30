@@ -184,6 +184,8 @@ export async function POST(
     // (`#{session_path}` is not this worktree) are never killed.
     const skippedForeignSessions: string[] = [];
     let firstForeignSessionPath: string | null = null;
+    // Issue #5027: of that same first session, which is the one the 409 names.
+    let firstForeignUnreadable = false;
 
     // Kill targeted sessions
     for (const { cliToolId, instanceId } of targets) {
@@ -194,7 +196,10 @@ export async function POST(
       const sessionName = cliTool.getSessionName(id, instanceId);
       const ownership = await checkSessionOwnership(sessionName, worktree.path);
       if (ownership.verdict === 'foreign') {
-        if (skippedForeignSessions.length === 0) firstForeignSessionPath = ownership.sessionPath;
+        if (skippedForeignSessions.length === 0) {
+          firstForeignSessionPath = ownership.sessionPath;
+          firstForeignUnreadable = ownership.unreadable === true;
+        }
         skippedForeignSessions.push(sessionName);
         continue;
       }
@@ -273,7 +278,7 @@ export async function POST(
     if (!anySessionRunning && skippedForeignSessions.length > 0) {
       return NextResponse.json(
         {
-          ...foreignSessionErrorBody(skippedForeignSessions[0], firstForeignSessionPath),
+          ...foreignSessionErrorBody(skippedForeignSessions[0], firstForeignSessionPath, firstForeignUnreadable),
           skippedForeignSessions,
         },
         { status: 409 }

@@ -72,8 +72,22 @@ export const FOREIGN_SESSION_ERROR_CODE = 'session_owned_by_other_server';
  * Issue #3334: what the operator reads for that 409. It has to say three
  * things the status alone does not: the session is another CommandMate
  * server's, this command therefore did nothing to it, and where to go instead.
+ *
+ * Issue #5027: the same 409 with `unreadable: true` only means that the server
+ * could not ask who owns the session, so it names no other server and sends
+ * nobody there. It says only that what was asked for was not done: the same send
+ * may have stopped the session and started it again before it was refused.
  */
 export function foreignSessionMessage(payload?: ApiErrorPayload): string {
+  if (payload?.unreadable === true) {
+    const session = typeof payload.sessionName === 'string' && payload.sessionName !== ''
+      ? `the session "${payload.sessionName}"`
+      : 'the session';
+    return (
+      `There was no answer from tmux, so it could not be confirmed which CommandMate server ${session} belongs to. ` +
+      'This request was refused, so what it asked for was not done. Try again in a moment.'
+    );
+  }
   const name = typeof payload?.sessionName === 'string' && payload.sessionName !== ''
     ? `"${payload.sessionName}" `
     : '';
@@ -315,6 +329,8 @@ export interface ApiErrorPayload {
   /** Issue #2865: sent with the foreign-session 409 (`session_owned_by_other_server`). */
   sessionName?: string;
   sessionPath?: string | null;
+  /** Issue #5027: sent as `true` with that 409 when the owner could not be read. Absent from older servers. */
+  unreadable?: boolean;
   /**
    * Issue #3957/#3992: sent with the send route's errors after a bound relay
    * was reserved — `not_sent`: nothing reached the session, it may be sent
