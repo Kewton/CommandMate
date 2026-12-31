@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { resolveE2EPort } from './tests/e2e/fixtures/e2e-port';
+import { buildE2EStateEnv } from './tests/e2e/fixtures/e2e-state-env';
 
 /**
  * Playwright configuration.
@@ -56,16 +57,12 @@ const BASE_URL = `http://localhost:${PORT}`;
 
 /** Throwaway server state. Safe to delete at any time; recreated on each run. */
 const E2E_STATE_DIR = path.join(os.homedir(), '.commandmate-e2e');
-const E2E_DB_PATH = path.join(E2E_STATE_DIR, 'cm-e2e.db');
-const E2E_ROOT_DIR = path.join(E2E_STATE_DIR, 'worktrees');
-
 /**
- * Session-kill ledger of the E2E server (Issue #3993). Its kills and its sync
- * cleanup would otherwise land in the developer's `~/.commandmate/session-kills/`,
- * which real env-clean verifications read. Unlike the DB, the ledger has no
- * system-directory check, so it lives under os.tmpdir().
+ * Every other place the server writes, moved under the state dir (Issue #5062).
+ * The list and its reasons: tests/e2e/fixtures/e2e-state-env.ts.
  */
-const E2E_SESSION_KILL_LEDGER_ROOT = path.join(os.tmpdir(), 'commandmate-e2e-session-kills');
+const E2E_STATE_ENV = buildE2EStateEnv(E2E_STATE_DIR, os.tmpdir());
+const E2E_ROOT_DIR = E2E_STATE_ENV.CM_ROOT_DIR;
 
 /** Stops `git worktree list` from discovering a repo above the scratch root. */
 const GIT_CEILING_DIRECTORIES = E2E_STATE_DIR;
@@ -176,10 +173,8 @@ export default defineConfig({
       // Pinned scratch paths. Playwright merges these over process.env, and Next's
       // .env loader never overrides an already-set variable, so a repo .env pointing
       // at the production DB cannot win here.
-      CM_DB_PATH: E2E_DB_PATH,
-      CM_ROOT_DIR: E2E_ROOT_DIR,
+      ...E2E_STATE_ENV,
       GIT_CEILING_DIRECTORIES,
-      CM_SESSION_KILL_LEDGER_ROOT: E2E_SESSION_KILL_LEDGER_ROOT,
       CM_LOG_LEVEL: 'warn',
       // [Issue #4308] CI-only heap probe: loaded into the dev server (and its node
       // children) via NODE_OPTIONS. Without CM_E2E_HEAP_PROBE_DIR nothing changes.
