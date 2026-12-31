@@ -28,12 +28,13 @@
  *
  * @vitest-environment node
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { deadPid } from '@tests/helpers/dead-pid';
+import { descendantsMark, followChild, treeMark, waitForProgress } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest, type TableHandle, type TableRow } from '../../../helpers/table-test';
@@ -88,8 +89,12 @@ for pid in $FAKE_PS_PID; do
     hides) : >"$HIDE"; exit 1 ;;
     ends)
       kill -KILL "$pid"
+      looks=0
       while :; do
         case "$('${REAL_PS}' -o stat= -p "$pid")" in '' | Z*) break ;; esac
+        # #4958: bounded, since bash() takes a new child for progress. No HIDE, and one more line of reads: the row is red.
+        looks=$((looks + 1))
+        if [ "$looks" -ge 200 ]; then echo "ps: KILL did not end pid $pid in $looks looks" >>"$FAKE_PS_LOG"; exit 1; fi
         sleep 0.05
       done
       [ -z "\${HIDE:-}" ] || : >"$HIDE"
@@ -121,6 +126,8 @@ let product = '';
 let seq = 0;
 const open = new Set<() => Promise<void>>();
 const inFlight = new Set<Promise<unknown>>();
+/** The children of bash() that have not closed. */
+const shells = new Set<ChildProcess>();
 
 beforeAll(() => {
   // Physical: the guard resolves its base, and the paths are compared as text.
@@ -135,6 +142,12 @@ beforeAll(() => {
 });
 
 afterAll(async () => {
+  // #4958: one that never stops moving has no limit of its own. The pipes too: a grandchild may keep them open.
+  for (const child of shells) {
+    child.kill('SIGKILL');
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }
   await Promise.allSettled([...inFlight]);
   await Promise.all([...open].map((close) => close()));
   removeTempDir(root);
@@ -235,23 +248,46 @@ function envOf(extra: Record<string, string>): NodeJS.ProcessEnv {
   } as unknown as NodeJS.ProcessEnv;
 }
 
-function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
-    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`bash ${args[0]} did not finish within ${REAL_SHELL_SUBPROCESS_TIMEOUT_MS}ms: ${stderr}`));
-    }, REAL_SHELL_SUBPROCESS_TIMEOUT_MS);
-    child.once('error', reject);
-    child.once('close', (status) => {
-      clearTimeout(timer);
-      resolve({ status, stdout, stderr });
+/**
+ * Waited for by its progress (#4958): its output and the pids below it. Not runWithProgress, which kills the child when
+ * the test that started it ends: ahead() starts the runs of later rows too.
+ */
+async function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
+  const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
+  const run = followChild(`bash ${args[0]}`, child);
+  shells.add(child);
+  const started = performance.now();
+  let stdout = '';
+  child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+  let failed: Error | undefined;
+  let status: number | null | undefined;
+  child.once('error', (error) => (failed = error));
+  const close = new Promise<void>((resolve) =>
+    child.once('close', (code) => {
+      shells.delete(child);
+      status = code;
+      resolve();
+    })
+  );
+  try {
+    await waitForProgress({
+      what: `bash ${args[0]} to finish`,
+      reached: () => failed !== undefined || status !== undefined,
+      // pgrep blocks every other run while it walks: not for a run that ends within a few seconds. A run that stops at
+      // once therefore moves once more, and is red some 5 s later than the others.
+      marks: () => ({ stdout, stderr: run.stderr(), children: performance.now() - started < 5_000 ? '' : descendantsMark(run) }),
+      // A look a second; the end of the run wakes it at once.
+      sleep: () => Promise.race([new Promise<void>((resolve) => setTimeout(resolve, 1_000)), close]),
     });
-  });
+  } catch (error) {
+    child.kill('SIGKILL');
+    // A grandchild may keep the pipes open.
+    child.stdout.destroy();
+    child.stderr.destroy();
+    throw new Error(`${(error as Error).message}\nall of the stderr of bash ${args[0]}:\n${run.stderr()}`);
+  }
+  if (failed) throw failed;
+  return { status: status ?? null, stdout, stderr: run.stderr() };
 }
 
 /** What the tree's own writer records for each pid, each under its time zone. */
@@ -986,7 +1022,19 @@ it('Issue #4571: a real supervisor under Asia/Tokyo and the guard under UTC0 agr
   });
   const [supervisor] = own.pids;
   try {
-    await until(() => fs.existsSync(path.join(at.base, 'paused-reclaim')), 'the supervisor to reach its checkpoint');
+    // #4958: by its progress, since it takes its lock and writes its ledger before the checkpoint.
+    await waitForProgress({
+      what: 'the supervisor to reach its checkpoint',
+      reached: () => fs.existsSync(path.join(at.base, 'paused-reclaim')),
+      marks: () => ({ run: treeMark(at.base), home: treeMark(path.join(root, 'home')) }),
+      peer: {
+        label: 'supervisor.sh',
+        pid: supervisor,
+        // Its parent reaps nothing, so a dead one stays a zombie: an empty answer of ps is no proof of that.
+        ended: () => (spawnSync(REAL_PS, ['-o', 'stat=', '-p', String(supervisor)], { encoding: 'utf8' }).stdout?.trim().startsWith('Z') ? 'a zombie' : null),
+        stderr: () => '(not kept: the nursery sends it to /dev/null)',
+      },
+    });
     const early = await guard(REPO_ROOT, at, 'UTC0', 'before');
     expect(early.status, early.stderr).toBe(75);
     expect(running(supervisor)).toBe(true);
