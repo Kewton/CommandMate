@@ -389,6 +389,8 @@ function times(scope: Locator): Locator {
 
 test.describe('Issue #5036: the held time on the lists', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'measured in chromium');
+  // The dev server compiles the page on first use.
+  test.describe.configure({ timeout: 90_000 });
 
   for (const { width, height, label } of PHONE_VIEWPORTS) {
     test(`E3: ${label}, Review`, async ({ page }) => {
