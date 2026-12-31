@@ -69,7 +69,7 @@ test.describe('sidebar rows under a resting pointer (Issue #5049)', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
   test('9: the unread dot goes away with the first list after `viewed`', async ({ page }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(240_000);
     await setupSplitTest(page);
     const list = await mockUnreadList(page);
     await page.goto(`/worktrees/${E2E_WORKTREE_A}`);
@@ -93,6 +93,11 @@ test.describe('sidebar rows under a resting pointer (Issue #5049)', () => {
     await (await listAfterViewed).response();
 
     await expect(rowB.getByTestId('unread-indicator')).toHaveCount(0, { timeout: 2_000 });
+    // The order follows one render behind the dot. By the next list that render
+    // is over, so an order that was not held shows here.
+    await page.waitForResponse((response) => new URL(response.url()).pathname === '/api/worktrees', {
+      timeout: 70_000,
+    });
     await expect(rows).toHaveText(orderAB);
     // The pointer is still on the row: the dot did not go because the freeze ended.
     await expect(page.locator('[data-testid="branch-list"]:hover')).toHaveCount(1);
