@@ -565,14 +565,19 @@ describe('env-down stops exactly what env-up started', () => {
       process.execPath,
       [
         '-e',
-        `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit' });
-         setInterval(() => {}, 1 << 30);`,
+        `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit' })
+           .on('exit', (c) => process.exit(c ?? 1));`,
       ],
       { stdio: ['ignore', 'pipe', 'inherit'] },
     );
     const parentGone = new Promise((resolve) => parent.once('exit', resolve));
     try {
-      await new Promise((resolve) => parent.stdout!.once('data', resolve));
+      await Promise.race([
+        new Promise((resolve) => parent.stdout!.once('data', resolve)),
+        parentGone.then((code) => {
+          throw new Error(`the holder's parent exited (${code}) before the port was held`);
+        }),
+      ]);
 
       let asked = 0;
       let stopped = false;
@@ -595,15 +600,13 @@ describe('env-down stops exactly what env-up started', () => {
 
       fs.writeFileSync(release, '');
       await stopping;
-      const up = run(ENV_UP, [], stubEnv());
-      expect(up.status, up.stderr).toBe(0);
     } finally {
       fs.writeFileSync(release, '');
       parent.kill('SIGKILL');
-      await waitPortFree({ pid: parent.pid, port: TEST_PORT }, stopOps).catch(() => {
-        // the file's afterEach names a port that stays held
-      });
+      await waitPortFree({ pid: parent.pid, port: TEST_PORT }, stopOps);
     }
+    const up = run(ENV_UP, [], stubEnv());
+    expect(up.status, up.stderr).toBe(0);
   }, 60_000);
 
   it('refuses a state file that records port 3000', () => {
