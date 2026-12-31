@@ -68,6 +68,7 @@ import {
   isSessionStartUnavailableError,
   type SessionStartSubject,
 } from '@/lib/session/session-start-error';
+import { isSessionStateUnreadableError } from '@/lib/session/session-state-unreadable';
 import { observeUpstreamFaultEdge } from './failure-episode-state';
 import { notifyPushSubscribers, type FailurePushReason } from './push-sender';
 import { isPushConfigured } from './vapid';
@@ -99,7 +100,13 @@ export type FailurePushSuppressionReason =
    * process are both alive and deliberately left running, so there is nothing to
    * repair and the documented advice is to retry in a few seconds.
    */
-  | 'session-still-starting';
+  | 'session-still-starting'
+  /**
+   * tmux could not be read for the start (Issue #5027 / #5052). The session was
+   * left as it is and nothing was sent; a screen that could not be read is not a
+   * failed start (the running claude is not reported as "could not start").
+   */
+  | 'session-state-unreadable';
 
 /**
  * The worktree's display name, for the notification title.
@@ -499,7 +506,7 @@ export interface SessionStartFailurePushInput {
  *
  * `null` is the deliberate silence: it carries the suppression reason so the
  * caller's log line answers "why did my phone stay quiet?" without the reader
- * having to know which of the three shapes came back.
+ * having to know which shape came back.
  */
 type SessionStartVerdict =
   | { notify: false; reason: FailurePushSuppressionReason }
@@ -530,6 +537,13 @@ function classifySessionStartFailure(
   // Notifying here would be the "nothing needs repairing" case ringing a phone.
   if (isSessionStartTimeoutError(input.error)) {
     return { notify: false, reason: 'session-still-starting' };
+  }
+
+  // Issue #5052: tmux did not answer the screen read (Issue #5027). The session
+  // was left alone and nothing was sent, so this is not a failed start the
+  // reader has to repair.
+  if (isSessionStateUnreadableError(input.error)) {
+    return { notify: false, reason: 'session-state-unreadable' };
   }
 
   if (isSessionStartUnavailableError(input.error)) {
