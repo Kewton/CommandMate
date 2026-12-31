@@ -79,7 +79,10 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
   that was read. It stays there after the 60 seconds as well, when the lists go back to "not running". The opened terminal
   says in one line that this is not the current screen, and when that terminal's screen was last read, by the browser's
   clock (for example `Checked at 10:21:33 · …`). When it has not been read since it was opened, there is no time and the
-  line says that it has not been read yet. The line goes when the screen is read again.
+  line says that it has not been read yet. The line goes when the screen is read again. It can take about 10 seconds to
+  appear, and until then the previous screen shows without it. The tiles on the Sessions screen do not show it. On a
+  phone, while the question sheet is open the line is hidden under the sheet, and the question in the sheet is not marked
+  (close the sheet to see the line). The time has no date.
 - A session that was stopped outside CommandMate, or that ended by itself, keeps its dot for up to 60 seconds after
   the last confirmation while tmux is not answering. With the screen's refresh interval added, that can look like about
   85 seconds.

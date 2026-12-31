@@ -326,6 +326,39 @@ describe('the mark on a screen tmux did not answer for (Issue #5036)', () => {
     expect(pane.mark()).toStrictEqual({ lastReadAt: null });
   });
 
+  it.each([
+    ['instance', 503, { worktreeId: WORKTREE_ID, cliToolId: 'claude' as const, instanceId: 'claude-2' }, UNREADABLE],
+    ['instance', 200, { worktreeId: WORKTREE_ID, cliToolId: 'claude' as const, instanceId: 'claude-2' }, WAITING],
+    ['tool', 503, { worktreeId: WORKTREE_ID, cliToolId: 'codex' as const }, UNREADABLE],
+    ['tool', 200, { worktreeId: WORKTREE_ID, cliToolId: 'codex' as const }, WAITING],
+  ])('行 4 (%s を替えた後): the previous target’s late %i changes nothing', async (_name, status, next, body) => {
+    const pane = await readPane();
+    const previous = pane.ask();
+
+    pane.rerender(next);
+    await flush();
+    await pane.answer(previous, status, body);
+
+    expect(pane.mark()).toBeNull();
+    expect(pane.current().terminal.output).toBe('');
+    await pane.poll(503, UNREADABLE);
+    expect(pane.mark()).toStrictEqual({ lastReadAt: null });
+  });
+
+  it('行 1・3 (順の入れ替わり): the earlier request’s 503 marks, then the later one’s 200 clears', async () => {
+    const pane = await readPane();
+    const earlier = pane.ask();
+    const later = pane.ask();
+    vi.setSystemTime(START + 6_000);
+
+    await pane.answer(earlier, 503, UNREADABLE);
+    expect(pane.mark()).toStrictEqual({ lastReadAt: START });
+
+    await pane.answer(later, 200, { ...WAITING, fullOutput: 'read again' });
+    expect(pane.mark()).toBeNull();
+    expect(pane.current().terminal.output).toBe('read again');
+  });
+
   it('行 5 (付かない): a 503 for a request sent before a pushed screen is not marked', async () => {
     const pane = await readPane();
     const index = pane.ask();
