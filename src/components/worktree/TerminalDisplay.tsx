@@ -408,7 +408,9 @@ export const TerminalDisplay = memo(function TerminalDisplay({
           {...(splitIndex === undefined
             ? {}
             : { [TERMINAL_SEARCH_SPLIT_ATTR]: String(splitIndex) })}
-          className={`absolute ${searchBarTopClassName} right-2 z-10`}
+          // [Issue #4942] Capped to the pane: the input shrinks instead of the
+          // bar running out past the left edge of a narrow split.
+          className={`absolute ${searchBarTopClassName} right-2 z-10 max-w-[calc(100%-1rem)]`}
         >
           <TerminalSearchBar
             query={searchQuery}

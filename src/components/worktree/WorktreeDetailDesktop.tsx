@@ -126,6 +126,8 @@ export function focusActivityEntry(activity: ActivityId): void {
 
 /** Props for WorktreeDetailDesktop. */
 export interface WorktreeDetailDesktopProps {
+  /** Issue #5040: the "Reconnecting" badge, floated from below the header. */
+  reconnectingBanner?: React.ReactNode;
   worktreeId: string;
   worktree: Worktree | null;
   worktreeName: string;
@@ -422,6 +424,7 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
   killDialogWarning,
   cancelLabel,
   endLabel,
+  reconnectingBanner,
 }: WorktreeDetailDesktopProps) {
   const tWorktree = useTranslations('worktree');
 
@@ -1245,6 +1248,7 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
               initialBranch={worktree.gitStatus.initialBranch}
             />
           )}
+          {reconnectingBanner}
           {/* Issue #732: min-w-0 防御的補強。横溢れ防止のため main 軸主因(L1740)と
               併せて付与。将来のクリーンアップで誤削除しないこと */}
           <div className="flex-1 min-h-0 min-w-0">

@@ -29,7 +29,7 @@ const WORKTREE_ID = 'wt-2823';
 /** The next-intl stub echoes keys, so the search input's label is its key. */
 const SEARCH_INPUT_LABEL = 'worktree.history.search.keywordLabel';
 const SEARCH_TOGGLE_TESTID = 'chat-transcript-search-toggle';
-const STRIP_CLASS = 'pointer-events-none absolute right-2 top-2 z-10 flex items-start justify-end gap-1';
+const STRIP_CLASS = 'pointer-events-none absolute right-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-start justify-end gap-1';
 
 const MESSAGES: ChatMessage[] = [
   {
