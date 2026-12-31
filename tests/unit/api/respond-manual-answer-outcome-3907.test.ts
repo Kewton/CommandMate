@@ -46,7 +46,8 @@ vi.mock('@/lib/tmux/tmux', () => ({
   // frame). `guardRead.switchTo` models the screen changing during that await.
   capturePane: vi.fn(async () => {
     if (guardRead.switchTo !== null) screen.prompt = guardRead.switchTo;
-    return '';
+    // Issue #5044: the pane shows the prompt this tick's reading gives, for Auto-Yes's read right before the first key.
+    return screen.prompt === null ? '' : `${(screen.prompt as PromptData).approvalTarget}\n`;
   }),
   sendKeys: vi.fn(async (_session: string, keys: string, enter = true) => {
     const key = enter ? `${keys}<Enter>` : keys;
@@ -91,7 +92,11 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
-vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
+// Issue #5044: only the invalidation is stood in for; the rows read again right before the first key are cut by the real `sliceOutput`.
+vi.mock('@/lib/tmux/tmux-capture-cache', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tmux/tmux-capture-cache')>()),
+  invalidateCache: vi.fn(),
+}));
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
@@ -184,7 +189,8 @@ const proceed = (command: string): PromptData => ({
   question: 'Do you want to proceed?',
   status: 'pending',
   options: ['yes', 'no'],
-  approvalTarget: command,
+  // Issue #5044: as the real reading of that screen has it.
+  approvalTarget: `${command}\n\nDo you want to proceed? (y/n)`,
 });
 
 function pollerState(): AutoYesPollerState {
@@ -405,13 +411,14 @@ describe('[#3907 review P2] the send is registered at the screen it goes to, not
 
 const choose = (command: string): PromptData => ({
   type: 'multiple_choice',
-  question: 'Do you want to proceed?',
+  // Issue #5044: the question and the target as the real reading of that screen has them.
+  question: `${command} Do you want to proceed?`,
   status: 'pending',
   options: [
     { number: 1, label: 'Yes', isDefault: true },
     { number: 2, label: 'No', isDefault: false },
   ],
-  approvalTarget: command,
+  approvalTarget: `${command}\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No`,
 });
 
 describe('[#3907 review P2, 2nd] a numeric answer is sent at the frame it was registered at', () => {

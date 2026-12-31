@@ -31,7 +31,8 @@ let delivered: string[] = [];
 vi.mock('@/lib/tmux/tmux', () => ({
   // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
   readPaneForeground: async () => 'other' as const,
-  capturePane: vi.fn(async () => ''),
+  // Issue #5044: the pane shows the prompt this tick's reading gives, for the read right before the first key.
+  capturePane: vi.fn(async () => (screen.prompt === null ? '' : `${(screen.prompt as PromptData).approvalTarget}\n`)),
   sendKeys: vi.fn(async (_session: string, keys: string, enter = true) => {
     delivered.push(enter ? `${keys}<Enter>` : keys);
   }),
@@ -46,7 +47,11 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
-vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
+// Issue #5044: only the invalidation is stood in for; the rows read again right before the first key are cut by the real `sliceOutput`.
+vi.mock('@/lib/tmux/tmux-capture-cache', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tmux/tmux-capture-cache')>()),
+  invalidateCache: vi.fn(),
+}));
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
@@ -253,11 +258,28 @@ describe('[#3952] Auto-Yes answers after a send in progress, only to the same pr
     expect(delivered).toEqual(['<send>', 'y', '<Enter>']);
   });
 
-  it('negative: with no send in the way the answer reads nothing again', async () => {
+  // Issue #5044 changed this row: it read "the answer reads nothing again" (0).
+  // Auto-Yes now reads the screen once more right before its first key, waited or
+  // not, because a confirmation that left the screen between the tick's reading
+  // and the key left the key to whatever had taken its place.
+  it('negative: with no send in the way the answer reads the screen once more, right before the first key (#5044)', async () => {
     const state = pollerState();
     expect(await tickOn(state, YES_NO)).toBe('responded');
     expect(delivered).toEqual(['y', '<Enter>']);
+    expect(capturePane).toHaveBeenCalledTimes(1);
+  });
+
+  it('negative: a tick that answers nothing reads nothing more (+0) (#5044)', async () => {
+    const state = pollerState();
+    expect(await tickOn(state, null)).toBe('no_prompt');
     expect(capturePane).not.toHaveBeenCalled();
+
+    // Nor does the one that finds the question it has just answered.
+    expect(await tickOn(state, YES_NO)).toBe('responded');
+    vi.mocked(capturePane).mockClear();
+    expect(await tickOn(state, YES_NO)).toBe('duplicate');
+    expect(capturePane).not.toHaveBeenCalled();
+    expect(delivered).toEqual(['y', '<Enter>']);
   });
 });
 

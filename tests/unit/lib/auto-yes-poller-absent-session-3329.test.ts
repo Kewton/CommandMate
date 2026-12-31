@@ -26,7 +26,13 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
 // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
-vi.mock('@/lib/tmux/tmux', () => ({ readPaneForeground: async () => 'other' as const, sendKeys: vi.fn(), sendSpecialKeys: vi.fn() }));
+vi.mock('@/lib/tmux/tmux', () => ({
+  readPaneForeground: async () => 'other' as const,
+  // Issue #5044: the pane, read again right before the first key, still shows what the tick read.
+  capturePane: async () => vi.mocked(captureSessionOutput).mock.results.at(-1)?.value ?? '',
+  sendKeys: vi.fn(),
+  sendSpecialKeys: vi.fn(),
+}));
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
