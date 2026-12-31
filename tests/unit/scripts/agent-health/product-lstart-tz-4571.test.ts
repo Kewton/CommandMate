@@ -992,7 +992,13 @@ it('Issue #4571: a real supervisor under Asia/Tokyo and the guard under UTC0 agr
       what: 'the supervisor to reach its checkpoint',
       reached: () => fs.existsSync(path.join(at.base, 'paused-reclaim')),
       marks: () => ({ run: treeMark(at.base), home: treeMark(path.join(root, 'home')) }),
-      peer: { label: 'supervisor.sh', pid: supervisor, ended: () => (running(supervisor) ? null : 'no longer running'), stderr: () => '' },
+      peer: {
+        label: 'supervisor.sh',
+        pid: supervisor,
+        // Its parent reaps nothing, so a dead one stays a zombie: an empty answer of ps is no proof of that.
+        ended: () => (spawnSync(REAL_PS, ['-o', 'stat=', '-p', String(supervisor)], { encoding: 'utf8' }).stdout?.trim().startsWith('Z') ? 'a zombie' : null),
+        stderr: () => '(not kept: the nursery sends it to /dev/null)',
+      },
     });
     const early = await guard(REPO_ROOT, at, 'UTC0', 'before');
     expect(early.status, early.stderr).toBe(75);
