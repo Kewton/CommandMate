@@ -1,6 +1,6 @@
 /**
  * The reference reading of "what `run-server.sh` and `product/lib.sh` do when tmux does not answer" (Issue #4923; the
- * specification: the Issue's acceptance conditions and spec-4923.md, first version).
+ * specification: the Issue's acceptance conditions and spec-4923.md, sections 1-7 and the section 8 added after review).
  *
  * It imports nothing: every answer is written out by hand from the statements below, not from the implementation.
  *
@@ -15,7 +15,14 @@
  *       status than 0 (no server, a stale socket: the directory goes).
  *   L6  `up` keeps what an earlier run left when its `kill-server` does not answer, writes no `cleaned` and goes on;
  *       `cleanup` looks at all of them and then fails; `down` fails, with what it did before the call as it was.
- *   L7  the ledger reads `unknown` (not `released`, and not "does not point back").
+ *   L7  the ledger's state stays as it was (`acquired` / `planned`), so the next reclaim tries again; the resource's note
+ *       says the socket, that the directory is kept and how many reclaims so far got no answer; the log line says the
+ *       same count and socket. It stays in `ledger_unknown_ids`, and the reclaim answers 1.
+ *   L8  a call not seen to end is also written into the socket directory, so a later process (the reclaim, the next
+ *       `up` / `cleanup`) keeps the directory while that client is there: alive, with the socket's path in its command
+ *       line (a command line that cannot be read counts). Gone, or a pid now another program's: removed as before.
+ *   L9  past the limit the wait looks once more 1 s later, so a clock that jumped does not fail a call about to end.
+ *   L10 a limit of 6 digits or more reads as 30 (it would overflow the clock's sum).
  *
  * ## The sites (SITES) and the calls they make
  *   up-new            T1: `up`'s new-session
@@ -35,7 +42,7 @@
  *           did its work
  *   hang    it never answers (the limit is 2 s): a new-session that made its server first, a display-message and a
  *           kill-server that did nothing. The row's `sleep` takes 0.6 s for any fraction, so a wait that counts sleeps
- *           instead of reading the clock is late.
+ *           instead of reading the clock is late. The client that is left has the socket's path in its command line.
  *
  * Every pair of a site and a behaviour can be reached: nothing is excluded.
  */
@@ -136,6 +143,14 @@ function normal(site: Site): LimitOutcome {
   }
 }
 
+/** The ledger's note after <times> reclaims that got no answer from `kill-server` (L7). */
+export const unanswered = (times: number): string =>
+  `tmux -S <sock> kill-server did not answer in 2 s: the directory is kept (unanswered reclaims: ${times})`;
+
+/** … after <times> reclaims that found a client of an earlier process still there (L7, L8). */
+export const stillThere = (times: number): string =>
+  `a tmux client of <sock> was not seen to end: the directory is kept (unanswered reclaims: ${times})`;
+
 function hang(site: Site): LimitOutcome {
   const was = normal(site);
   const kept: LimitOutcome = { ...was, dir: 'kept', tmux: 'answers', told: 1 };
@@ -155,7 +170,7 @@ function hang(site: Site): LimitOutcome {
       return kept;
     case 'reclaim-acquired':
     case 'reclaim-planned': // L7
-      return { ...kept, exit: 1, row: ledgerRow(site, 'unknown', 'tmux -S <sock> kill-server did not answer in 2 s: the directory is kept') };
+      return { ...kept, exit: 1, row: ledgerRow(site, site === 'reclaim-acquired' ? 'acquired' : 'planned', unanswered(1)) };
   }
 }
 
@@ -200,6 +215,82 @@ export const TERM_EXPECTED: TermOutcome = {
   keptSaid: true,
 };
 
+// ------------------------------------------------------------------ the reclaims after one that got no answer (L7)
+
+export const RECLAIMS = ['acquired', 'planned'] as const;
+
+export interface ReclaimOutcome {
+  /** What `reclaim_ledger` answered. */
+  rc: number;
+  state: string;
+  note: string;
+  /** `ledger_unknown_ids`. */
+  left: string;
+  dir: 'kept' | 'gone';
+  /** The log line says the same count and the socket; 'n/a' when nothing was kept. */
+  said: boolean | 'n/a';
+}
+
+/** Two reclaims in a row with a tmux that does not answer. */
+export function unansweredTwice(state: (typeof RECLAIMS)[number]): ReclaimOutcome[] {
+  return [1, 2].map((times) => ({ rc: 1, state, note: unanswered(times), left: 'tmux', dir: 'kept', said: true }));
+}
+
+/** The reclaim after an unanswered one, with a tmux that answers. */
+export function answeredNext(state: (typeof RECLAIMS)[number]): ReclaimOutcome {
+  return { rc: 0, state: 'released', note: state === 'acquired' ? 'stopped' : '', left: '', dir: 'gone', said: 'n/a' };
+}
+
+// ------------------------------------------------------------------ the processes after an `up` that left a client (L8)
+
+/** A new-session that never answers and made no server, no socket: the directory is all there is. */
+export const BARE_EXPECTED = { exit: 1, pipes: 'closed', dir: 'kept', tmux: 'gone', status: 'failed', lock: 'free', told: 1, keptLines: 1 } as const;
+
+/** How `up` ended before the later process: the limit passed (no socket), or a TERM during a call (L3). */
+export const LEFT_BY = ['the limit', ...['new-session', 'display-message'].map((call) => `a TERM during ${call}`)] as const;
+
+export interface FollowOutcome {
+  exit: number;
+  dir: 'kept' | 'gone';
+  /** The ledger's state (reclaim) or the run state's `status` (cleanup). */
+  state: string;
+  /** The ledger's note ('' for cleanup). */
+  note: string;
+}
+
+/** While the client is there, then after it ended. */
+export const FOLLOW_EXPECTED: Readonly<Record<'reclaim' | 'cleanup', readonly FollowOutcome[]>> = {
+  reclaim: [
+    { exit: 1, dir: 'kept', state: 'planned', note: stillThere(1) },
+    { exit: 0, dir: 'gone', state: 'released', note: '' },
+  ],
+  cleanup: [
+    { exit: 1, dir: 'kept', state: 'failed', note: '' },
+    { exit: 0, dir: 'gone', state: 'cleaned', note: '' },
+  ],
+};
+
+/**
+ * A directory whose tmux.unfinished names a live process of this test's.
+ *   another    its command line has no socket path: a pid used again, the directory goes
+ *   unreadable its command line cannot be read: kept
+ */
+export const WRITTEN = ['another', 'unreadable'] as const;
+
+export const WRITTEN_EXPECTED: Readonly<Record<(typeof WRITTEN)[number], Readonly<Record<'reclaim' | 'cleanup', FollowOutcome>>>> = {
+  another: {
+    reclaim: { exit: 0, dir: 'gone', state: 'released', note: '' },
+    cleanup: { exit: 0, dir: 'gone', state: 'cleaned', note: '' },
+  },
+  unreadable: {
+    reclaim: { exit: 1, dir: 'kept', state: 'planned', note: stillThere(1) },
+    cleanup: { exit: 1, dir: 'kept', state: 'up', note: '' },
+  },
+};
+
+/** A child that ends 0.3 s after the clock jumped past the limit: its own status (L9). */
+export const JUMP_EXPECTED = 'rc=3 limit=30';
+
 // ------------------------------------------------------------------ the wait for CM_DB_PATH
 
 /**
@@ -240,7 +331,9 @@ export const AWAIT_ROWS: readonly { value: string | null; child: string; rc: num
   { value: '0', child: '/bin/sleep 2.2', rc: 0, limit: 30 },
   { value: '-1', child: '/bin/sleep 2.2', rc: 0, limit: 30 },
   { value: '08', child: '/bin/sleep 2.2', rc: 0, limit: 8 },
-  { value: '1', child: '/bin/sleep 4', rc: 124, limit: 1 },
+  { value: '1', child: '/bin/sleep 6', rc: 124, limit: 1 },
+  { value: '100000', child: '/bin/sleep 2.2', rc: 0, limit: 30 },
+  { value: '9223372036854775807', child: '/bin/sleep 2.2', rc: 0, limit: 30 },
 ];
 
 /** The tmux calls of each file: every one put in the background and waited for. */

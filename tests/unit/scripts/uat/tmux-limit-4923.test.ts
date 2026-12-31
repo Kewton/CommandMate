@@ -7,8 +7,8 @@
  * One table (tests/helpers/table-test), the site of a call × what that tmux does, held to tmux-limit-4923.oracle.ts.
  * Every row runs the real script. A stand-in for tmux is first on PATH (in this test's dir): for the row's command and
  * socket it is slow, fails or never answers; every other call is the real tmux's. A call that never answers writes its
- * pid down and becomes `/bin/sleep 60` with whatever stdin / stdout / stderr the script gave it, so a script that hands
- * it the caller's pipes is seen by the pipes not closing. A command that does not end by itself is ended by this test
+ * pid down and becomes a sleep of 60 s under the name `stand-in-tmux -S <socket> <command>`, with whatever stdin /
+ * stdout / stderr the script gave it, so a script that hands it the caller's pipes is seen by the pipes not closing. A command that does not end by itself is ended by this test
  * after CUT_MS and reads as `cut`.
  *
  * Safety: CM_UAT_SOCK_BASE, CM_RUN_LOCK_DIR, HOME and CODEX_HOME are inside this test's temporary directory; tmux
@@ -31,21 +31,32 @@ import { deadPid } from '@tests/helpers/dead-pid';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, assertSubprocessCompleted } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import {
+  answeredNext,
   AWAIT_ROWS,
+  BARE_EXPECTED,
   CALLS_PER_FILE,
   DB_EXPECTED,
   DB_MAX_SEC,
   DB_MIN_SEC,
   DB_ROWS,
+  FOLLOW_EXPECTED,
   HANG_LIMIT_SEC,
+  JUMP_EXPECTED,
+  LEFT_BY,
   limitOracle,
+  RECLAIMS,
   SITES,
   TERM_CALLS,
   TERM_EXPECTED,
   TMUXES,
+  unansweredTwice,
+  WRITTEN,
+  WRITTEN_EXPECTED,
   type DbOutcome,
+  type FollowOutcome,
   type LedgerRow,
   type LimitOutcome,
+  type ReclaimOutcome,
   type Site,
   type TermOutcome,
   type Tmux,
@@ -120,7 +131,7 @@ afterEach(() => {
     proc.stdout?.destroy();
     proc.stderr?.destroy();
   }
-  for (const pid of readLines(hungFile)) killOwn(Number(pid), '/bin/sleep 60');
+  for (const pid of readLines(hungFile)) killOwn(Number(pid), root);
   for (const name of socketDirs()) {
     const sock = path.join(root, name, 'tmux.sock');
     spawnSync(REAL_TMUX, ['-S', sock, 'kill-server'], { stdio: 'ignore' });
@@ -132,7 +143,7 @@ afterEach(() => {
 });
 
 function writeStandIns(): void {
-  const tmux = `#!/bin/sh
+  const tmux = `#!/bin/bash
 # -S <sock> <command> …
 sock=$2
 cmd=$3
@@ -145,10 +156,11 @@ run_real() {
     return $rc
 }
 case "$mode" in
-    hang)
-        [ "$cmd" != new-session ] || run_real "$@" </dev/null >/dev/null 2>&1
+    hang | hang-bare)
+        # hang-bare: a new-session that makes no server and no socket.
+        if [ "$mode" = hang ] && [ "$cmd" = new-session ]; then run_real "$@" </dev/null >/dev/null 2>&1; fi
         echo $$ >>'${hungFile}'
-        exec /bin/sleep 60
+        exec -a "stand-in-tmux -S $sock $cmd" /bin/sleep 60
         ;;
     slow)
         /bin/sleep 1
@@ -205,6 +217,7 @@ function rowEnv(tmux: Tmux, cmd: string, sockLike = '', extra: Record<string, st
 
 interface Ran {
   exit: number | 'cut';
+  stdout: string;
   stderr: string;
   pipes: 'closed' | 'held';
   sec: number;
@@ -217,8 +230,11 @@ function start(argv: string[], env: NodeJS.ProcessEnv): { proc: ChildProcess; do
   const t0 = Date.now();
   const proc = spawn('bash', argv, { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   started.push(proc);
+  let stdout = '';
   let stderr = '';
-  proc.stdout?.resume();
+  proc.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk;
+  });
   proc.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
     stderr += chunk;
   });
@@ -239,7 +255,7 @@ function start(argv: string[], env: NodeJS.ProcessEnv): { proc: ChildProcess; do
       clearTimeout(timer);
       const sec = (Date.now() - t0) / 1000;
       void Promise.race([whenClosed, sleep(PIPE_MS)]).then(() => {
-        resolve({ exit: cut ? 'cut' : (code ?? -1), stderr, pipes: closed ? 'closed' : 'held', sec });
+        resolve({ exit: cut ? 'cut' : (code ?? -1), stdout, stderr, pipes: closed ? 'closed' : 'held', sec });
       });
     });
   });
@@ -415,6 +431,167 @@ async function limitRow(table: TableRow): Promise<LimitOutcome> {
   return outcome;
 }
 
+// ------------------------------------------------------------------ the processes after one that left a client
+
+const ledgerFile = (): string => path.join(root, 'ledger.json');
+
+/** A ledger whose tmux resource is planned (the run dir only) or acquired (and the socket). */
+function writeLedger(state: (typeof RECLAIMS)[number], sock = ''): void {
+  const script = [
+    'set -u',
+    '. "$1"',
+    'ledger init "$2" run 2026-01-01 "$3"',
+    'ledger plan "$2" tmux tmux "run_dir=$3"',
+    ...(state === 'acquired' ? ['ledger acquire "$2" tmux "sock=$4"'] : []),
+  ].join('\n');
+  const made = spawnSync('bash', ['-c', script, 'ledger', LIB_SH, ledgerFile(), runDir, sock], {
+    env: envOf(),
+    encoding: 'utf8',
+    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  });
+  assertSubprocessCompleted(made, 'ledger');
+  expect(made.status, made.stderr).toBe(0);
+}
+
+/** `reclaim_ledger` once over that ledger. */
+async function reclaimOnce(sockDir: string, env: NodeJS.ProcessEnv): Promise<ReclaimOutcome> {
+  const script = ['set -u', '. "$1"', 'reclaim_ledger "$2"', 'echo "rc=$? left=$(ledger_unknown_ids "$2")"'].join('\n');
+  const ran = await start(['-c', script, 'reclaim', LIB_SH, ledgerFile()], env).done;
+  const sock = path.join(sockDir, 'tmux.sock');
+  const [item] = (JSON.parse(fs.readFileSync(ledgerFile(), 'utf8')) as { resources: LedgerRow[] }).resources;
+  const note = item.note.split(sock).join('<sock>');
+  const count = /\(unanswered reclaims: \d+\)/.exec(note)?.[0];
+  return {
+    rc: Number(/^rc=(\d+)/m.exec(ran.stdout)?.[1] ?? -1),
+    state: item.state,
+    note,
+    left: (/ left=(.*)$/m.exec(ran.stdout)?.[1] ?? '?').trim(),
+    dir: fs.existsSync(sockDir) ? 'kept' : 'gone',
+    said: count === undefined ? 'n/a' : ran.stderr.split('\n').some((line) => line.includes(count) && line.includes(sock)),
+  };
+}
+
+/** A directory of the run with a tmux server, for the reclaims that start from a ledger. */
+function reclaimDir(): string {
+  const sockDir = path.join(root, 'cmuat-4923-261205000000-000a');
+  fs.mkdirSync(sockDir, { mode: 0o700 });
+  fs.writeFileSync(path.join(sockDir, 'run-dir'), `${runDir}\n`);
+  startTmux(sockDir);
+  return sockDir;
+}
+
+const hangingKill = (): NodeJS.ProcessEnv => rowEnv('hang', 'kill');
+
+/** The later process of a row, once. */
+async function followOnce(via: 'reclaim' | 'cleanup', sockDir: string, stateDir: string, env: NodeJS.ProcessEnv): Promise<FollowOutcome> {
+  if (via === 'reclaim') {
+    const got = await reclaimOnce(sockDir, env);
+    return { exit: got.rc, dir: got.dir, state: got.state, note: got.note };
+  }
+  const ran = await runScript(['cleanup'], env);
+  return { exit: ran.exit === 'cut' ? -1 : ran.exit, dir: fs.existsSync(sockDir) ? 'kept' : 'gone', state: stateOf(stateDir).status ?? '', note: '' };
+}
+
+/** Ends the stand-ins that never answer (this test's: they wrote their pid down) and waits until they are gone. */
+async function endHung(): Promise<void> {
+  const pids = readLines(hungFile).map(Number);
+  for (const pid of pids) killOwn(pid, root);
+  const alive = (pid: number): boolean => spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().replace(/^Z.*/, '') !== '';
+  for (let left = 250; left > 0 && pids.some(alive); left--) await sleep(20);
+  expect(pids.filter(alive)).toStrictEqual([]);
+}
+
+/** An `up` that ends with its client left: the limit on a new-session that made nothing, or a TERM during a call. */
+async function upLeavingAClient(by: (typeof LEFT_BY)[number]): Promise<string> {
+  if (by === 'the limit') {
+    const ran = await runScript(await upArgs(), rowEnv('hang', 'new', '', { FAKE_MODE: 'hang-bare' }));
+    expect(ran.exit, ran.stderr).toBe(1);
+  } else {
+    const env = envOf({ FAKE_MODE: 'hang', FAKE_CMD: by.split(' ').pop()!.split('-')[0], CM_UAT_TMUX_LIMIT_SEC: '30' });
+    const { proc, done } = start([RUN_SERVER, ...(await upArgs())], env);
+    for (let left = 500; left > 0 && readLines(hungFile).length === 0; left--) await sleep(20);
+    await sleep(200);
+    proc.kill('SIGTERM');
+    const ran = await done;
+    expect(ran.exit, ran.stderr).toBe(143);
+  }
+  const sockDir = stateOf(runDir).sock_dir ?? '';
+  expect(fs.existsSync(sockDir), 'up kept its socket directory').toBe(true);
+  expect(readLines(hungFile), 'one client is left').toHaveLength(1);
+  return sockDir;
+}
+
+describe.skipIf(!HAS_TOOLS)('after a tmux that did not answer (#4923)', () => {
+  it.each(RECLAIMS)('two reclaims of a %s resource get no answer: the state stays, the note counts them', async (state) => {
+    const sockDir = reclaimDir();
+    writeLedger(state, path.join(sockDir, 'tmux.sock'));
+    const first = await reclaimOnce(sockDir, hangingKill());
+    const second = await reclaimOnce(sockDir, hangingKill());
+    expect([first, second]).toStrictEqual(unansweredTwice(state));
+  });
+
+  it.each(RECLAIMS)('the reclaim of a %s resource after an unanswered one releases it', async (state) => {
+    const sockDir = reclaimDir();
+    writeLedger(state, path.join(sockDir, 'tmux.sock'));
+    await reclaimOnce(sockDir, hangingKill());
+    expect(await reclaimOnce(sockDir, envOf())).toStrictEqual(answeredNext(state));
+  });
+
+  it('a new-session that never answers and made no socket keeps the directory, said once', async () => {
+    const ran = await runScript(await upArgs(), rowEnv('hang', 'new', '', { FAKE_MODE: 'hang-bare' }));
+    const sockDir = stateOf(runDir).sock_dir ?? '';
+    expect(
+      {
+        exit: ran.exit,
+        pipes: ran.pipes,
+        dir: fs.existsSync(sockDir) ? 'kept' : 'gone',
+        tmux: answers(sockDir),
+        status: stateOf(runDir).status,
+        lock: lockState(),
+        told: toldOf(ran.stderr, sockDir),
+        keptLines: ran.stderr.split('\n').filter((line) => line.includes(`${sockDir} is kept`)).length,
+      },
+      ran.stderr,
+    ).toStrictEqual(BARE_EXPECTED);
+  });
+
+  describe.each(LEFT_BY)('after an `up` ended by %s', (by) => {
+    it.each(['reclaim', 'cleanup'] as const)('the %s keeps the directory while the client is there, and removes it after', async (via) => {
+      const sockDir = await upLeavingAClient(by);
+      if (via === 'reclaim') writeLedger('planned');
+      const there = await followOnce(via, sockDir, runDir, envOf());
+      await endHung();
+      const gone = await followOnce(via, sockDir, runDir, envOf());
+      expect([there, gone]).toStrictEqual(FOLLOW_EXPECTED[via]);
+    });
+  });
+
+  describe.each(WRITTEN)('a pid written in the directory whose command line is %s', (written) => {
+    it.each(['reclaim', 'cleanup'] as const)('the %s', async (via) => {
+      const other = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+      started.push(other);
+      let sockDir: string;
+      let stateDir = runDir;
+      if (via === 'reclaim') {
+        sockDir = reclaimDir();
+        writeLedger('planned');
+      } else {
+        ({ sockDir, leftRunDir: stateDir } = craft('000a', { server_pid: String(deadPid()) }));
+      }
+      fs.writeFileSync(path.join(sockDir, 'tmux.unfinished'), `${other.pid}\n`);
+      // `ps` says nothing of that one pid's command line.
+      const blind = path.join(root, 'psbin');
+      if (written === 'unreadable') {
+        const real = pathOf('ps');
+        fs.writeFileSync(path.join(blind, 'ps'), `#!/bin/sh\ncase "$*" in *"command= -p ${other.pid}") exit 1 ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+      }
+      const got = await followOnce(via, sockDir, stateDir, envOf({}, written === 'unreadable' ? [blind] : []));
+      expect(other.exitCode === null && other.signalCode === null, 'nothing is sent to it').toBe(true);
+      expect(got).toStrictEqual(WRITTEN_EXPECTED[written][via]);
+    });
+  });
+});
+
 describe.skipIf(!HAS_TOOLS)('run-server.sh / product/lib.sh: a tmux that does not answer (#4923)', () => {
   defineTableTest<LimitOutcome>({
     name: 'the site of a tmux call × what that tmux does',
@@ -529,6 +706,19 @@ describe('the wait for tmux, read off the files (#4923)', () => {
     const whole = sends(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'));
     expect(whole).toHaveLength(4);
     expect(whole).toStrictEqual(sends(bodyOf(file, 'stop_and_wait')));
+  });
+
+  it.each(FILES)('%s: a child that ends just after the clock jumped past the limit answers its own status', (file) => {
+    // The second `date` reads far past the limit, as after a Mac woke; the child ends 0.3 s in.
+    const count = path.join(root, 'dates');
+    const date = `#!/bin/sh\nn=$(cat '${count}' 2>/dev/null)\nif [ -z "$n" ]; then echo 1 >'${count}'; echo 1000; else echo 9000; fi\n`;
+    fs.writeFileSync(path.join(root, 'psbin', 'date'), date, { mode: 0o755 });
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: path.join(root, 'home'), PATH: `${path.join(root, 'psbin')}:${process.env.PATH}` };
+    delete env.CM_UAT_TMUX_LIMIT_SEC;
+    const script = `set -u\n. "$1"\n( /bin/sleep 0.3; exit 3 ) </dev/null >/dev/null 2>&1 &\ntmux_await $!\necho "rc=$? limit=$TMUX_AWAIT_LIMIT"`;
+    const ran = spawnSync('bash', ['-c', script, 'jump', path.join(REPO_ROOT, file)], { env, encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
+    assertSubprocessCompleted(ran, 'tmux_await');
+    expect(ran.stdout.trim(), ran.stderr).toBe(JUMP_EXPECTED);
   });
 
   it.each(FILES)('%s: tmux_await answers the child’s own status, and 124 past a limit of 1 or more, else 30 s', (file) => {
