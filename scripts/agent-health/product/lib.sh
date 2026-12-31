@@ -500,22 +500,54 @@ reclaim_server() {
     return 0
 }
 
+# tmux_await <pid> — waits for a tmux call put in the background: its own status once it has ended, 124 once more than
+# the limit passed on the clock (whole seconds). Only whether it is there is looked at (kill -0): nothing is sent to a
+# client that does not answer, it is left running (#4923). The limit is CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or
+# more), else 30 s, and is left in TMUX_AWAIT_LIMIT for the caller's message.
+# The same letters in scripts/uat/run-server.sh and scripts/agent-health/product/lib.sh, which do not load each other.
+tmux_await() {
+    local limit=${CM_UAT_TMUX_LIMIT_SEC:-30} from
+    case "$limit" in
+        *[!0-9]*) limit=30 ;;
+    esac
+    TMUX_AWAIT_LIMIT=$((10#$limit))
+    [ "$TMUX_AWAIT_LIMIT" -ge 1 ] || TMUX_AWAIT_LIMIT=30
+    from=$(date +%s)
+    while kill -0 "$1" 2>/dev/null; do
+        [ "$(date +%s)" -le $((from + TMUX_AWAIT_LIMIT)) ] || return 124
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    wait "$1" 2>/dev/null
+}
+
 # remove_run_socket_dir <socket dir> <run dir> — the private tmux server and
-# its directory, when the directory's `run-dir` pointer names <run dir>.
+# its directory, when the directory's `run-dir` pointer names <run dir> (1: it
+# does not). 2, the directory kept, when tmux did not answer within the limit
+# (#4923); the client that is left is $!.
 remove_run_socket_dir() {
     local dir=$1 run_dir=$2 sock
     [ -d "$dir" ] || return 0
     [ -f "$dir/run-dir" ] && [ "$(cat "$dir/run-dir")" = "$run_dir" ] || return 1
     sock="$dir/tmux.sock"
     if [ -e "$sock" ]; then
-        tmux -S "$sock" kill-server 2>/dev/null || true
+        tmux -S "$sock" kill-server >/dev/null 2>&1 </dev/null &
+        tmux_await $!
+        [ $? -ne 124 ] || return 2
     fi
     rm -rf "$dir"
 }
 
+# reclaim_tmux_unanswered <ledger> <id> <socket dir> — after remove_run_socket_dir answered 2: says so, and the
+# ledger reads `unknown` (#4923). $! is still the client that was left.
+reclaim_tmux_unanswered() {
+    local file=$1 id=$2 dir=$3 sock="$3/tmux.sock"
+    product_log "tmux $id: tmux -S $sock kill-server did not answer in $TMUX_AWAIT_LIMIT s: its client (pid $!) is left running and $dir is kept; by hand, once that process is stopped: tmux -S $sock kill-server; rm -rf $dir"
+    ledger mark "$file" "$id" unknown "tmux -S $sock kill-server did not answer in $TMUX_AWAIT_LIMIT s: the directory is kept"
+}
+
 # reclaim_tmux <ledger> <id> <state> <sock> <run dir>
 reclaim_tmux() {
-    local file=$1 id=$2 state=$3 sock=$4 run_dir=$5 dir
+    local file=$1 id=$2 state=$3 sock=$4 run_dir=$5 dir unanswered=0
     if [ "$state" = acquired ] && [ "$sock" != - ]; then
         if [ ! -e "$sock" ] && [ ! -d "$(dirname "$sock")" ]; then
             ledger mark "$file" "$id" released gone
@@ -526,10 +558,17 @@ reclaim_tmux() {
             ledger mark "$file" "$id" unknown "socket $sock is not owned by $(id -un)"
             return 1
         fi
-        if remove_run_socket_dir "$(dirname "$sock")" "$run_dir"; then
-            ledger mark "$file" "$id" released stopped
-            return 0
-        fi
+        remove_run_socket_dir "$(dirname "$sock")" "$run_dir"
+        case $? in
+            0)
+                ledger mark "$file" "$id" released stopped
+                return 0
+                ;;
+            2)
+                reclaim_tmux_unanswered "$file" "$id" "$(dirname "$sock")"
+                return 1
+                ;;
+        esac
         product_log "tmux $id: socket directory of $sock does not point back to $run_dir: left alone"
         ledger mark "$file" "$id" unknown "socket directory of $sock does not point back to $run_dir"
         return 1
@@ -545,7 +584,12 @@ reclaim_tmux() {
         [ "$(cat "$dir/run-dir")" = "$run_dir" ] || continue
         product_log "tmux $id: found $dir by its run-dir pointer (planned only): stopping it"
         remove_run_socket_dir "$dir" "$run_dir"
+        if [ $? -eq 2 ]; then
+            reclaim_tmux_unanswered "$file" "$id" "$dir"
+            unanswered=1
+        fi
     done
+    [ "$unanswered" -eq 0 ] || return 1
     ledger mark "$file" "$id" released ""
     return 0
 }

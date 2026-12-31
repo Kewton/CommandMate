@@ -158,6 +158,10 @@ case "$mode" in
         echo "fake-tmux: $cmd failed" >&2
         exit 1
         ;;
+    fails-after)
+        run_real "$@"
+        exit 1
+        ;;
 esac
 run_real "$@"
 `;
@@ -424,6 +428,17 @@ describe.skipIf(!HAS_TOOLS)('run-server.sh / product/lib.sh: a tmux that does no
     },
     oracle: limitOracle,
     run: limitRow,
+  });
+
+  // Without this row the status could be thrown away unseen: a server that did not start fails the next call too.
+  it('a new-session that fails although its server started still ends `up`, as before the limit', async () => {
+    const env = envOf({ FAKE_MODE: 'fails-after', FAKE_CMD: 'new' });
+    const ran = await runScript(await upArgs(), env);
+    const sockDir = stateOf(runDir).sock_dir ?? '';
+    expect(
+      { exit: ran.exit, pipes: ran.pipes, dir: fs.existsSync(sockDir) ? 'kept' : 'gone', status: stateOf(runDir).status, lock: lockState() },
+      ran.stderr,
+    ).toStrictEqual({ exit: 1, pipes: 'closed', dir: 'gone', status: 'failed', lock: 'free' });
   });
 
   it.each(TERM_CALLS)('a TERM while `up` waits for %s keeps the socket directory', async (call) => {
