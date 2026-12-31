@@ -131,7 +131,8 @@ interface Scene {
 
 /** The box once two reads in a row agree (late parts have arrived). */
 async function settledBox(target: Locator): Promise<Box> {
-  let last = await boxOf(target);
+  // No read before the poll, so the two compared reads are an interval apart.
+  let last: Box | null = null;
   await expect
     .poll(async () => {
       const previous = JSON.stringify(last);
@@ -139,7 +140,7 @@ async function settledBox(target: Locator): Promise<Box> {
       return JSON.stringify(last) === previous;
     })
     .toBe(true);
-  return last;
+  return last!;
 }
 
 /** Raise the badge, then lower it, holding the header clear and the body still. */

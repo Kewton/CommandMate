@@ -178,7 +178,8 @@ function screenPosition(frame: Locator): Promise<string> {
 
 /** `screenPosition` once two reads in a row agree (late parts have arrived). */
 async function settledPosition(frame: Locator): Promise<string> {
-  let last = await screenPosition(frame);
+  // No read before the poll, so the two compared reads are an interval apart.
+  let last: string | null = null;
   await expect
     .poll(async () => {
       const previous = last;
@@ -186,7 +187,7 @@ async function settledPosition(frame: Locator): Promise<string> {
       return last === previous;
     })
     .toBe(true);
-  return last;
+  return last!;
 }
 
 test.describe('Issue #4942: the search bar in a narrow frame', () => {
@@ -209,6 +210,8 @@ test.describe('Issue #4942: the search bar in a narrow frame', () => {
       await openTerminalSearch(frame);
       const input = frame.locator('[role="search"] input');
       await input.fill('row 1');
+      // Counted after a debounce. Of rows 1-200: row 1, 10-19 and 100-199.
+      await expect(frame.locator('[role="search"] [role="status"]')).toHaveText('1/111');
       const report = await measureBar(frame, `terminal split ${i}`);
       expect(report.frameWidth, 'the split is narrow').toBeLessThan(UNSHRUNK_BAR_PX);
       expectWhole(report, `split ${i}`);
