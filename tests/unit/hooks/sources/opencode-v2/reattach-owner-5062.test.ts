@@ -226,9 +226,14 @@ function collaborators(options: { pane: Answer<Pane>; server?: Answer<boolean> }
   return { deps, asked };
 }
 
-/** The data of the sweep's completion record, or null when it was not written. */
+/**
+ * The data of the sweep's completion record, or null when it was not written at
+ * `info`: production logs from `info` up, and the counts are nowhere else.
+ */
 function completion(): Record<string, unknown> | null {
-  const records = h.logs.filter((entry) => entry.action === 'opencode-v2-reattach-complete');
+  const records = h.logs.filter(
+    (entry) => entry.level === 'info' && entry.action === 'opencode-v2-reattach-complete'
+  );
   return records.length === 1 ? (records[0].data ?? {}) : null;
 }
 
@@ -626,6 +631,22 @@ describe('row 11: the default wiring, down to the tmux process (Issue #5062)', (
     expect(snapshot()).toEqual(before);
   }, 30_000);
 
+  it('asks for, and joins, an instance other than the primary by its own name', async () => {
+    const second: AgentInstanceRef = { ...target, instanceId: 'opencode-v2-2' };
+    rememberOpencodeV2Port(second, PORT, pathOf(second.worktreeId), 1);
+    resetOpencodeV2PortAssignments();
+    writeMarked(second, ownedBy(NS_X));
+    const name = `mcbd-${NS_X}-opencode-v2-${second.worktreeId}-2`;
+    fakeTmux.addSession(name, pathOf(second.worktreeId));
+    stubFetch(healthyServer);
+
+    const report = await reattachOpencodeV2EventStreams();
+
+    expect(report).toEqual({ known: 1, candidates: 1, reattached: 1, swept: 0 });
+    expect(sessionsAskedFor()).toEqual([name]);
+    expect(isOpencodeV2Subscribed(second)).toBe(true);
+  }, 30_000);
+
   it('row 16: keeps an instance whose server still accepts its password', async () => {
     const before = place();
     stubFetch(healthyServer);
@@ -682,6 +703,35 @@ describe('row 12: resumeOpencodeV2EventStream asks whose file it is (Issue #5062
     place(afterPassword);
     expect(await resumeOpencodeV2EventStream(target, pathOf(target.worktreeId))).toBe(true);
     expect(requests).toContain(`${PORT}/openapi.json`);
+    expect(isOpencodeV2Subscribed(target)).toBe(true);
+  });
+});
+
+describe('row 12: … but only before it is joined (Issue #5062)', () => {
+  /** Until the subscription has made the requests it opens with. */
+  async function requestsSettled(): Promise<void> {
+    await vi.waitFor(() => expect(requests).toContain(`${PORT}/api/event`));
+    for (let seen = -1; seen !== requests.length; ) {
+      seen = requests.length;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  it('answers true for a stream that is open, whoever wrote the file since, and asks nobody', async () => {
+    const target = slot('wt-5062-joined');
+    const path = pathOf(target.worktreeId);
+    rememberOpencodeV2Port(target, PORT, path, 1);
+    resetOpencodeV2PortAssignments();
+    writeMarked(target, ownedBy(NS_X));
+    stubFetch(healthyServer);
+    expect(await resumeOpencodeV2EventStream(target, path)).toBe(true);
+    await requestsSettled();
+    writeMarked(target, ownedBy(NS_Y));
+    const before = [...requests];
+
+    expect(await resumeOpencodeV2EventStream(target, path)).toBe(true);
+
+    expect(requests).toEqual(before);
     expect(isOpencodeV2Subscribed(target)).toBe(true);
   });
 });
