@@ -28,7 +28,7 @@
  *
  * @vitest-environment node
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -92,9 +92,9 @@ for pid in $FAKE_PS_PID; do
       looks=0
       while :; do
         case "$('${REAL_PS}' -o stat= -p "$pid")" in '' | Z*) break ;; esac
-        # #4958: bounded, since bash() takes a new child for progress. HIDE is not made: the row stays red.
+        # #4958: bounded, since bash() takes a new child for progress. No HIDE, and one more line of reads: the row is red.
         looks=$((looks + 1))
-        if [ "$looks" -ge 200 ]; then echo "ps: KILL did not end pid $pid in $looks looks" >&2; exit 1; fi
+        if [ "$looks" -ge 200 ]; then echo "ps: KILL did not end pid $pid in $looks looks" >>"$FAKE_PS_LOG"; exit 1; fi
         sleep 0.05
       done
       [ -z "\${HIDE:-}" ] || : >"$HIDE"
@@ -126,6 +126,8 @@ let product = '';
 let seq = 0;
 const open = new Set<() => Promise<void>>();
 const inFlight = new Set<Promise<unknown>>();
+/** The children of bash() that have not closed. */
+const shells = new Set<ChildProcess>();
 
 beforeAll(() => {
   // Physical: the guard resolves its base, and the paths are compared as text.
@@ -140,6 +142,12 @@ beforeAll(() => {
 });
 
 afterAll(async () => {
+  // #4958: one that never stops moving has no limit of its own. The pipes too: a grandchild may keep them open.
+  for (const child of shells) {
+    child.kill('SIGKILL');
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }
   await Promise.allSettled([...inFlight]);
   await Promise.all([...open].map((close) => close()));
   removeTempDir(root);
@@ -247,6 +255,8 @@ function envOf(extra: Record<string, string>): NodeJS.ProcessEnv {
 async function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
   const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
   const run = followChild(`bash ${args[0]}`, child);
+  shells.add(child);
+  const started = performance.now();
   let stdout = '';
   child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
   let failed: Error | undefined;
@@ -254,6 +264,7 @@ async function bash(args: string[], extra: Record<string, string>): Promise<Ran>
   child.once('error', (error) => (failed = error));
   const close = new Promise<void>((resolve) =>
     child.once('close', (code) => {
+      shells.delete(child);
       status = code;
       resolve();
     })
@@ -262,8 +273,10 @@ async function bash(args: string[], extra: Record<string, string>): Promise<Ran>
     await waitForProgress({
       what: `bash ${args[0]} to finish`,
       reached: () => failed !== undefined || status !== undefined,
-      marks: () => ({ stdout, stderr: run.stderr(), children: descendantsMark(run) }),
-      // A look a second, since each one runs pgrep; the end of the run wakes it at once.
+      // pgrep blocks every other run while it walks: not for a run that ends within a few seconds. A run that stops at
+      // once therefore moves once more, and is red some 5 s later than the others.
+      marks: () => ({ stdout, stderr: run.stderr(), children: performance.now() - started < 5_000 ? '' : descendantsMark(run) }),
+      // A look a second; the end of the run wakes it at once.
       sleep: () => Promise.race([new Promise<void>((resolve) => setTimeout(resolve, 1_000)), close]),
     });
   } catch (error) {
