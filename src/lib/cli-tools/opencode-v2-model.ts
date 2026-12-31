@@ -23,7 +23,11 @@
 
 import { randomBytes } from 'crypto';
 import { renameSync, writeFileSync } from 'fs';
-import { opencodeV2AuthorizationHeader, opencodeV2BaseUrl } from '@/lib/hooks/sources/opencode-v2/client';
+import {
+  opencodeV2AuthorizationHeader,
+  opencodeV2BaseUrl,
+  opencodeV2LocationQuery,
+} from '@/lib/hooks/sources/opencode-v2/client';
 import {
   OPENCODE_V2_MODEL_LIST_MAX_MS,
   OPENCODE_V2_MODEL_LIST_POLL_MS,
@@ -174,7 +178,7 @@ export async function waitForOpencodeV2ModelListed(
 ): Promise<boolean> {
   const deadline = since + OPENCODE_V2_MODEL_LIST_MAX_MS;
   for (;;) {
-    const body = await okJson(await call(server, `/api/model?directory=${encodeURIComponent(server.directory)}`));
+    const body = await okJson(await call(server, `/api/model?${opencodeV2LocationQuery(server.directory)}`));
     if (listsModel(body, want)) return true;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, OPENCODE_V2_MODEL_LIST_POLL_MS));

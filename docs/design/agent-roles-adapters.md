@@ -566,7 +566,7 @@ Welcome to the Antigravity CLI. You are currently not signed in.
 | Codex | 起動失敗は exit。未知のプロファイルは検出できないので起動前の検査だけ | exit のみ |
 | Command Code | mod の factory が受領ファイルを書く | 未実測。hook の例外は無言なので factory で書く |
 | OpenCode V1 | サーバーの `GET /config` の `instructions` が生成物のパスを含む | 実測（#4115、確定モデル） |
-| OpenCode V2 | `GET /api/config?directory=…` は 1 つの統合オブジェクトではなく設定元の配列（`[{type,path,info},…]`）を返し、env の分が最後に来る。その `info.agents.<実効 agent>.system` のハッシュを**生成物 fingerprint** と比べ、本文はログに出さない。`/api/agent` には本文が含まれない | 実測（#4115、バイト一致を確認。serve のみ） |
+| OpenCode V2 | `GET /api/config?location[directory]=…` は 1 つの統合オブジェクトではなく設定元の配列（`[{type,path,info},…]`）を返し、env の分が最後に来る。その `info.agents.<実効 agent>.system` のハッシュを**生成物 fingerprint** と比べ、本文はログに出さない。`/api/agent` には本文が含まれない | 実測（#4115、バイト一致を確認。serve のみ）。ただし #4115 の測りは `?directory=`（無視され、既定の作業木の答え）で行った。`location[directory]` で作業木が切り替わる事は 2.4.4 で実測（#4754） |
 | Copilot | 画面の `✗ Custom agent` / `✗ Failed to select agent` が無いこと（否定の証拠）。`-p` は exit 1 | 実測 |
 | Antigravity | 未確認 | 未確認 |
 
