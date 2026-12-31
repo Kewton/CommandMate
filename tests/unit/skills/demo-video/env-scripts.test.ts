@@ -9,7 +9,7 @@
  *
  * @vitest-environment node
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -21,7 +21,7 @@ import { CLI_TOOL_IDS } from '@/lib/cli-tools/types';
 import { claudeProjectSlug } from '@/lib/hooks/sources/claude/transcript';
 import { findCodexRolloutPath } from '@/lib/hooks/sources/codex/history';
 import { parseCodexRollout } from '@/lib/hooks/sources/codex/transcript';
-import { stopDemoServer, type StopOps } from './demo-server-stop';
+import { stopDemoServer, waitPortFree, type StopOps } from './demo-server-stop';
 import { sweepStaleScratchDirs } from './stale-scratch';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -518,7 +518,7 @@ describe('env-up boots an isolated instance', () => {
     expect(fs.existsSync(STATE_FILE)).toBe(false);
     // The stub bound TEST_PORT+1; if boot cleanup had not run it would still be
     // listening there.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await waitPortFree({ port: TEST_PORT + 1 }, stopOps);
     await expect(portListening(TEST_PORT + 1)).resolves.toBe(false);
   }, 60_000);
 
@@ -550,6 +550,60 @@ describe('env-down stops exactly what env-up started', () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('refusing to kill it');
     expect(alive(Number(state.CM_DEMO_PID))).toBe(true);
+  }, 60_000);
+
+  // Issue #4925: the real shape the cleanup has to wait out — the server is gone, a child of it still holds the port.
+  it('stops only once the port is free, even when its holder outlives the killed pid', async () => {
+    const release = path.join(SCRATCH_HOME, 'release-port');
+    fs.rmSync(release, { force: true });
+    // Holds the port until `release` appears; gives up on its own after 60 s.
+    const holder = `const fs = require('fs');
+      require('net').createServer().listen(${TEST_PORT}, '127.0.0.1', () => process.stdout.write('listening'));
+      setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 20);
+      setTimeout(() => process.exit(1), 60000);`;
+    const parent = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit' });
+         setInterval(() => {}, 1 << 30);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    const parentGone = new Promise((resolve) => parent.once('exit', resolve));
+    try {
+      await new Promise((resolve) => parent.stdout!.once('data', resolve));
+
+      let asked = 0;
+      let stopped = false;
+      let heldTwice = () => {};
+      const askedTwice = new Promise<void>((resolve) => { heldTwice = resolve; });
+      const stopping = stopDemoServer(
+        { pid: parent.pid!, port: TEST_PORT },
+        {
+          ...stopOps,
+          listening: async (port) => {
+            const answer = await portListening(port);
+            if (answer && (asked += 1) === 2) heldTwice();
+            return answer;
+          },
+        },
+      ).then(() => { stopped = true; });
+      await Promise.race([askedTwice, stopping]);
+      await parentGone;
+      expect(stopped).toBe(false);
+
+      fs.writeFileSync(release, '');
+      await stopping;
+      const up = run(ENV_UP, [], stubEnv());
+      expect(up.status, up.stderr).toBe(0);
+    } finally {
+      fs.writeFileSync(release, '');
+      parent.kill('SIGKILL');
+      await waitPortFree({ pid: parent.pid, port: TEST_PORT }, stopOps).catch(() => {
+        // the file's afterEach names a port that stays held
+      });
+    }
   }, 60_000);
 
   it('refuses a state file that records port 3000', () => {
