@@ -246,6 +246,9 @@ export function answeredNext(state: (typeof RECLAIMS)[number]): ReclaimOutcome {
 /** A new-session that never answers and made no server, no socket: the directory is all there is. */
 export const BARE_EXPECTED = { exit: 1, pipes: 'closed', dir: 'kept', tmux: 'gone', status: 'failed', lock: 'free', told: 1, keptLines: 1 } as const;
 
+/** L3 where L8 has nowhere to write: the process that left the client still keeps the directory. */
+export const UNWRITABLE_EXPECTED = { exit: 1, dir: 'kept', tmux: 'gone' } as const;
+
 /** How `up` ended before the later process: the limit passed (no socket), or a TERM during a call (L3). */
 export const LEFT_BY = ['the limit', ...['new-session', 'display-message'].map((call) => `a TERM during ${call}`)] as const;
 

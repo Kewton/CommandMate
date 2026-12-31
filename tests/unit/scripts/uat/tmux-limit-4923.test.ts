@@ -50,6 +50,7 @@ import {
   TERM_EXPECTED,
   TMUXES,
   unansweredTwice,
+  UNWRITABLE_EXPECTED,
   WRITTEN,
   WRITTEN_EXPECTED,
   type DbOutcome,
@@ -156,9 +157,11 @@ run_real() {
     return $rc
 }
 case "$mode" in
-    hang | hang-bare)
-        # hang-bare: a new-session that makes no server and no socket.
-        if [ "$mode" = hang ] && [ "$cmd" = new-session ]; then run_real "$@" </dev/null >/dev/null 2>&1; fi
+    hang | hang-bare | hang-unwritable)
+        # hang-bare: a new-session that makes no server and no socket. hang-unwritable: nothing can be written where the
+        # script writes down a client it left.
+        if [ "$mode" != hang-bare ] && [ "$cmd" = new-session ]; then run_real "$@" </dev/null >/dev/null 2>&1; fi
+        if [ "$mode" = hang-unwritable ]; then mkdir "\${sock%/*}/tmux.unfinished"; fi
         echo $$ >>'${hungFile}'
         exec -a "stand-in-tmux -S $sock $cmd" /bin/sleep 60
         ;;
@@ -553,6 +556,12 @@ describe.skipIf(!HAS_TOOLS)('after a tmux that did not answer (#4923)', () => {
       },
       ran.stderr,
     ).toStrictEqual(BARE_EXPECTED);
+  });
+
+  it('a client that cannot be written down still keeps the directory of the `up` that left it', async () => {
+    const ran = await runScript(await upArgs(), rowEnv('hang', 'new', '', { FAKE_MODE: 'hang-unwritable' }));
+    const sockDir = stateOf(runDir).sock_dir ?? '';
+    expect({ exit: ran.exit, dir: fs.existsSync(sockDir) ? 'kept' : 'gone', tmux: answers(sockDir) }, ran.stderr).toStrictEqual(UNWRITABLE_EXPECTED);
   });
 
   describe.each(LEFT_BY)('after an `up` ended by %s', (by) => {
