@@ -64,6 +64,16 @@ export function opencodeV2AuthorizationHeader(password: string): string {
   return `Basic ${Buffer.from(`${OPENCODE_V2_SERVER_USER}:${password}`).toString('base64')}`;
 }
 
+/**
+ * The query parameter naming the worktree, without the leading `?` (Issue #4754).
+ * V2's GET routes take `location[directory]`. V1's `directory` was measured to
+ * be ignored on `/api/config`, which then answers for the server's default
+ * worktree; `/api/model` was sent the same form.
+ */
+export function opencodeV2LocationQuery(directory: string): string {
+  return `${encodeURIComponent('location[directory]')}=${encodeURIComponent(directory)}`;
+}
+
 /** What {@link probeOpencodeV2Server} learned. */
 export type OpencodeV2ProbeOutcome =
   | { kind: 'healthy' }
@@ -106,7 +116,7 @@ export async function probeOpencodeV2Server(
 export async function fetchOpencodeV2Config(port: number, password: string, directory: string): Promise<unknown> {
   try {
     const response = await fetch(
-      `${opencodeV2BaseUrl(port)}/api/config?directory=${encodeURIComponent(directory)}`,
+      `${opencodeV2BaseUrl(port)}/api/config?${opencodeV2LocationQuery(directory)}`,
       {
         headers: { Authorization: opencodeV2AuthorizationHeader(password) },
         redirect: 'error',
