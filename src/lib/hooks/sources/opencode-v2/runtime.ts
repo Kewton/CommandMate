@@ -28,7 +28,9 @@ import {
   recoverOpencodeV2Port,
 } from './ports';
 import {
+  opencodeV2KeyOf,
   readOpencodeV2Password,
+  readOpencodeV2PasswordOwnership,
   removeOpencodeV2Password,
   writeOpencodeV2Password,
 } from './secrets';
@@ -136,6 +138,11 @@ export async function attachOpencodeV2EventStream(target: AgentInstanceRef): Pro
  * Re-subscribe to a server that outlived a CommandMate restart, from the
  * persisted port and the password file on disk.
  *
+ * Not to another CommandMate's (Issue #5062). Asked here and not only in the
+ * startup sweep, because the lazy resume of a pane on screen and a repeated
+ * start come through here as well. A file that does not say whose it is passes:
+ * every pane that was running when CommandMate was updated has one.
+ *
  * @returns Whether a subscription is open afterwards
  */
 export async function resumeOpencodeV2EventStream(
@@ -144,6 +151,7 @@ export async function resumeOpencodeV2EventStream(
 ): Promise<boolean> {
   try {
     if (isOpencodeV2Subscribed(target)) return true;
+    if (readOpencodeV2PasswordOwnership(opencodeV2KeyOf(target)).owner === 'other') return false;
     const port = await recoverOpencodeV2Port(target, worktreePath, (candidate) =>
       isOpencodeV2ServerOurs(target, candidate)
     );

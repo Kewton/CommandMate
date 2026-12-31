@@ -95,7 +95,8 @@ describe('startup reattach + lazy resume (Issue #2934)', () => {
   it('opens one stream however many resumes race for the pane', async () => {
     const results = await Promise.all([
       reattachOpencodeV2EventStreams({
-        isPaneRunning: async () => true,
+        probePane: async () => 'present',
+        isServerOurs: async () => false,
         resolveWorktreePath: () => '/repos/wt',
         resume: resumeOpencodeV2EventStream,
       }),
