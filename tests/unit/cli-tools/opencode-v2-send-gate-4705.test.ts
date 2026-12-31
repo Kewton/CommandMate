@@ -14,8 +14,9 @@
  * (`tests/unit/guards/send-fence-process`), which draws the screens below by vitest's
  * fake clock. What is asserted is the keys that reached tmux. No opencode, no tmux.
  *
- * Red before the fix: the rows of the first `describe`. The others are green before
- * and after, and red when the fix refuses too much or drops the title rule.
+ * Red before the fix: the rows of the first `describe`, and the one that pins where a
+ * reply is refused by mistake. The others are green before and after, and red when the
+ * fix refuses too much or drops the title rule.
  *
  * @vitest-environment node
  */
@@ -105,7 +106,8 @@ function painted(rows: readonly string[], width: number, beside: Record<number, 
   });
   return all.join('\n');
 }
-const PAINTED_CODE = painted(['quit    esc', 'open    enter', 'find    ctrl+p'], 66);
+const CODE = ['quit    esc', 'open    enter', 'find    ctrl+p'] as const;
+const PAINTED_CODE = painted(CODE, 66);
 const PAINTED_DIFF = painted(['3 - quit    q', '3 + quit    esc', '4 + open    enter'], 66);
 /** Eight painted rows with a title-shaped one on the sixth: a dialog's is on its first three. */
 const PAINTED_LOW = painted(['', 'a', 'b', 'c', 'd', 'Close dialog            esc', 'e', ''], 40, { 5: '  beside' });
@@ -234,6 +236,7 @@ describe('Issue #4705: panes with no dialog are typed into as before', () => {
     ['a finished turn', IDLE_80],
     ['a running turn', RUNNING_80],
     ['a reply with painted code, `quit    esc` on its first row', PAINTED_CODE],
+    ['the same code painted 28 columns wide, 17 more than `quit    esc`', painted(CODE, 28)],
     ['a reply with a painted diff, `quit    esc` on its second row', PAINTED_DIFF],
     ['a reply with a painted block, `Close dialog … esc` on its sixth row', PAINTED_LOW],
   ])('%s', async (_name, frame) => {
@@ -242,5 +245,14 @@ describe('Issue #4705: panes with no dialog are typed into as before', () => {
 
   it('a freshly launched pane whose model row stays the same', async () => {
     expect(await send(() => IDLE_80, true)).toEqual(TYPED);
+  });
+});
+
+describe('Issue #4705: where a reply is taken for a dialog', () => {
+  // Not a dialog, and refused all the same: 16 columns more than `quit    esc` is as wide
+  // as a dialog's box may be. The row pins that edge of a known limit; it does not say the
+  // refusal is right.
+  it('the same code painted 27 columns wide, 16 more than `quit    esc`', async () => {
+    expect(await send(() => painted(CODE, 27))).toEqual(refused('quit'));
   });
 });

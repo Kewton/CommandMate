@@ -293,8 +293,10 @@ const WIDE_CHARACTER_PAD = '\u{e000}';
 const DIALOG_TITLE_MAX_SLACK_COLUMNS = 16;
 
 /**
- * The title of the dialog open on the pane, or null (Issue #4705): what every read
- * before the first key asks.
+ * The title of the dialog open on the pane, or null (Issue #4705). Three reads ask it:
+ * `waitForComposer`, `settleFreshModelRow` and `modelRowReadiness`. Two reads before the
+ * first key do not: the one under the input lock on a pane with no launch mark, and
+ * `confirmModelBeforeKeys`.
  *
  * The title row first ({@link findOpencodeV2DialogTitle}). It misses a dialog whose
  * title row still shows the conversation on its left — a real 2.6.7 pane
@@ -307,10 +309,17 @@ const DIALOG_TITLE_MAX_SLACK_COLUMNS = 16;
  * therefore followed by one pad for that read only, and the pads are taken out of the
  * title again.
  *
- * Known limits: a capture with no colours, and a theme that paints no box, leave the
- * title row alone to go by; at 80 columns a title of 48 or more is still missed. The other way,
- * a painted block in a reply no wider than its first rows' `<text>  esc` plus the slack
- * is taken for a dialog, and the send refused.
+ * Known limits. A dialog the title row does not show is still missed when:
+ *  - the capture has no colours, or the theme paints no box;
+ *  - its title is 48 columns or more (at 80 columns);
+ *  - an emoji sequence (a character + FE0F, a keycap, a skin tone, a ZWJ sequence) is
+ *    left of the title: its columns are counted wrong, and the box's edges move;
+ *  - a painted block in the reply has more rows than the dialog and a row ending in `esc`
+ *    among its first three: that block is read in the dialog's place;
+ *  - the column just left of the box holds `│`, `┃` or `╹`.
+ * The other way, a painted block in a reply, of any width, is taken for a dialog and the
+ * send refused when one of its first three rows is `<text>  esc` and the block is wider
+ * than that text by no more than the slack.
  *
  * @param frame - The capture with its ANSI intact (`capture-pane -e`)
  */

@@ -158,6 +158,9 @@ const EXITED: LivenessReading = { alive: false };
 
 /** The 40-column footer with a branch whose name ends in `#`. */
 const FOOTER_ENDS_IN_HASH = ' /…/xxxxxxxxxxxxx/tmp/probe/repo:fix#';
+/** The same with the path's other two beginnings: under the home directory, and cut at its front. */
+const HOME_FOOTER_ENDS_IN_HASH = ' ~/…/tmp/probe/repo:fix#';
+const CUT_FOOTER_ENDS_IN_HASH = ' …/tmp/probe/repo:fix#';
 const SHELL_ROW = 'user@mac repo % ';
 /** What a shell can leave on the footer's own row. */
 const SHELL_ON_FOOTER = ['~/repo % ', 'bash-3.2$ ', '# '] as const;
@@ -172,6 +175,16 @@ export const LIVENESS_SCREENS: Record<string, Entry<LivenessReading>> = {
     raw: () => withFooter('idle-after-turn-w40', FOOTER_ENDS_IN_HASH),
     expected: ALIVE,
     alike: 'the claim of the row: the name of the branch does not decide whether the TUI is there',
+  },
+  'idle-after-turn-w40, footer starts with ~ and ends in #': {
+    raw: () => withFooter('idle-after-turn-w40', HOME_FOOTER_ENDS_IN_HASH),
+    expected: ALIVE,
+    alike: 'the claim of the row: a path under the home directory is a footer too',
+  },
+  'idle-after-turn-w40, footer starts with …/ and ends in #': {
+    raw: () => withFooter('idle-after-turn-w40', CUT_FOOTER_ENDS_IN_HASH),
+    expected: ALIVE,
+    alike: 'the claim of the row: a path cut at its front is a footer too',
   },
   // Green before the fix; red when the fix reads too much.
   ...Object.fromEntries(
