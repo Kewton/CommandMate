@@ -531,28 +531,37 @@ describe.skipIf(!HAS_TOOLS)('supervisor.sh (Issue #3312)', () => {
     TEST_TIMEOUT
   );
 
-  it(
-    'kill -9 in cleanup: the next supervisor stops the server it left',
-    async () => {
+  // #4958: two supervisor runs, so one limit for each (the hook's and the case's), not one over both. Each wait inside
+  // still fails when the progress stops.
+  describe('a server left by a supervisor killed in cleanup', () => {
+    let oldRunId: string;
+    let server: number;
+
+    beforeEach(async () => {
       const sup = superviseInBackground({ CM_PRODUCT_STAGE_CMD: 'exit 0', CM_PRODUCT_TEST_PAUSE_AT: 'cleanup' });
       await waitFor(() => fs.existsSync(path.join(base, 'paused-cleanup')), 'the supervisor to reach cleanup', sup);
       process.kill(sup.pid!, 'SIGKILL');
       await waitFor(() => reaped(sup.pid!), 'the supervisor to die');
       const [left] = ledgers();
-      const oldRunId = left.runId;
-      const server = serverPid(left);
+      oldRunId = left.runId;
+      server = serverPid(left);
       expect(alive(server)).toBe(true);
+    }, TEST_TIMEOUT);
 
-      const next = await supervise({ CM_PRODUCT_STAGE_CMD: 'exit 0' });
-      expect(next.status, next.stderr).toBe(0);
-      expect(alive(server)).toBe(false);
-      // By run id, not file-name order: runs started in the same second sort randomly (#3460).
-      expect(ledgers().find((ledger) => ledger.runId === oldRunId)!.status).toBe('reclaimed');
-      expect(published().stages.find((stage) => stage.id === 'run')).toMatchObject({ status: 'pass' });
-      expect(pidsUnderRoot()).toEqual([]);
-    },
-    TEST_TIMEOUT
-  );
+    it(
+      'kill -9 in cleanup: the next supervisor stops the server it left',
+      async () => {
+        const next = await supervise({ CM_PRODUCT_STAGE_CMD: 'exit 0' });
+        expect(next.status, next.stderr).toBe(0);
+        expect(alive(server)).toBe(false);
+        // By run id, not file-name order: runs started in the same second sort randomly (#3460).
+        expect(ledgers().find((ledger) => ledger.runId === oldRunId)!.status).toBe('reclaimed');
+        expect(published().stages.find((stage) => stage.id === 'run')).toMatchObject({ status: 'pass' });
+        expect(pidsUnderRoot()).toEqual([]);
+      },
+      TEST_TIMEOUT
+    );
+  });
 
   it(
     'a ledger written only as far as `planned`: the server is found by its CM_DB_PATH and stopped',
@@ -770,17 +779,10 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
   const LIB = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
   const lockDir = () => path.join(base, 'supervisor.lock');
 
-  /** Sources lib.sh with PRODUCT_BASE set, then runs `body`. */
-  function lib(body: string) {
-    fs.mkdirSync(base, { recursive: true });
-    return spawnSync('bash', ['-c', `PRODUCT_BASE='${base}'\n. '${LIB}'\n${body}`], {
-      env: env(),
-      encoding: 'utf8',
-      timeout: 60_000,
-    });
-  }
-
-  /** `lib` waited for by its progress (#4949): one acquisition starts hundreds of processes. */
+  /**
+   * Sources lib.sh with PRODUCT_BASE set, then runs `body`. Waited for by its progress (#4949, #4958): one acquisition
+   * starts hundreds of processes.
+   */
   function libRun(body: string): Promise<ProgressRunResult> {
     fs.mkdirSync(base, { recursive: true });
     return runWithProgress('bash', ['-c', `PRODUCT_BASE='${base}'\n. '${LIB}'\n${body}`], {
@@ -810,7 +812,7 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
   it('a lock whose owner is dead is taken over; one whose owner is alive is not', async () => {
     fs.mkdirSync(lockDir(), { recursive: true });
     fs.writeFileSync(path.join(lockDir(), 'owner'), 'pid=999999\nlstart=x\nlabel=old\ntoken=t\n');
-    expect(lib('product_lock_acquire test && echo HELD').stdout).toContain('HELD');
+    expect((await libRun('product_lock_acquire test && echo HELD')).stdout).toContain('HELD');
 
     fs.rmSync(lockDir(), { recursive: true, force: true });
     fs.mkdirSync(lockDir());
