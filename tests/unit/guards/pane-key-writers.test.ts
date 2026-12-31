@@ -401,6 +401,15 @@ export const STAGE_2_LEDGER: readonly LedgerRow[] = [
     evidence: NON_PARTICIPANTS_EVIDENCE,
   },
   {
+    file: 'src/lib/cli-tools/opencode-v2.ts',
+    site: 'OpenCodeV2Tool.interrupt',
+    callee: 'sendSpecialKey',
+    kind: 'decided-outside',
+    count: 2,
+    reason: 'opencode-v2’s interrupt keys when the server did not settle it: the same interrupt decision as every tool’s (#3952).',
+    evidence: 'tests/unit/cli-tools/opencode-v2-interrupt-4704.test.ts',
+  },
+  {
     file: 'src/lib/cli-tools/direct-input.ts',
     site: 'sendDirectInput',
     callee: 'sendDirectInputAndInvalidate',
@@ -447,8 +456,12 @@ export const STAGE_2_LEDGER: readonly LedgerRow[] = [
 /** The tmux writers {@link STAGE_2_LEDGER} is reconciled against: every one but `sendKeys`. */
 const STAGE_2_WRITERS: readonly string[] = KEY_WRITERS.filter((w) => !SEND_KEYS_WRITERS.includes(w));
 
-/** {@link UNMEDIATED_BASELINE} of {@link STAGE_2_LEDGER}. May only go DOWN. */
-export const STAGE_2_UNMEDIATED_BASELINE = 16;
+/**
+ * {@link UNMEDIATED_BASELINE} of {@link STAGE_2_LEDGER}. May only go DOWN.
+ * 16 -> 17, the one exception: #4704 gave OpenCode V2 the two-Escape interrupt v1 has
+ * (one stops nothing there), and an interrupt stays outside the lock by #3952's decision.
+ */
+export const STAGE_2_UNMEDIATED_BASELINE = 17;
 
 interface CallerRow {
   file: string;
