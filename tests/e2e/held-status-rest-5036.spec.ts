@@ -7,14 +7,16 @@
  * header. jsdom has no layout, so what is measured here is where each lands: on
  * nothing, whole, and inside the window.
  *
- * E1 to E4 are the rows of the table this change was built from. Negative control
- * for E1: a build whose `WorktreeDetailRefactored` does not pass
- * `screenUnreadable` to the sheet (or the commit before this change) has no line
- * in the sheet, and E1 is red there.
+ * E1 to E4 are the rows of the table this change was built from. S3 to S5 are
+ * the rows about where the line sits in the sheet: right above what answers, so
+ * that the sheet, which has no height limit (see pwa-update-toast-4103.spec.ts),
+ * can lose its top off the window and keep the line. E1 covers S3 for a choice.
  *
- * E2 holds the line inside the window for a long question. The sheet has no
- * max-height (see pwa-update-toast-4103.spec.ts), so a question taller than the
- * window puts the sheet's top, and the line with it, above the window.
+ * Negative control for S4: the sheet as it was with the line under the drag
+ * handle (`git show ba0425eb6:src/components/mobile/MobilePromptSheet.tsx` over
+ * a throwaway copy) is red on the long question.
+ * Negative control for E1: a build whose `WorktreeDetailRefactored` does not pass
+ * `screenUnreadable` to the sheet has no line there.
  */
 
 import { test, expect, type Locator, type Page, type Route } from '@playwright/test';
@@ -103,7 +105,7 @@ function measure(label: string, boxes: Record<string, unknown>): void {
 }
 
 // -----------------------------------------------------------------------------
-// E1, E2: the phone's question sheet
+// E1, S3, S4, S5: the phone's question sheet
 // -----------------------------------------------------------------------------
 
 interface Served {
@@ -114,7 +116,7 @@ async function openSheet(
   page: Page,
   width: number,
   height: number,
-  options: { number: number; label: string; description?: string; isDefault: boolean }[],
+  promptData: Record<string, unknown>,
 ): Promise<Served> {
   await seedOpencodeActiveInstance(page, E2E_OPENCODE_WORKTREE, 'claude');
   await mockOpencodeWorktreeApi(page, E2E_OPENCODE_WORKTREE, 'claude');
@@ -130,7 +132,7 @@ async function openSheet(
             cliToolId: 'claude',
             sessionStatus: 'waiting',
             isPromptWaiting: true,
-            promptData: { type: 'multiple_choice', question: QUESTION, options, status: 'pending' },
+            promptData,
             fullOutput: QUESTION,
             realtimeSnippet: QUESTION,
           }),
@@ -141,43 +143,86 @@ async function openSheet(
   return served;
 }
 
-const SHORT_OPTIONS = [
+const choice = (options: Record<string, unknown>[]) => ({
+  type: 'multiple_choice',
+  question: QUESTION,
+  options,
+  status: 'pending',
+});
+
+const SHORT_CHOICE = choice([
   { number: 1, label: 'Yes', isDefault: true },
   { number: 2, label: 'No', isDefault: false },
-];
+]);
 
-const LONG_OPTIONS = Array.from({ length: 8 }, (_, i) => ({
-  number: i + 1,
-  label: `Option ${i + 1}: rewrite the module and keep the public names`,
-  description: 'Changes the files under src, runs the tests and leaves the result uncommitted.',
-  isDefault: i === 0,
-}));
+const LONG_CHOICE = choice(
+  Array.from({ length: 8 }, (_, i) => ({
+    number: i + 1,
+    label: `Option ${i + 1}: rewrite the module and keep the public names`,
+    description: 'Changes the files under src, runs the tests and leaves the result uncommitted.',
+    isDefault: i === 0,
+  })),
+);
+
+const CHOICE_WITH_FIELD = choice([
+  { number: 1, label: 'Yes', isDefault: true },
+  { number: 2, label: 'Type something', isDefault: false, requiresTextInput: true },
+]);
+
+const YES_NO = { type: 'yes_no', question: QUESTION, options: ['yes', 'no'], status: 'pending' };
+
+const APPROVAL = {
+  type: 'unclassified',
+  status: 'pending',
+  question: 'An approval is waiting.',
+  options: [],
+  source: 'notification',
+  message: 'edit hello.txt',
+  toolName: 'edit',
+  decisionId: 'per_e2e5036',
+  decisionOptions: [
+    { number: 1, label: 'Allow once', reply: 'once' },
+    { number: 2, label: 'Allow always', reply: 'always' },
+    { number: 3, label: 'Reject', reply: 'reject' },
+  ],
+};
+
+/** The buttons that answer: the radios carry a role of their own. */
+const answerButtons = (sheet: Locator): Locator => sheet.locator('button:not([role])');
+
+/** The boxes of the answering buttons, once the sheet has stopped moving. */
+async function buttonBoxes(sheet: Locator): Promise<Box[]> {
+  await settledBox(sheet);
+  const boxes: Box[] = [];
+  for (const button of await answerButtons(sheet).all()) boxes.push(await settledBox(button));
+  expect(boxes.length).toBeGreaterThan(0);
+  return boxes;
+}
 
 test.describe('Issue #5036: the question sheet on a phone', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'phone layout measured in chromium');
   test.describe.configure({ timeout: 120_000 });
 
   for (const { width, height, label } of PHONE_VIEWPORTS) {
-    test(`E1: ${label}, the line is in the open sheet`, async ({ page }) => {
-      const served = await openSheet(page, width, height, SHORT_OPTIONS);
+    test(`E1, S3: ${label}, a choice: the line is in the open sheet and no button moves`, async ({ page }) => {
+      const served = await openSheet(page, width, height, SHORT_CHOICE);
       const sheet = page.getByTestId('mobile-prompt-sheet');
-      await settledBox(sheet);
+      const before = await buttonBoxes(sheet);
 
       served.unreadable = true;
       const notice = sheet.getByTestId(NOTICE);
       await expect(notice).toBeVisible({ timeout: 45_000 });
-      await settledBox(sheet);
+      expect(await buttonBoxes(sheet), 'with the line').toEqual(before);
       await expect(sheet.getByText(QUESTION)).toBeVisible();
       await expectWhole(notice, 'the line');
-      const send = sheet.getByRole('button', { name: /送信|Submit/ });
+      const send = answerButtons(sheet);
       const rows = sheet.locator('fieldset label');
       await expectAllApart(
         {
-          handle: sheet.getByTestId('drag-handle'),
-          line: notice,
           question: sheet.getByText(QUESTION),
           first: rows.nth(0),
           second: rows.nth(1),
+          line: notice,
           send,
         },
         label,
@@ -192,21 +237,71 @@ test.describe('Issue #5036: the question sheet on a phone', () => {
       served.unreadable = false;
       await expect(notice).toHaveCount(0, { timeout: 45_000 });
       await expect(sheet).toBeVisible();
+      expect(await buttonBoxes(sheet), 'after the line').toEqual(before);
     });
   }
 
-  test('E2: 360x640, a long question keeps the line inside the window', async ({ page }) => {
-    const served = await openSheet(page, 360, 640, LONG_OPTIONS);
+  for (const [name, promptData] of [['yes/no', YES_NO], ['an approval', APPROVAL]] as const) {
+    test(`S3: 360x640, ${name}: no button moves as the line comes and goes`, async ({ page }) => {
+      const served = await openSheet(page, 360, 640, promptData);
+      const sheet = page.getByTestId('mobile-prompt-sheet');
+      const before = await buttonBoxes(sheet);
+      const notice = sheet.getByTestId(NOTICE);
+
+      served.unreadable = true;
+      await expect(notice).toBeVisible({ timeout: 45_000 });
+      expect(await buttonBoxes(sheet), 'with the line').toEqual(before);
+      await expectWhole(notice, name);
+      await expectAllApart(
+        { line: notice, first: answerButtons(sheet).nth(0), second: answerButtons(sheet).nth(1) },
+        name,
+      );
+
+      served.unreadable = false;
+      await expect(notice).toHaveCount(0, { timeout: 45_000 });
+      expect(await buttonBoxes(sheet), 'after the line').toEqual(before);
+    });
+  }
+
+  for (const [name, promptData, taller] of [
+    ['8 options with descriptions', LONG_CHOICE, true],
+    ['a short question', SHORT_CHOICE, false],
+  ] as const) {
+    test(`S4: 360x640, ${name}: the whole line is in the window`, async ({ page }) => {
+      const served = await openSheet(page, 360, 640, promptData);
+      const sheet = page.getByTestId('mobile-prompt-sheet');
+      await settledBox(sheet);
+
+      served.unreadable = true;
+      const notice = sheet.getByTestId(NOTICE);
+      await expect(notice).toBeAttached({ timeout: 45_000 });
+      const sheetBox = await settledBox(sheet);
+      // The long one is the case only when the sheet's top is off the window.
+      expect(sheetBox.y < 0).toBe(taller);
+      await expectWhole(notice, name);
+      await expectPressable(answerButtons(sheet), `${name}: send`);
+      measure(`S4 ${name}`, { sheet: sheetBox, line: await boxOf(notice) });
+    });
+  }
+
+  test('S5: 360x640, a field: the line is on neither the field nor the button', async ({ page }) => {
+    const served = await openSheet(page, 360, 640, CHOICE_WITH_FIELD);
     const sheet = page.getByTestId('mobile-prompt-sheet');
     await settledBox(sheet);
+    await sheet.locator('fieldset label').nth(1).click();
+    const field = sheet.locator('input[type="text"]');
+    await field.fill('abc');
 
     served.unreadable = true;
     const notice = sheet.getByTestId(NOTICE);
-    await expect(notice).toBeAttached({ timeout: 45_000 });
+    await expect(notice).toBeVisible({ timeout: 45_000 });
     await settledBox(sheet);
-    const box = (await notice.boundingBox())!;
-    measure('E2 360x640', { sheet: await sheet.boundingBox(), line: box });
-    expect(box.y, 'the top of the line').toBeGreaterThanOrEqual(0);
+    await expectWhole(notice, 'the line');
+    await expectAllApart({ field, line: notice, send: answerButtons(sheet) }, 'the field');
+    const box = await boxOf(field);
+    expect(box.x >= 0 && box.y >= 0 && box.x + box.width <= 360 && box.y + box.height <= 640, 'the field').toBe(true);
+    await expect(field).toHaveValue('abc');
+    await expect(field).toBeFocused();
   });
 });
 

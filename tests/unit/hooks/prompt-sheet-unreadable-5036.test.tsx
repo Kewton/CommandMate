@@ -12,9 +12,14 @@
  * (terminal-unreadable-mark-5036), read here off the screen's own requests. Row 5
  * (a pushed screen) has no counterpart: this read takes no push.
  *
+ * The S-number is the row of the table for where the line sits in the sheet:
+ * right above what answers, so that a question taller than the window still has
+ * it in view. Where the boxes land is measured in held-status-rest-5036.spec.ts.
+ *
  * @vitest-environment jsdom
  */
 
+import { createHash } from 'node:crypto';
 import React from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
@@ -60,12 +65,17 @@ vi.mock('@/components/error/ErrorBoundary', () => ({
 vi.mock('@/components/worktree/MessageInput', () => ({ MessageInput: () => <div /> }));
 vi.mock('@/components/worktree/TerminalDisplay', () => ({ TerminalDisplay: () => <div role="log" /> }));
 
-import { MobilePromptSheet } from '@/components/mobile/MobilePromptSheet';
+import { MobilePromptSheet, type MobilePromptSheetProps } from '@/components/mobile/MobilePromptSheet';
 import { ToastProvider } from '@/components/common/Toast';
 import { WorktreeDetailRefactored } from '@/components/worktree/WorktreeDetailRefactored';
 import { SidebarProvider } from '@/contexts/SidebarContext';
 import { useTerminalPanePolling } from '@/hooks/useTerminalPanePolling';
 import { useWorktreeDetailController } from '@/hooks/useWorktreeDetailController';
+import {
+  buildStructuredPromptData,
+  STRUCTURED_DECISION_OPTIONS,
+  type StructuredPromptFacts,
+} from '@/lib/session/structured-prompt';
 import type { LivePromptData } from '@/types/models';
 import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
 
@@ -511,7 +521,7 @@ async function chooseAndSend(sheet: HTMLElement): Promise<Record<string, unknown
 }
 
 describe('the sheet on the phone (Issue #5036)', () => {
-  it('A7: the line is inside the sheet, under the handle and over the question, and goes on a 200', async () => {
+  it('A7: the line is inside the sheet, right above the button that answers, and goes on a 200', async () => {
     const sheet = await openSheet();
     expect(within(sheet).queryByTestId('terminal-unreadable-notice')).toBeNull();
 
@@ -519,10 +529,9 @@ describe('the sheet on the phone (Issue #5036)', () => {
 
     const notice = await within(sheet).findByTestId('terminal-unreadable-notice');
     expect(notice.textContent).toMatch(/^\d{2}:\d{2}:\d{2} に確認 · tmux が答えないため/);
-    const handle = within(sheet).getByTestId('drag-handle');
     const question = within(sheet).getByText(QUESTION);
-    expect(handle.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(notice.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(question.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.nextElementSibling).toBe(within(sheet).getByRole('button', { name: '送信' }));
 
     next = { status: 200, body: WAITING };
     await waitFor(() => expect(within(sheet).queryByTestId('terminal-unreadable-notice')).toBeNull(), {
@@ -566,6 +575,302 @@ describe('the sheet on the phone (Issue #5036)', () => {
     };
 
     expect(draw({ screenUnreadable: null })).toBe(draw({}));
+  });
+});
+
+// -----------------------------------------------------------------------------
+// S1, S2, S5, S6: where the line sits, form by form
+// -----------------------------------------------------------------------------
+
+const structured = (facts: Partial<StructuredPromptFacts>): LivePromptData =>
+  buildStructuredPromptData('wt-sheet', {
+    source: 'notification',
+    message: null,
+    ...facts,
+  } as StructuredPromptFacts) as LivePromptData;
+
+const agentQuestion = (custom?: true): LivePromptData =>
+  structured({
+    message: 'Favourite colour?',
+    askUserQuestion: {
+      question: 'Favourite colour?',
+      labels: ['Blue', 'Red'],
+      questionCount: 1,
+      ...(custom ? { custom } : {}),
+    },
+    decisionOptions: null,
+    decisionId: 'frm_5036',
+  });
+
+const choice = (options: object[], extra: object = {}): LivePromptData =>
+  ({ type: 'multiple_choice', question: QUESTION, status: 'pending', options, ...extra }) as LivePromptData;
+
+const click = (sheet: HTMLElement, role: 'radio' | 'checkbox', index: number): void => {
+  fireEvent.click(within(sheet).getAllByRole(role)[index]);
+};
+const type = (sheet: HTMLElement): void => {
+  fireEvent.change(sheet.querySelector('input[type="text"]')!, { target: { value: 'abc' } });
+};
+/** The buttons that answer: the radios and the checkboxes carry a role of their own. */
+const answerButtons = (sheet: HTMLElement): HTMLButtonElement[] => [
+  ...sheet.querySelectorAll<HTMLButtonElement>('button:not([role]):not([data-testid="prompt-stuck-hint-link"])'),
+];
+const submit = (sheet: HTMLElement): void => {
+  fireEvent.click(answerButtons(sheet).at(-1)!);
+};
+
+interface Form {
+  name: string;
+  data: LivePromptData;
+  field: boolean;
+  /** Makes the answer ready: a choice, a tick, a typed answer. */
+  prepare: (sheet: HTMLElement) => void;
+  /** Presses what answers, or null when nothing does. */
+  send: ((sheet: HTMLElement) => void) | null;
+  sent?: string;
+}
+
+const FORMS: Form[] = [
+  {
+    name: 'yes/no',
+    data: { type: 'yes_no', question: QUESTION, options: ['yes', 'no'], status: 'pending' } as LivePromptData,
+    field: false,
+    prepare: () => {},
+    send: (sheet) => fireEvent.click(answerButtons(sheet)[0]),
+    sent: 'yes',
+  },
+  {
+    name: 'a choice',
+    data: choice(PROMPT.options),
+    field: false,
+    prepare: (sheet) => click(sheet, 'radio', 1),
+    send: submit,
+    sent: '2',
+  },
+  {
+    name: 'a choice with a field',
+    data: choice([
+      { number: 1, label: 'Yes', isDefault: true },
+      { number: 2, label: 'Type something', isDefault: false, requiresTextInput: true },
+    ]),
+    field: true,
+    prepare: (sheet) => {
+      click(sheet, 'radio', 1);
+      type(sheet);
+    },
+    send: submit,
+    sent: 'abc',
+  },
+  {
+    name: 'checkboxes',
+    data: choice(PROMPT.options, { multiSelect: true }),
+    field: false,
+    prepare: (sheet) => click(sheet, 'checkbox', 0),
+    send: submit,
+    sent: '1',
+  },
+  {
+    name: 'checkboxes with a field',
+    data: choice(
+      [
+        { number: 1, label: 'calc.js', isDefault: false },
+        { number: 2, label: 'Type something...', isDefault: false, requiresTextInput: true },
+      ],
+      { multiSelect: true },
+    ),
+    field: true,
+    prepare: (sheet) => {
+      click(sheet, 'checkbox', 1);
+      type(sheet);
+    },
+    send: submit,
+    sent: 'abc',
+  },
+  {
+    name: 'approval verdicts',
+    data: structured({
+      message: 'edit hello.txt',
+      toolName: 'edit',
+      decisionOptions: STRUCTURED_DECISION_OPTIONS,
+      decisionId: 'per_5036',
+    }),
+    field: false,
+    prepare: () => {},
+    send: (sheet) => fireEvent.click(answerButtons(sheet)[1]),
+    sent: '2',
+  },
+  {
+    name: 'the agent’s question',
+    data: agentQuestion(),
+    field: false,
+    prepare: (sheet) => click(sheet, 'radio', 1),
+    send: submit,
+    sent: '2',
+  },
+  {
+    name: 'the agent’s question with a field',
+    data: agentQuestion(true),
+    field: true,
+    prepare: type,
+    send: submit,
+    sent: 'abc',
+  },
+  {
+    name: 'no button at all',
+    data: structured({ message: 'something', decisionOptions: STRUCTURED_DECISION_OPTIONS }),
+    field: false,
+    prepare: () => {},
+    send: null,
+  },
+];
+
+const MARK = { lastReadAt: START };
+
+function draw(data: LivePromptData, extra: Partial<MobilePromptSheetProps> = {}) {
+  const onRespond = vi.fn<(answer: string) => Promise<void>>(async () => {});
+  const element = (mark?: MobilePromptSheetProps['screenUnreadable']) => (
+    <MobilePromptSheet
+      promptData={data}
+      visible
+      answering={false}
+      onRespond={onRespond}
+      {...extra}
+      {...(mark === undefined ? {} : { screenUnreadable: mark })}
+    />
+  );
+  const view = render(element());
+  return {
+    onRespond,
+    sheet: screen.getByTestId('mobile-prompt-sheet'),
+    html: () => view.container.innerHTML.replace(/:r[0-9a-z]+:/g, ':id:').replace(/_r_[0-9a-z]+_/g, ':id:'),
+    mark: (next: MobilePromptSheetProps['screenUnreadable']) => view.rerender(element(next)),
+  };
+}
+
+function expectInOrder(elements: Element[]): void {
+  elements.slice(1).forEach((element, i) => {
+    expect(elements[i].compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+}
+
+describe('S1: the line sits right above what answers (Issue #5036)', () => {
+  it.each(FORMS)('S1: $name: one line, after the question, the choices and the field', ({ data, field, prepare, send }) => {
+    const view = draw(data);
+    prepare(view.sheet);
+
+    view.mark(MARK);
+
+    const notices = screen.getAllByTestId('terminal-unreadable-notice');
+    expect(notices).toHaveLength(1);
+    const [notice] = notices;
+    expect(view.sheet.contains(notice)).toBe(true);
+    const buttons = answerButtons(view.sheet);
+    const fields = [...view.sheet.querySelectorAll('input[type="text"]')];
+    expect(fields).toHaveLength(field ? 1 : 0);
+    expectInOrder([
+      view.sheet.querySelector('p.leading-relaxed')!,
+      // The agent's own message, over what it offers.
+      ...view.sheet.querySelectorAll('pre'),
+      ...within(view.sheet).queryAllByRole('radio'),
+      ...within(view.sheet).queryAllByRole('checkbox'),
+      ...fields,
+      notice,
+      ...buttons,
+    ]);
+    if (send === null) {
+      expect(buttons).toHaveLength(0);
+      expect(view.sheet.lastElementChild!.lastElementChild!.contains(notice)).toBe(true);
+    } else {
+      // Nothing comes between the line and the button, or the row or list of buttons.
+      const next = notice.nextElementSibling!;
+      expect(next === buttons[0] || next.contains(buttons[0])).toBe(true);
+    }
+  });
+
+  it('S1: no button to answer with, under the direct-input line: the line still ends the content', () => {
+    const view = draw(FORMS.at(-1)!.data, { answerable: false, onSwitchToDirectInput: () => {} });
+
+    view.mark(MARK);
+
+    const [notice] = screen.getAllByTestId('terminal-unreadable-notice');
+    expectInOrder([within(view.sheet).getByTestId('prompt-unanswerable-hint'), notice]);
+    expect(view.sheet.lastElementChild!.lastElementChild!.contains(notice)).toBe(true);
+  });
+});
+
+/** sha256 of each form's markup as the sheet of 140fdf81f drew it, which had no such line. */
+const BEFORE: Record<string, string> = {
+  'yes/no': '29bece9879995a964a9120f280c3588760bfbef66688b848373a0eb267fdf552',
+  'a choice': '06efc24872aad0737e24b2ed18dd14bc8f2f57c65a97b86ea8374952362ba9c1',
+  'a choice with a field': 'cca9465097adbf9864bdf8b93aa90c608fd576c72ce3d9cd29e10862cba0c866',
+  'checkboxes': '59339dd7363ebfcb24634aed8fa606ceea413f7dc8132572e213d039390eaa24',
+  'checkboxes with a field': '319d350589d6b5d819fdbd01ac587ff38ea95540b223fc69d3d854c4aa6790b6',
+  'approval verdicts': 'f6291274731cfb919cc754d6c15645fc5df5e7be474c64cd3cf0898a31952c36',
+  'the agent’s question': '948562013ade22d00d6cfa58e67cafc93308015acb570c2ae38af5e1b9fdbe21',
+  'the agent’s question with a field': '0bd48e9dbc8c5669df17af3503cfaec180b5301d4e238ab82274b31f8ce80df0',
+  'no button at all': '70788ddba9faa26cc6d3856ba6b30e8bc392fd85e928be5d6f691e05ede34b18',
+};
+
+describe('S2: with no mark the sheet is what it was (Issue #5036)', () => {
+  it.each(FORMS)('S2 (対照): $name', ({ name, data, prepare }) => {
+    const view = draw(data);
+    prepare(view.sheet);
+    const is = (): void => {
+      const html = view.html();
+      expect(createHash('sha256').update(html).digest('hex'), html).toBe(BEFORE[name]);
+    };
+
+    is();
+    view.mark(null);
+    is();
+    view.mark(MARK);
+    view.mark(null);
+    is();
+  });
+});
+
+describe('S5: what was typed stays (Issue #5036)', () => {
+  it.each(FORMS.filter((form) => form.field))('S5: $name: the text and the focus stay', ({ data, prepare }) => {
+    const view = draw(data);
+    prepare(view.sheet);
+    const field = view.sheet.querySelector<HTMLInputElement>('input[type="text"]')!;
+    act(() => field.focus());
+
+    for (const mark of [MARK, null]) {
+      view.mark(mark);
+      expect(view.sheet.querySelector('input[type="text"]')).toBe(field);
+      expect(field.value).toBe('abc');
+      expect(document.activeElement).toBe(field);
+    }
+  });
+});
+
+describe('S6: answering is what it was, form by form (Issue #5036)', () => {
+  it.each(FORMS)('S6 (対照): $name', async ({ data, prepare, send, sent }) => {
+    const answers: unknown[][] = [];
+    for (const marked of [false, true]) {
+      const view = draw(data);
+      prepare(view.sheet);
+      const state = () => ({
+        chosen: [...within(view.sheet).queryAllByRole('radio'), ...within(view.sheet).queryAllByRole('checkbox')].map(
+          (el) => el.getAttribute('aria-checked'),
+        ),
+        buttons: answerButtons(view.sheet).map((button) => ({ name: button.textContent, disabled: button.disabled })),
+      });
+      const before = state();
+      if (marked) view.mark(MARK);
+
+      expect(state()).toStrictEqual(before);
+      if (send) {
+        send(view.sheet);
+        await act(async () => {});
+      }
+      answers.push(view.onRespond.mock.calls);
+      cleanup();
+    }
+
+    expect(answers[0]).toStrictEqual(send ? [[sent]] : []);
+    expect(answers[1]).toStrictEqual(answers[0]);
   });
 });
 
