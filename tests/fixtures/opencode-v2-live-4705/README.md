@@ -19,3 +19,12 @@ same width). They hold no user name and no home path.
 
 `.ansi`, not `.txt`: the tests that walk every `.txt` under `opencode-v2*` do not read
 these. Read by `tests/unit/detection/tools/opencode-v2/version-frames-4705.test.ts`.
+
+## `p2-open.ansi` (2.6.7)
+
+Captured on 2026-12-30 from the real `opencode2` **2.6.7**, 80x200, with the same
+scripted model server, while #4704 was checked. A byte-for-byte copy, nothing replaced:
+it holds no user name and no path. The model picker (`Search models`) opened while a
+reply was being written; `┃  CASE` of the conversation is still drawn left of its title,
+so the title rule does not read it and the pane looked free to type into. Read by
+`tests/unit/cli-tools/opencode-v2-send-gate-4705.test.ts`.

@@ -262,6 +262,7 @@ const PINNED_ROWS: readonly (readonly [string, string | null, boolean, string | 
   ['opencode-v2-live-4705/idle-after-turn-w60.ansi', null, false, 'Build · Scripted Probe · low', false],
   ['opencode-v2-live-4705/idle-after-turn-w71.ansi', null, false, 'Build · Scripted Probe · low', false],
   ['opencode-v2-live-4705/idle-bigusage-w80.ansi', null, false, 'Build · Scripted Probe · low', false],
+  ['opencode-v2-live-4705/p2-open.ansi', null, true, 'Build · Scripted Probe · low', false],
   ['opencode-v2-live-4705/picker-models.ansi', 'Search models', true, 'Build · Scripted Probe · low', false],
   ['opencode-v2-live-4705/running-w40.ansi', null, false, 'Scripted · low', false],
   ['opencode-v2-live-4705/running-w43.ansi', null, false, 'Scripted · low', false],
