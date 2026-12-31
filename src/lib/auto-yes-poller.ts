@@ -561,8 +561,9 @@ function settleFailedTick(
     logger.info('poller:auto-yes-answer-abandoned', { worktreeId, cliToolId, instanceId, keysSent, delivery });
     return 'no_answer';
   }
-  // Issue #3952: the answer waited for a send holding the session's input and
-  // was then not typed — the prompt moved, or the wait ran out. Nothing is on
+  // Issue #3952: the answer was not typed — the prompt was no longer there or
+  // could not be read again right before the first key (Issue #5044), or the wait
+  // for a send holding the session's input ran out. Nothing is on
   // the pane and the poller did nothing wrong: the next tick reads the screen
   // afresh and decides again, without counting an error. By name, as the
   // transport's errors are read: test doubles of the sender need not export it.
@@ -921,7 +922,7 @@ export async function detectAndRespondToPrompt(
       promptData: promptDetection.promptData,
       // Issue #3706: asked after each wait inside the send.
       ...(generation !== undefined ? { stillCurrent: () => isTickCurrent(generation) } : {}),
-      // Issue #3952: an answer that had to wait for a send is read again.
+      // Issue #3952: where the input order stood when this tick read the screen.
       readMark,
     };
     // Issue #3952 review P1-2: and step 5.5's last look is taken again after
@@ -932,6 +933,13 @@ export async function detectAndRespondToPrompt(
     // the field it is.
     Object.defineProperty(answerParams, 'stillAllowedAtSend', {
       value: () => !withheldAtSend(judged, generation !== undefined),
+      enumerable: false,
+    });
+    // Issue #5044: the screen is read again right before the first key, the rows
+    // this tick read, and the answer typed only when it still asks the same. Not
+    // enumerable, as above.
+    Object.defineProperty(answerParams, 'recheckLines', {
+      value: captureWindowLines ?? REDUCED_CAPTURE_LINES,
       enumerable: false,
     });
     try {
