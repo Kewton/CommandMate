@@ -440,10 +440,10 @@ describe('[#4921] the captures', () => {
   it(`${files.length} of ${fixtures.length} fixtures are looked at; left out: ${[...counts].map(([reason, n]) => `${n} ${reason}`).join('; ')}`, () => {
     // Counted by hand from the tree. A fixture added or removed changes them:
     // check which side of `leftOut` it falls on, then write the new number.
-    expect(fixtures).toHaveLength(1174);
+    expect(fixtures).toHaveLength(1175);
     expect(files).toHaveLength(611);
     expect(Object.fromEntries(counts)).toEqual({
-      'not a screen (documents, records, code, images)': 476,
+      'not a screen (documents, records, code, images)': 477,
       'a screen saved under another suffix (.capture / .screen)': 43,
       'text, but no tool in its path': 44,
     });
