@@ -97,7 +97,7 @@ export function HistorySearchBar({
         onCompositionStart={onCompositionStart}
         onCompositionEnd={onCompositionEnd}
         placeholder={t('history.search.placeholder')}
-        className="bg-transparent text-foreground text-sm outline-none w-32 sm:w-40 placeholder-muted-foreground"
+        className="bg-transparent text-foreground text-sm outline-none min-w-0 w-32 sm:w-40 placeholder-muted-foreground"
         aria-label={t('history.search.keywordLabel')}
         autoComplete="off"
         autoCorrect="off"
@@ -109,7 +109,7 @@ export function HistorySearchBar({
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="text-muted-foreground text-xs min-w-[3rem] text-right"
+        className="text-muted-foreground text-xs min-w-[3rem] text-right flex-shrink-0"
       >
         {countDisplay}
       </span>
@@ -119,7 +119,7 @@ export function HistorySearchBar({
         onClick={onPrev}
         disabled={matchCount === 0}
         aria-label={t('history.search.prev')}
-        className="text-muted-foreground hover:text-foreground disabled:opacity-40 min-w-[36px] min-h-[36px] flex items-center justify-center text-base"
+        className="text-muted-foreground hover:text-foreground disabled:opacity-40 min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base"
       >
         ▲
       </button>
@@ -129,7 +129,7 @@ export function HistorySearchBar({
         onClick={onNext}
         disabled={matchCount === 0}
         aria-label={t('history.search.next')}
-        className="text-muted-foreground hover:text-foreground disabled:opacity-40 min-w-[36px] min-h-[36px] flex items-center justify-center text-base"
+        className="text-muted-foreground hover:text-foreground disabled:opacity-40 min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base"
       >
         ▼
       </button>
@@ -138,7 +138,7 @@ export function HistorySearchBar({
         type="button"
         onClick={onClose}
         aria-label={t('history.search.close')}
-        className="text-muted-foreground hover:text-foreground min-w-[36px] min-h-[36px] flex items-center justify-center text-base ml-1"
+        className="text-muted-foreground hover:text-foreground min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base ml-1"
       >
         ✕
       </button>

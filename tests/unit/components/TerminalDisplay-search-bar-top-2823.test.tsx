@@ -28,13 +28,13 @@ function openBarWrapper(): HTMLElement {
 describe('[#2823] the terminal search bar position', () => {
   it('keeps the pre-#2823 class list by default', () => {
     render(<TerminalDisplay output="row 1" isActive />);
-    expect(openBarWrapper().className).toBe('absolute top-2 right-2 z-10');
+    expect(openBarWrapper().className).toBe('absolute top-2 right-2 z-10 max-w-[calc(100%-1rem)]');
   });
 
   it('replaces top-2 with the class it is given, rather than adding to it', () => {
     render(<TerminalDisplay output="row 1" isActive searchBarTopClassName="top-16" />);
     const classes = openBarWrapper().className.split(' ');
-    expect(classes).toEqual(['absolute', 'top-16', 'right-2', 'z-10']);
+    expect(classes).toEqual(['absolute', 'top-16', 'right-2', 'z-10', 'max-w-[calc(100%-1rem)]']);
     expect(classes).not.toContain('top-2');
   });
 });
