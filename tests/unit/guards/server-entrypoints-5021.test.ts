@@ -10,6 +10,21 @@
  * built from pieces, a renamed import, a shell command in the middle of a line)
  * is not found, and is not meant to be.
  *
+ * In a shell script, a stop is any `kill`: the list says whether it is this server
+ * that it ends. A script already listed for its kills is not looked at again when
+ * it gains another. The word is found inside a string too (`echo "stop it; kill 5"`);
+ * write that message in other words. Not found: `bash scripts/stop.sh`,
+ * `"$PROJECT_DIR/scripts/stop.sh"`, `pm2 kill`, `systemctl restart`.
+ *
+ * A `process.kill` in code is not read. The ones that end this server are in
+ * DaemonManager: stop, and recordState when a start cannot be recorded. The server
+ * ending by itself or by a signal leaves the session open; the next start refuses.
+ *
+ * Markdown is not read. A server it tells a person or an agent to start goes through
+ * a command, `package.json` or a script on the list, or through systemd. The
+ * operating-system commands it gives (`systemctl stop`, `kill`) leave the session
+ * open, and the next server that starts without authentication refuses.
+ *
  * Where the list says that a function checks or closes, the call that does it
  * must be in that same function. Without that the list would match a product
  * whose checks were all taken out.
@@ -46,9 +61,13 @@ interface Entrypoint {
 const passes = (at: string, reason: string): Entrypoint => ({ at, handling: '変えない', reason });
 
 const THROUGH_SERVER = '起きたサーバー自身が断る';
+const THROUGH_SERVER_OTHER_HOME =
+  '起きたサーバー自身が見るが、HOME が違うので利用者の ~/.commandmate の公開は見えない。port を分けて避ける';
 const THROUGH_DAEMON = 'DaemonManager.start の関門を通る';
 const THROUGH_START = 'runStart の関門を通る';
 const NOT_A_SERVER = 'CommandMate のサーバーではない';
+const LEAVES_SESSION = '公開は残る。同じポートで次に起きるサーバー自身が断る';
+const OWN_THROWAWAY = '自分が起こした試験・デモ用のサーバーだけを止める。公開は残り、次に起きるサーバー自身が断る';
 
 const ENTRYPOINTS: readonly Entrypoint[] = [
   // The server itself.
@@ -126,7 +145,7 @@ const ENTRYPOINTS: readonly Entrypoint[] = [
   passes('package.json: dev', THROUGH_SERVER),
   passes('package.json: start', THROUGH_SERVER),
   passes('playwright.config.ts: npm run dev', THROUGH_SERVER),
-  passes('scripts/agent-health/product/supervisor.sh: RUN_SERVER=', THROUGH_SERVER),
+  passes('scripts/agent-health/product/supervisor.sh: RUN_SERVER=', THROUGH_SERVER_OTHER_HOME),
   passes('scripts/build-and-start.sh: nohup npm start', THROUGH_SERVER),
   passes('scripts/build-and-start.sh: npm start', THROUGH_SERVER),
   passes('scripts/measure-tile-polling/index.mjs:cmdServe: spawn server.js', THROUGH_SERVER),
@@ -139,6 +158,38 @@ const ENTRYPOINTS: readonly Entrypoint[] = [
   passes('scripts/start.sh: npm start', THROUGH_SERVER),
   passes('scripts/start.sh: pm2 start', THROUGH_SERVER),
   passes('scripts/uat/run-server.sh: SERVER_ENTRY=', THROUGH_SERVER),
+  passes('.commandmate/uat.yaml: run-server.sh up', THROUGH_SERVER),
+  passes('.commandmate/uat-own-home.yaml: run-server.sh up', THROUGH_SERVER_OTHER_HOME),
+  passes('scripts/agent-health/product/supervisor.sh: run-server.sh up', THROUGH_SERVER_OTHER_HOME),
+  passes('.claude/skills/demo-video/scripts/demo-video.sh: env-up.sh', THROUGH_SERVER_OTHER_HOME),
+  passes('.claude/skills/demo-video/scripts/env-up.sh: SERVER_CMD=', THROUGH_SERVER_OTHER_HOME),
+
+  // Stops outside the CLI. None of them touches the session.
+  passes('scripts/stop.sh: pm2 stop', LEAVES_SESSION),
+  passes('scripts/stop.sh: signal_targets', LEAVES_SESSION),
+  passes('scripts/stop-server.sh: signal_targets', LEAVES_SESSION),
+  passes('scripts/restart.sh: stop.sh', LEAVES_SESSION),
+  passes('scripts/restart-nobuild.sh: stop-server.sh', LEAVES_SESSION),
+  passes('scripts/lib/port-pids.sh: kill', 'signal_targets の中身。呼ぶ側の行で扱う'),
+  passes(
+    '.claude/lib/process-utils.sh: commandmate stop',
+    'stopCommand が、公開の port がそのサーバーの物の時だけ閉じる'
+  ),
+  passes('.claude/lib/process-utils.sh: signal_targets', LEAVES_SESSION),
+  passes('scripts/uat/run-server.sh: kill', OWN_THROWAWAY),
+  passes('.commandmate/uat.yaml: run-server.sh down', OWN_THROWAWAY),
+  passes('.commandmate/uat-own-home.yaml: run-server.sh down', OWN_THROWAWAY),
+  passes('scripts/agent-health/product/supervisor.sh: run-server.sh down', OWN_THROWAWAY),
+  passes('.claude/skills/demo-video/scripts/demo-video.sh: env-down.sh', OWN_THROWAWAY),
+  passes('.claude/skills/demo-video/scripts/env-down.sh: kill', OWN_THROWAWAY),
+  passes('.claude/skills/demo-video/scripts/env-up.sh: kill', OWN_THROWAWAY),
+  passes('.claude/skills/cmate-verify/scripts/verify-run.sh: kill', NOT_A_SERVER),
+  passes('scripts/agent-health/daily.sh: kill', NOT_A_SERVER),
+  passes(
+    'scripts/agent-health/product/lib.sh: kill',
+    '確認用に自分が起こしたサーバー（reclaim_server）と、確認の runner・監督役を止める。公開は残り、次に起きるサーバー自身が断る'
+  ),
+  passes('scripts/opencode-v2/launch.sh: kill', NOT_A_SERVER),
 ];
 
 // ---------------------------------------------------------------------------
@@ -242,20 +293,38 @@ function callsIn(file: string, text: string): Call[] {
 // Reading shell
 // ---------------------------------------------------------------------------
 
-/** What starts a server when a line begins with it, and how the list names it. */
-const SHELL_STARTS: ReadonlyArray<readonly [RegExp, (match: RegExpExecArray) => string]> = [
+/** What starts or stops a server when a line begins with it, and how the list names it. */
+const SHELL_COMMANDS: ReadonlyArray<readonly [RegExp, (match: RegExpExecArray) => string]> = [
   [/^(?:exec\s+)?((?:nohup\s+)?npm\s+(?:start|run\s+(?:start|dev)))\b/, ([, command]) => command.replace(/\s+/g, ' ')],
-  [/^pm2\s+(start|restart)\b/, ([, verb]) => `pm2 ${verb}`],
+  [/^pm2\s+(start|restart|reload|stop|delete)\b/, ([, verb]) => `pm2 ${verb}`],
   [
-    /^(?:exec\s+|nohup\s+)?(?:bash\s+)?(?:"\$SCRIPT_DIR\/|\.\/scripts\/)((?:build-and-)?start\.sh|restart(?:-nobuild)?\.sh)\b/,
+    /^(?:exec\s+|nohup\s+)?(?:bash\s+)?(?:"\$SCRIPT_DIR\/|\.\/scripts\/)((?:build-and-)?start\.sh|restart(?:-nobuild)?\.sh|stop(?:-server)?\.sh|env-(?:up|down)\.sh)\b/,
     ([, script]) => script,
   ],
-  [/^([A-Z_]+=).*(?:dist\/server\/server\.js|\/uat\/run-server\.sh)/, ([, variable]) => variable],
+  [
+    /^(?:exec\s+|nohup\s+)?((?:npx\s+)?tsx\s+server\.ts|node\s+dist\/server\/server\.js)\b/,
+    ([, command]) => command.replace(/\s+/g, ' '),
+  ],
+  [/^(?:bash\s+)?(?:"\$RUN_SERVER"|\S*run-server\.sh)\s+(up|down)\b/, ([, verb]) => `run-server.sh ${verb}`],
+  [
+    /^((?:npx\s+)?commandmate(?:dev|@\S+)?\s+(?:start|stop|update|remote))\b/,
+    ([, command]) => command.replace(/\s+/g, ' '),
+  ],
+  [/^([A-Z_]+=).*(?:dist\/server\/server\.js|\/uat\/run-server\.sh|\btsx server\.ts)/, ([, variable]) => variable],
 ];
 
+/** What a script ends processes with. `kill -0` only asks whether one is there. */
+const SHELL_KILLS =
+  /(?:^|[;&|({)]\s*|\b(?:then|else|do|sudo)\s+|\btrap\s+['"]|\bxargs\s+(?:-\S+\s+)*)(signal_targets|p?kill|killall)(?=\s|$)(?!\s+-0\b)/;
+
+/** What may stand before a command on its line. */
+const SHELL_PREFIX = /^(?:(?:if|!|then|else|do|[A-Z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'()]*))\s+)+/;
+
 /** Lines that begin a command. Comments and here-documents are text, not commands. */
-function shellStartsIn(text: string): string[] {
+function shellCommandsIn(text: string): string[] {
   const found: string[] = [];
+  // Once for each script: which process it ends is one question, however many signals it sends.
+  const kills = new Set<string>();
   let until: string | null = null;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
@@ -264,13 +333,16 @@ function shellStartsIn(text: string): string[] {
       continue;
     }
     if (line.startsWith('#')) continue;
-    for (const [pattern, name] of SHELL_STARTS) {
-      const match = pattern.exec(line);
+    const command = line.replace(SHELL_PREFIX, '');
+    for (const [pattern, name] of SHELL_COMMANDS) {
+      const match = pattern.exec(command);
       if (match !== null) found.push(name(match));
     }
+    const kill = SHELL_KILLS.exec(line);
+    if (kill !== null) kills.add(kill[1]);
     until = /(?<!<)<<-?\s*['"]?([A-Za-z_]\w*)/.exec(line)?.[1] ?? null;
   }
-  return found;
+  return [...found, ...kills];
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +358,7 @@ interface Collected {
 /** Read one file into `collected`. The control goes through here as well. */
 function collect(collected: Collected, file: string, text: string): void {
   if (file.endsWith('.sh')) {
-    collected.entries.push(...shellStartsIn(text).map((command) => `${file}: ${command}`));
+    collected.entries.push(...shellCommandsIn(text).map((command) => `${file}: ${command}`));
     return;
   }
   // A file with none of these words has no entry; parsing it would only cost time.
@@ -304,15 +376,18 @@ function collectRepository(): Collected {
   const read = (file: string): string | undefined =>
     ignoreVanished(() => readFileSync(join(REPO_ROOT, file), 'utf8'));
 
-  for (const root of ['src', 'scripts']) {
+  for (const root of ['src', 'scripts', 'bin', '.claude', '.agents']) {
     walkTree(
       join(REPO_ROOT, root),
       (full, name, stat) => {
-        if (stat.isDirectory()) return name !== 'node_modules';
+        // `.claude/worktrees` holds other checkouts. `src/app/api/worktrees` is this one's own code.
+        if (stat.isDirectory()) return name !== 'node_modules' && full !== join(REPO_ROOT, '.claude/worktrees');
         if (!stat.isFile() || !/\.(?:[cm]?[jt]s|tsx|sh)$/.test(name) || name.endsWith('.d.ts')) return undefined;
         const file = relative(REPO_ROOT, full).split(sep).join('/');
         const text = read(file);
-        if (text !== undefined) collect(collected, file, text);
+        // `.agents` holds copies of `.claude`; one that is the same is the same entry.
+        const copied = file.startsWith('.agents/') && text === read(file.replace('.agents/', '.claude/'));
+        if (text !== undefined && !copied) collect(collected, file, text);
         return undefined;
       },
       { followSymlinks: false }
@@ -331,6 +406,20 @@ function collectRepository(): Collected {
   )) {
     collected.entries.push(`playwright.config.ts: ${command}`);
   }
+  // Every yaml directly there, not the two by name: a new one that calls run-server.sh is found as well.
+  walkTree(
+    join(REPO_ROOT, '.commandmate'),
+    (_full, name, stat) => {
+      if (stat.isDirectory()) return false;
+      if (!stat.isFile() || !/\.ya?ml$/.test(name)) return undefined;
+      const file = `.commandmate/${name}`;
+      for (const [, command] of (read(file) ?? '').matchAll(/^\s*(?:up|down):.*\/(run-server\.sh (?:up|down))\b/gm)) {
+        collected.entries.push(`${file}: ${command}`);
+      }
+      return undefined;
+    },
+    { followSymlinks: false }
+  );
   return collected;
 }
 
@@ -370,6 +459,11 @@ function compare({ entries, calls }: Collected): Compared {
 }
 
 describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', () => {
+  it('`worktrees` という名の自分のコードも読む', () => {
+    const read = [...collectRepository().calls.keys()];
+    expect(read.some((place) => place.startsWith('src/app/api/worktrees/'))).toBe(true);
+  });
+
   it('一覧はコードと同じで、関門・断る・閉じると書いた関数は、その呼び出しを持つ', () => {
     expect(compare(collectRepository())).toStrictEqual({
       count: ENTRYPOINTS.length,
@@ -402,6 +496,68 @@ describe('サーバーを起こす所と止める所の一覧 (Issue #5021)', ()
         'src/cli/commands/added.ts:addedCommand: daemonManager.start',
       ],
     });
+  });
+
+  it('止める script・デモの起動・別の置き場も見つかり、生きているかを聞くだけの行は数えない', () => {
+    const collected: Collected = { entries: [], calls: new Map() };
+    collect(
+      collected,
+      '.claude/skills/added/run.sh',
+      [
+        '# kill "$PID"',
+        'if kill -0 "$PID" 2>/dev/null; then',
+        '  kill -TERM "$PID" 2>/dev/null || true',
+        '  sleep 1; kill -KILL "$PID"',
+        'fi',
+        'PORT=$(bash "$SCRIPT_DIR/build-and-start.sh" --print-port)',
+        'echo "To stop: ./scripts/stop.sh"',
+        'signal_targets "$DIR" TERM $PIDS || exit 1',
+        'if ! "$SCRIPT_DIR/stop.sh"; then exit 1; fi',
+        './scripts/stop-server.sh || exit 1',
+        'pm2 stop "$APP_NAME"',
+        'commandmate stop --issue "$ISSUE"',
+        'CM_PORT=3011 npm start',
+        'NODE_ENV=production npx tsx server.ts &',
+        'SERVER_CMD="${CM_CMD:-$ROOT/node_modules/.bin/tsx server.ts}"',
+        'PROC_MATCH="${CM_MATCH:-server.ts}"',
+        'CM_PORT="$PORT" npm run dev',
+        'nohup node dist/server/server.js &',
+        'bash "$RUN_SERVER" down --run-dir "$DIR"',
+        'npx commandmate@latest start --daemon',
+      ].join('\n')
+    );
+    expect(collected.entries).toStrictEqual(
+      [
+        'stop.sh',
+        'stop-server.sh',
+        'pm2 stop',
+        'commandmate stop',
+        'npm start',
+        'npx tsx server.ts',
+        'SERVER_CMD=',
+        'npm run dev',
+        'node dist/server/server.js',
+        'run-server.sh down',
+        'npx commandmate@latest start',
+        'kill',
+        'signal_targets',
+      ].map((command) => `.claude/skills/added/run.sh: ${command}`)
+    );
+  });
+
+  it.each([
+    [`trap 'kill "$PID"' EXIT`, 'kill'],
+    ['stuck) kill -s KILL "$PID" ;;', 'kill'],
+    ['lsof -ti "tcp:$PORT" | xargs -r kill', 'kill'],
+    ['sudo kill "$PID"', 'kill'],
+    ['CM_PORT="$PORT" ./scripts/stop-server.sh', 'stop-server.sh'],
+    ['exec npx tsx server.ts', 'npx tsx server.ts'],
+    ['bash scripts/uat/run-server.sh up --port 3010', 'run-server.sh up'],
+    ['commandmatedev stop', 'commandmatedev stop'],
+  ])('shell の 1 行 %s が見つかる', (line, command) => {
+    const collected: Collected = { entries: [], calls: new Map() };
+    collect(collected, 'scripts/added.sh', line);
+    expect(collected.entries).toStrictEqual([`scripts/added.sh: ${command}`]);
   });
 
   it('その場で作った manager と、待つ形の npm の起動も見つかり、サーバーを起こさない npm は数えない', () => {

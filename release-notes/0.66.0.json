@@ -1,0 +1,134 @@
+{
+  "version": "0.66.0",
+  "date": "2026-12-31",
+  "highlight": {
+    "ja": "データベースを使えないサーバーは、理由を出して終わるようになりました。残った公開の記録が在れば、それを閉じるまで認証なしのサーバーは起動しません。tmux が答えないだけで、動いている Claude を作り直す問題も直しました。",
+    "en": "A server that cannot use its database now stops and says why. A server without authentication no longer starts while a recorded remote session is still open. Also fixed a running Claude being recreated only because tmux did not answer."
+  },
+  "added": [
+    {
+      "ja": "tmux が答えない間は、最後に確かめた状態を最長 60 秒、確かめた時刻つきで表示するようになりました。",
+      "en": "While tmux does not answer, the last confirmed status is now shown for up to 60 seconds with the time it was confirmed."
+    },
+    {
+      "ja": "届いたか分からないタイマーを「失敗（届いたか不明）」と表示し、作り直す前に画面を確かめるよう知らせるようになりました。",
+      "en": "A timer whose message may have arrived is now shown as failed with delivery unknown, and tells you to check the screen before creating it again."
+    }
+  ],
+  "improved": [
+    {
+      "ja": "commandmate update は、認証なしで起動し直す前に、残った公開を閉じるようになりました。今回の更新では確かめていないので、commandmate remote を使ったことがあれば、CLI セットアップガイドの手順で残りを確かめてください。",
+      "en": "commandmate update now closes a leftover remote session before restarting without authentication. This update did not check, so if you have ever used commandmate remote, check for leftovers with the steps in the CLI setup guide."
+    },
+    {
+      "ja": "データベースを使えないときや、同じポートをほかのプロセスが使っているときは、起動しません。端末か、サーバーのログの最後に出る理由を見てください。",
+      "en": "The server does not start if it cannot use its database or another process uses its port. See the reason in the terminal or at the end of the server log."
+    },
+    {
+      "ja": "commandmate start --daemon は、使えるようになるまで最大 5 分待ちます。それでも開かないときは、起動の途中と知らせて正常に終わります。",
+      "en": "commandmate start --daemon now waits up to 5 minutes for the server to open. If it is still starting by then, it says so and exits normally."
+    },
+    {
+      "ja": "commandmate stop は、外への公開も閉じます。閉じたと確かめられないときは、サーバーを止めたうえで終了コード 4 で終わります。",
+      "en": "commandmate stop now also closes the remote session. If it cannot confirm that, it still stops the server and exits with code 4."
+    },
+    {
+      "ja": "認証なしの commandmate start は、残った公開を閉じてから起動します。npm start・PM2・systemd では閉じずに終わるので、先に commandmate remote stop を実行してください。",
+      "en": "commandmate start without authentication first closes a leftover remote session. With npm start, PM2 or systemd the server exits without closing it, so run commandmate remote stop first."
+    },
+    {
+      "ja": "tmux が答えないとき、wait は 60 秒の後、capture・prompt・instances・respond はすぐに、終了コード 99 で終わります。ask の 99 は、届いていることも届いていないこともあります。頼み直す前に画面を見てください。",
+      "en": "When tmux does not answer, wait exits with code 99 after 60 seconds; capture, prompt, instances and respond do so at once. If ask ends with 99, the request may or may not have arrived. Check the screen before asking again."
+    },
+    {
+      "ja": "契約タスクが開いているブランチで、別の止まったセッションへ CLI から送ると、終了コード 36 で断ります。起動してよければ --allow-extra-session を付けてください。",
+      "en": "On a branch with an open contract task, sending from the CLI to a different, stopped session is refused with code 36. Add --allow-extra-session to start it."
+    },
+    {
+      "ja": "前のバージョンへ戻すときは、入れ直す前に、すべてのサーバーと公開を止めて、残りが無いかを確かめてください。v0.64.0 以前へは、データベースも戻します。手順は CLI セットアップガイドにあります。",
+      "en": "Before going back to an earlier version, stop every server and remote session and check that none is left. For v0.64.0 or earlier, restore the database too. See the CLI setup guide."
+    },
+    {
+      "ja": "既知の制限: 前のバージョンでソースから公開したもの、別の利用者の公開、記録が残っていない公開は見つけられません。確かめ方と閉じ方は CLI セットアップガイドにあります。",
+      "en": "Known limitation: sessions opened from source by an earlier version, by another user, or without a record are not found. See the CLI setup guide for how to check and close them."
+    },
+    {
+      "ja": "既知の制限: tmux が答えないまま 60 秒を過ぎると、動いているセッションが「動いていない」と出ることがあります。止まってはいません。",
+      "en": "Known limitation: after 60 seconds without an answer from tmux, a running session may be shown as not running. It has not been stopped."
+    },
+    {
+      "ja": "既知の制限: tmux が画面の読み取りにだけ答えないときに Claude へ送ると、動いているのに「セッションを起動できませんでした」とプッシュ通知が届くことがあります（このバージョンで新しく出る場面です）。メッセージは送られていません。画面を見てから送り直してください。",
+      "en": "Known limitation: if tmux fails to answer only when the screen is read, sending to Claude may bring a \"Could not start the session\" push notification although it is running (new in this version). The message was not sent. Check the screen before sending again."
+    },
+    {
+      "ja": "既知の制限: codex の入力欄の下に出た本物の (y/n) の問いに気づかないことがあります（このバージョンで新しく気づかなくなった画面もあります）。気づかないまま送ると、文が問いの答えとして入ることがあります。端末の画面で直に答えてください。",
+      "en": "Known limitation: a real (y/n) question below the codex input box may go unnoticed, on some screens newly in this version. A message sent then may be entered as the answer. Answer directly in the terminal."
+    },
+    {
+      "ja": "既知の制限: OpenCode V2 の返事中に中断しても止まりません（前のバージョンも同じ）。",
+      "en": "Known limitation: interrupting OpenCode V2 while it is replying does not stop it (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: サイドバーの一覧にマウスを置いている間は、未読の点や「実行中」「応答待ち」の表示が変わりません。マウスを一覧の外へ出すと、新しい表示になります。次の読み込みが届くまで、少し時間がかかることがあります（前のバージョンも同じ）。",
+      "en": "Known limitation: while the mouse is over the sidebar list, unread dots and the running and waiting states do not change. Move the mouse off the list to update them. It may take a little while, until the list is next loaded (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: Auto-Yes・送信・wait は、最長 5 秒前の画面で質問の有無を決めることがあります。画面が変わった直後は、もう無い質問に Auto-Yes が答えを打ったり、送信が断られたりすることがあります（前のバージョンも同じ）。",
+      "en": "Known limitation: Auto-Yes, sending and wait may judge whether a question is open from a screen up to 5 seconds old. Right after a change, Auto-Yes may answer a question that is gone, or sending may be refused (same as the previous version)."
+    }
+  ],
+  "fixed": [
+    {
+      "ja": "tmux が時間内に答えないだけで、動いている Claude を止めて作り直すことがある問題を直しました。",
+      "en": "Fixed a running Claude sometimes being stopped and recreated only because tmux did not answer in time."
+    },
+    {
+      "ja": "外への公開の途中で止めると、公開が残り、後から閉じられないことがある問題を直しました（強制終了や停電のときは残ることがあります）。",
+      "en": "Fixed a remote session sometimes staying open, with no way to close it, when stopped while being opened. It can still remain after a forced kill or power loss."
+    },
+    {
+      "ja": "会話が増えるとブランチの一覧がサーバーを重くする問題を、大きく軽くしました。知らせが続くと一覧が変わらなくなる問題を直しました。",
+      "en": "Greatly reduced how much the branch list slows the server as conversations grow. Also fixed the list getting stuck while updates kept arriving."
+    },
+    {
+      "ja": "PC で「引き継ぎを読むかどうかの確認を取れなかったため、送っていません」と出て送れないことを減らしました。出たときは、今までどおり下書きが残ります。",
+      "en": "Messages on desktop now fail less often because the handoff could not be checked. When that still happens, the draft is kept and not sent, as before."
+    },
+    {
+      "ja": "最初のエージェントの中断ボタンが、同じ種類のほかも止める問題を直しました。全部止めるには commandmate interrupt <ブランチの ID> を --instance なしで使います。",
+      "en": "Fixed the first agent's interrupt button also stopping others of the same kind. To stop them all, use commandmate interrupt <worktree-id> without --instance."
+    },
+    {
+      "ja": "定期実行の読み込みが 1 回失敗しただけで、予定が外れることがある問題を直しました。",
+      "en": "Fixed scheduled runs being dropped after a single failure to read them."
+    },
+    {
+      "ja": "codex の会話の名前に確認画面の文や (y/n) が入っていると、送れなかったり、余分なキーが打たれたりする問題を直しました（古い codex や狭い画面では残ることがあります）。",
+      "en": "Fixed failed sends and stray keys when a codex conversation name contains confirmation text or (y/n). It can still happen with older codex or narrow screens."
+    },
+    {
+      "ja": "codex が、終わっているのに「実行中」と出ることがある問題を減らしました。",
+      "en": "Reduced cases where codex is shown as running after it has finished."
+    },
+    {
+      "ja": "codex への短いメッセージを貼り付けで送るようにしました。失敗したときは本文が入力欄に残ることがあるので、送り直す前に画面を見てください。",
+      "en": "Short messages to codex are now pasted. If a send fails, the text may remain in the input box, so check the screen before sending again."
+    },
+    {
+      "ja": "承認・質問の答え・キー操作・中断に応答が無いとき、届いた可能性があると知らせ、すぐに送り直すよう勧めなくなりました。",
+      "en": "When an approval, answer, key press or interrupt gets no response, you are now told it may have arrived instead of being advised to send it again."
+    },
+    {
+      "ja": "送信に失敗した後、次の送信に引き継ぎが付かないことがある問題を直しました。",
+      "en": "Fixed the handoff sometimes not being attached to the next message after a failed send."
+    },
+    {
+      "ja": "裏の作業を残して確認画面が出ると、commandmate wait が早く完了と言う問題を減らしました（確認画面の後に始めた wait や、エージェントの質問に答えた後では残ります。初めから --on-prompt human で待つと減ります）。",
+      "en": "Reduced cases where commandmate wait reports completion too early when a confirmation appears during background work. It can still happen in a wait started after the confirmation, or after you answer an agent's question. Starting with --on-prompt human makes it less likely."
+    },
+    {
+      "ja": "OpenCode V2 に頼んだ返事が、依頼元に届かない問題を直しました（続けて頼むと、別の依頼の返事が届くことがあります）。",
+      "en": "Fixed replies from OpenCode V2 not reaching the agent that asked. If you send several requests in a row, a reply to a different one may arrive."
+    }
+  ]
+}
