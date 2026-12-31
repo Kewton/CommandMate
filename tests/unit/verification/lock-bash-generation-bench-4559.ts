@@ -262,6 +262,15 @@ export async function untilOr(b: Bash, cond: () => boolean, limitMs = 20000): Pr
   return cond();
 }
 
+/**
+ * #4956: the stage's signal file is there AND the bash's `KEY=…` line has arrived on stdout, up to its newline. The file
+ * and the pipe are different roads, so the signal alone does not say that what was echoed before it has been read.
+ */
+export const reachedWith = (b: Bash, stage: string, key: string): boolean => b.reached(stage) && new RegExp(`^${key}=.*\\n`, 'm').test(b.out());
+
+/** `untilOr` for reachedWith: for a row that reads `key` from stdout while the bash is still paused at `stage`. */
+export const untilReached = (b: Bash, stage: string, key: string, limitMs?: number): Promise<boolean> => untilOr(b, () => reachedWith(b, stage, key), limitMs);
+
 /** `KEY=value` lines of a bash's stdout. */
 export const outVars = (out: string): Record<string, string> => {
   const vars: Record<string, string> = {};
