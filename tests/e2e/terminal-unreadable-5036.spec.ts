@@ -25,6 +25,7 @@ import {
   mockOpencodeWorktreeApi,
   seedOpencodeActiveInstance,
 } from './fixtures/opencode-mobile-helpers';
+import { mockStartPreview } from './fixtures/start-preview-helpers';
 import { getMobileSurfaceModeStorageKey } from '../../src/config/surface-mode-config';
 import { getTerminalSplitsStorageKey } from '../../src/config/terminal-split-config';
 
@@ -93,6 +94,7 @@ async function serve(page: Page, id: string, tools: readonly string[]): Promise<
         body: JSON.stringify(served.detailFails ? { error: 'e2e-5036' } : worktree),
       }),
   );
+  await mockStartPreview(page);
   return served;
 }
 
