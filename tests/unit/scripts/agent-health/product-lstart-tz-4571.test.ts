@@ -34,6 +34,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { deadPid } from '@tests/helpers/dead-pid';
+import { treeMark, waitForProgress } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest, type TableHandle, type TableRow } from '../../../helpers/table-test';
@@ -986,7 +987,13 @@ it('Issue #4571: a real supervisor under Asia/Tokyo and the guard under UTC0 agr
   });
   const [supervisor] = own.pids;
   try {
-    await until(() => fs.existsSync(path.join(at.base, 'paused-reclaim')), 'the supervisor to reach its checkpoint');
+    // #4958: by its progress, since it takes its lock and writes its ledger before the checkpoint.
+    await waitForProgress({
+      what: 'the supervisor to reach its checkpoint',
+      reached: () => fs.existsSync(path.join(at.base, 'paused-reclaim')),
+      marks: () => ({ run: treeMark(at.base), home: treeMark(path.join(root, 'home')) }),
+      peer: { label: 'supervisor.sh', pid: supervisor, ended: () => (running(supervisor) ? null : 'no longer running'), stderr: () => '' },
+    });
     const early = await guard(REPO_ROOT, at, 'UTC0', 'before');
     expect(early.status, early.stderr).toBe(75);
     expect(running(supervisor)).toBe(true);
