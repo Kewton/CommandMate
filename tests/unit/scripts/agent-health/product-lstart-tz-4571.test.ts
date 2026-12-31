@@ -34,7 +34,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { deadPid } from '@tests/helpers/dead-pid';
-import { treeMark, waitForProgress } from '@tests/helpers/progress-wait';
+import { descendantsMark, followChild, treeMark, waitForProgress } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest, type TableHandle, type TableRow } from '../../../helpers/table-test';
@@ -89,8 +89,12 @@ for pid in $FAKE_PS_PID; do
     hides) : >"$HIDE"; exit 1 ;;
     ends)
       kill -KILL "$pid"
+      looks=0
       while :; do
         case "$('${REAL_PS}' -o stat= -p "$pid")" in '' | Z*) break ;; esac
+        # #4958: bounded, since bash() takes a new child for progress. HIDE is not made: the row stays red.
+        looks=$((looks + 1))
+        if [ "$looks" -ge 200 ]; then echo "ps: KILL did not end pid $pid in $looks looks" >&2; exit 1; fi
         sleep 0.05
       done
       [ -z "\${HIDE:-}" ] || : >"$HIDE"
@@ -236,23 +240,41 @@ function envOf(extra: Record<string, string>): NodeJS.ProcessEnv {
   } as unknown as NodeJS.ProcessEnv;
 }
 
-function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
-    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`bash ${args[0]} did not finish within ${REAL_SHELL_SUBPROCESS_TIMEOUT_MS}ms: ${stderr}`));
-    }, REAL_SHELL_SUBPROCESS_TIMEOUT_MS);
-    child.once('error', reject);
-    child.once('close', (status) => {
-      clearTimeout(timer);
-      resolve({ status, stdout, stderr });
+/**
+ * Waited for by its progress (#4958): its output and the pids below it. Not runWithProgress, which kills the child when
+ * the test that started it ends: ahead() starts the runs of later rows too.
+ */
+async function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
+  const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
+  const run = followChild(`bash ${args[0]}`, child);
+  let stdout = '';
+  child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+  let failed: Error | undefined;
+  let status: number | null | undefined;
+  child.once('error', (error) => (failed = error));
+  const close = new Promise<void>((resolve) =>
+    child.once('close', (code) => {
+      status = code;
+      resolve();
+    })
+  );
+  try {
+    await waitForProgress({
+      what: `bash ${args[0]} to finish`,
+      reached: () => failed !== undefined || status !== undefined,
+      marks: () => ({ stdout, stderr: run.stderr(), children: descendantsMark(run) }),
+      // A look a second, since each one runs pgrep; the end of the run wakes it at once.
+      sleep: () => Promise.race([new Promise<void>((resolve) => setTimeout(resolve, 1_000)), close]),
     });
-  });
+  } catch (error) {
+    child.kill('SIGKILL');
+    // A grandchild may keep the pipes open.
+    child.stdout.destroy();
+    child.stderr.destroy();
+    throw new Error(`${(error as Error).message}\nall of the stderr of bash ${args[0]}:\n${run.stderr()}`);
+  }
+  if (failed) throw failed;
+  return { status: status ?? null, stdout, stderr: run.stderr() };
 }
 
 /** What the tree's own writer records for each pid, each under its time zone. */
