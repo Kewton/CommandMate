@@ -2008,12 +2008,26 @@ describe('the generated tables agree with the reference implementation (#4492 §
     expect(distinctAnswers(answers)).toBeGreaterThan(1);
   });
 
-  it('table F: the row after the request — type × role × session × key × echo × archived × other input × its echo', () => {
+  // Table F is compared one `it` per message type (#5060): the time limit is per `it`, and
+  // one `it` over the whole table came too close to it on a loaded machine.
+  const followParts = FOLLOW_TABLE.axes.messageType.map((messageType) => ({ messageType }));
+  const followPart = (messageType: (typeof MESSAGE_TYPES)[number]) =>
+    generateTable(FOLLOW_TABLE).filter(({ row }) => row.messageType === messageType);
+
+  it('table F: the whole table — its row count, every axis value changes an answer, and the parts hold it all', () => {
     const table = generateTable(FOLLOW_TABLE);
     expect(table).toHaveLength(4 * 2 * 3 * 6 * 2 * 2 * 2 * 2);
     expect(axesThatDoNotDistinguish(FOLLOW_TABLE, table, (row) => reference(followWorld(row)))).toEqual([]);
 
-    const answers = table.map(({ name, row }) => {
+    const inParts = followParts.flatMap(({ messageType }) => followPart(messageType)).map(({ name }) => name);
+    expect(inParts.sort()).toEqual(table.map(({ name }) => name).sort());
+  });
+
+  it.each(followParts)('table F: the row after the request — type × role × session × key × echo × archived × other input × its echo (messageType=$messageType)', ({ messageType }) => {
+    const part = followPart(messageType);
+    expect(part).toHaveLength(2 * 3 * 6 * 2 * 2 * 2 * 2);
+
+    const answers = part.map(({ name, row }) => {
       const world = followWorld(row);
       const product = runWorld(world);
       expect(product, name).toEqual(reference(world));
