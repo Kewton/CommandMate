@@ -1171,7 +1171,7 @@ CHANGELOG は書き写さない。ワーカーがコミットした `changelog.d
 
 ```bash
 # module-reference: 行キーごとに既存行の注記セルへ追記（行を増やさない）。
-# publish-pr.mjs が PR を出すときに run のディレクトリへ控えている（dev-reports/ は worktree と一緒に消える）
+# 上限は tests/unit/docs/module-reference-size-guard-3754.test.ts。超えたら古い記述を削る。docs/orchestrate/ci-merge.md#6-4-一本化で表を壊さない
 cat "workspace/orchestration/runs/$DATE/module-reference-<N>.md"
 cat "workspace/orchestration/runs/$DATE/module-reference-<N>-<item>.md"   # work item の PR（1-5）は work item ごとの控え
 ```
