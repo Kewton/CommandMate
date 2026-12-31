@@ -58,7 +58,7 @@ const BASE_URL = `http://localhost:${PORT}`;
 /** Throwaway server state. Safe to delete at any time; recreated on each run. */
 const E2E_STATE_DIR = path.join(os.homedir(), '.commandmate-e2e');
 /**
- * Every other place the server writes, moved under the state dir (Issue #5062).
+ * Every place setting the list moves, under the state dir (Issue #5062).
  * The list and its reasons: tests/e2e/fixtures/e2e-state-env.ts.
  */
 const E2E_STATE_ENV = buildE2EStateEnv(E2E_STATE_DIR, os.tmpdir());

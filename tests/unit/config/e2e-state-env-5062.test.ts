@@ -1,6 +1,7 @@
 /**
  * Issue #5062: the E2E server must not read or write the real `~/.commandmate` state.
  * This catches a setting or a site added and forgotten; deliberate obfuscation is out of scope.
+ * Not seen: a constant imported from another file, or a path function (`getConfigDir()`).
  *
  * `playwright.config.ts` is read as a syntax tree, never imported (it mkdirs and runs git).
  *
@@ -30,20 +31,20 @@ const nodes = (root: ts.Node): ts.Node[] => {
   return found;
 };
 
-/** `join(<home>, '.commandmate', …)`, the name written out or held in a constant. */
-function homeSites(text: string): number {
+/** Literals naming a home `.commandmate`, in a file that can reach the home directory (`$HOME` in a script too). */
+function countHomeSites(text: string): number {
   const all = nodes(parse(text));
-  const names = new Set(["'.commandmate'"]);
-  for (const node of all) {
-    if (ts.isVariableDeclaration(node) && node.initializer?.getText() === "'.commandmate'") names.add(node.name.getText());
-  }
-  return all.filter(
-    (node) =>
-      ts.isCallExpression(node) &&
-      /home(dir)?(\(\))?$/i.test(node.arguments[0]?.getText() ?? '') &&
-      names.has(node.arguments[1]?.getText() ?? '')
-  ).length;
+  const home = all.some((n) => ts.isIdentifier(n) && /^(homedir|homeDir|HOME)$/.test(n.text));
+  return all.filter((n) => {
+    if (!ts.isStringLiteralLike(n) && !ts.isTemplateHead(n) && !ts.isTemplateMiddleOrTemplateTail(n)) return false;
+    if (n.text.includes('$HOME/.commandmate')) return true;
+    return home && !/\s/.test(n.text) && /(^|\/)\.commandmate(\/|$)/.test(n.text);
+  }).length;
 }
+
+/** Parsed once per text: the row-by-row test asks once per row. */
+const siteCounts = new Map<string, number>();
+const homeSites = (text: string): number => siteCounts.get(text) ?? siteCounts.set(text, countHomeSites(text)).get(text)!;
 
 /** Red 1: a setting or a home `.commandmate` site that neither table knows. */
 function unknownPlaces(sources: Record<string, string>, rows: readonly E2EStateRow[]): string[] {
@@ -51,7 +52,7 @@ function unknownPlaces(sources: Record<string, string>, rows: readonly E2EStateR
   const expected = new Map(HOME_COMMANDMATE_SITES.map(([file, count]) => [file, count]));
   const red: string[] = [];
   for (const [file, text] of Object.entries(sources)) {
-    for (const [name] of text.matchAll(/\bCM_[A-Z0-9_]*_(DIR|FILE|PATH|ROOT)\b/g)) {
+    for (const [name] of text.matchAll(/\b(CM_[A-Z0-9_]*_(DIR|FILE|PATH|ROOT)|(CODEX|COPILOT)_HOME)\b/g)) {
       if (!known.has(name)) red.push(`${file}: ${name} is not listed`);
     }
     const count = text.includes('.commandmate') ? homeSites(text) : 0;
@@ -60,13 +61,18 @@ function unknownPlaces(sources: Record<string, string>, rows: readonly E2EStateR
   return red;
 }
 
-/** Red 2: a value the E2E server needs that is missing or points at real state. */
+const isUnder = (base: string, value: string): boolean => {
+  const rest = path.relative(base, value);
+  return rest !== '..' && !rest.startsWith(`..${path.sep}`);
+};
+
+/** Red 2: a value the E2E server needs that is missing, or neither under the state dir nor under tmp. */
 function unsafeValues(env: Record<string, string>): string[] {
   const red = E2E_STATE_ROWS.filter((row) => !row.keep).flatMap(({ name }) => {
     const value = env[name];
     if (!value || !path.isAbsolute(value)) return [`${name} is not an absolute path`];
-    const inside = path.relative(`${HOME}/.commandmate`, value);
-    return inside === '..' || inside.startsWith(`..${path.sep}`) ? [] : [`${name} is under the real ~/.commandmate`];
+    if (isUnder(`${HOME}/.commandmate`, value)) return [`${name} is under the real ~/.commandmate`];
+    return isUnder(STATE, value) || isUnder('/tmp', value) ? [] : [`${name} is outside the E2E state dir and tmp`];
   });
   return 'CM_READ_MODE' in env ? [...red, 'CM_READ_MODE is set'] : red;
 }
@@ -89,11 +95,15 @@ function configFaults(text: string): string[] {
   if (at < 0) red.push('E2E_STATE_ENV is not spread');
   const listed = new Set(E2E_STATE_ROWS.map((row) => row.name));
   elements.forEach((element, index) => {
-    const keys = nodes(element).flatMap((n) => (ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) ? [n.name.getText()] : []));
+    const inner = nodes(element);
+    const keys = inner.flatMap((n) =>
+      ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) ? [ts.isStringLiteral(n.name) ? n.name.text : n.name.getText()] : []
+    );
     if (keys.includes('CM_READ_MODE')) red.push('CM_READ_MODE is set');
     if (index === at) return;
     for (const key of keys) if (listed.has(key)) red.push(`${key} is written outside the list`);
-    if (index > at && ts.isSpreadAssignment(element) && keys.length === 0) red.push('an unreadable spread follows the list');
+    const opaque = keys.length === 0 || inner.slice(1).some(ts.isSpreadAssignment);
+    if (index > at && ts.isSpreadAssignment(element) && opaque) red.push('an unreadable spread follows the list');
   });
   return red;
 }
@@ -135,6 +145,22 @@ describe('Issue #5062: each forgotten step is red', () => {
     expect(unknownPlaces(SOURCES, rows).join()).toContain('CM_OPENCODE_V2_DIR is not listed');
   });
 
+  it('any single row taken out of the list', () => {
+    const silent = E2E_STATE_ROWS.filter((row) => unknownPlaces(SOURCES, E2E_STATE_ROWS.filter((r) => r !== row)).length === 0);
+    expect(silent.map((row) => row.name)).toEqual([]);
+  });
+
+  it('every way of writing the home .commandmate', () => {
+    for (const text of [
+      "join(homedir(), '.commandmate/new.json');",
+      '`${homedir()}/.commandmate/new.json`;',
+      "const script = 'cat \"$HOME/.commandmate/new\"';",
+      "join(process.env.HOME ?? '', '.commandmate', 'new');",
+    ]) {
+      expect(added(text), text).toHaveLength(1);
+    }
+  });
+
   it('a setting, or a home site, nobody listed', () => {
     expect(added('process.env.CM_NEW_STATE_DIR;')).toEqual(['src/lib/added.ts: CM_NEW_STATE_DIR is not listed']);
     expect(added("join(homedir(), '.commandmate', 'new');")).toHaveLength(1);
@@ -148,11 +174,17 @@ describe('Issue #5062: each forgotten step is red', () => {
     expect(configFaults(CONFIG.replace(SPREAD, ''))).toContain('E2E_STATE_ENV is not spread');
     expect(configFaults(CONFIG.replace(SPREAD, `${SPREAD} CM_LOG_DIR: 'x',`))).toEqual(['CM_LOG_DIR is written outside the list']);
     expect(configFaults(CONFIG.replace(SPREAD, `${SPREAD} ...process.env,`))).toEqual(['an unreadable spread follows the list']);
+    const nested = CONFIG.replace(SPREAD, `${SPREAD} ...{ A: '1', ...process.env },`);
+    expect(configFaults(nested)).toEqual(['an unreadable spread follows the list']);
+    const quoted = CONFIG.replace(SPREAD, `${SPREAD} 'CM_LOG_DIR': 'x', 'CM_READ_MODE': 'off',`);
+    expect(configFaults(quoted)).toEqual(['CM_LOG_DIR is written outside the list', 'CM_READ_MODE is set']);
+    expect(Object.isFrozen(env)).toBe(true);
   });
 
   it('a value under ~/.commandmate, a missing one, or CM_READ_MODE', () => {
     expect(unsafeValues({ ...env, CM_FLOW_DIR: `${HOME}/.commandmate/flow` })).toEqual(['CM_FLOW_DIR is under the real ~/.commandmate']);
     expect(unsafeValues({ ...env, CM_FLOW_DIR: '' })).toEqual(['CM_FLOW_DIR is not an absolute path']);
     expect(unsafeValues({ ...env, CM_READ_MODE: 'off' })).toEqual(['CM_READ_MODE is set']);
+    expect(unsafeValues({ ...env, CODEX_HOME: `${HOME}/.codex` })).toEqual(['CODEX_HOME is outside the E2E state dir and tmp']);
   });
 });

@@ -50,30 +50,31 @@ export const E2E_STATE_ROWS: readonly E2EStateRow[] = [
   moved('CM_AGENT_ROLE_ANTIGRAVITY_AGENTS_DIR', '~/.gemini/config/agents', under('antigravity-agents'), VITEST),
   // The E2E server's own default, named so that a value from outside cannot replace it.
   moved('CM_AUTO_YES_SHUTDOWN_RECORD_PATH', '<CM_DB_PATH>.auto-yes-shutdown.json', under('cm-e2e.db.auto-yes-shutdown.json'), VITEST),
+  // A value from outside would let /api/remote/pair read, and consume, a real pairing.
+  moved('CM_REMOTE_PAIRING_FILE', 'unset', under('remote-pairing.json'), VITEST),
   kept('CM_VERIFY_LOCK_ROOT', '~/.commandmate/locks', 'A lock: it only works when the whole machine shares one.', VITEST),
   kept('CM_VERIFY_WORKTREE_INDEX_ROOT', '~/.commandmate/worktree-index', 'Numbers unique on the machine: one registry for everyone.', VITEST),
   kept('CM_RUN_LOCK_DIR', '/tmp/commandmate-run.lock', 'A machine-wide run lock of UAT and agent-health; the server does not take it.', VITEST),
   kept('CM_ANTIGRAVITY_NOTICE_DIR', '~/.commandmate or the package root', 'A test-only record of a CLI notice; the server does not write it.', NONE),
   kept('CM_PRODUCT_PUBLISH_DIR', '/Users/Shared/commandmate-check', 'Written by scripts/agent-health, not by the server.', VITEST),
-  kept('CM_REMOTE_PAIRING_FILE', 'unset', 'Unset means no pairing; only `commandmate remote` names a file.', VITEST),
   kept('CM_REMOTE_SHARED_DIR', '~/.commandmate', 'Read only inside a Vitest worker.', VITEST),
   kept('CM_TEST_DB_ROOT', 'unset', 'Read only by the database guard under test.', VITEST),
   kept('CM_VERIFY_TEST_HANDOFF_DIR', 'unset', 'A test seam; unset, nothing happens.', NONE),
 ];
 
 /** The values `playwright.config.ts` spreads into `webServer.env`; they win over the outer environment. */
-export function buildE2EStateEnv(stateDir: string, tmpDir: string, rows = E2E_STATE_ROWS): Record<string, string> {
-  return Object.fromEntries(rows.flatMap((row) => (row.e2e ? [[row.name, row.e2e(stateDir, tmpDir)]] : [])));
+export function buildE2EStateEnv(stateDir: string, tmpDir: string, rows = E2E_STATE_ROWS): Readonly<Record<string, string>> {
+  return Object.freeze(Object.fromEntries(rows.flatMap((row) => (row.e2e ? [[row.name, row.e2e(stateDir, tmpDir)]] : []))));
 }
 
-/** `.commandmate` paths built from the home directory in `src/` and `server.ts`: [file, how many, why]. */
+/** Literals naming a home `.commandmate` in `src/` and `server.ts`: [file, how many, why]. */
 export const HOME_COMMANDMATE_SITES: readonly (readonly [string, number, string])[] = [
   ['src/cli/utils/antigravity-notice.ts', 1, 'CLI notice record (CM_ANTIGRAVITY_NOTICE_DIR).'],
   ['src/cli/utils/env-setup.ts', 2, 'Install defaults; the database is moved by CM_DB_PATH.'],
   ['src/cli/utils/install-context.ts', 2, 'Config directory of a global install; no variable moves it.'],
   ['src/cli/utils/remote-state.ts', 1, '`commandmate remote` records; the server only reads them at start.'],
   ['src/lib/agent-health/claude3-reservation.ts', 1, 'agent-health only; no variable moves it.'],
-  ['src/lib/agent-roles/artifacts.ts', 1, 'CM_AGENT_ROLE_ARTIFACTS_DIR.'],
+  ['src/lib/agent-roles/artifacts.ts', 2, 'CM_AGENT_ROLE_ARTIFACTS_DIR, and a list of state directory names that is only compared.'],
   ['src/lib/db/db-migration-path.ts', 1, 'A legacy database looked for at migration; no variable moves it.'],
   ['src/lib/db/db-path-resolver.ts', 1, 'CM_DB_PATH.'],
   ['src/lib/hooks/hook-settings-generator.ts', 1, 'CM_AGENT_HOOKS_DIR.'],
@@ -83,7 +84,7 @@ export const HOME_COMMANDMATE_SITES: readonly (readonly [string, number, string]
   ['src/lib/remote/cloudflare.ts', 1, 'Tunnel pidfile of `commandmate remote`; not read from the environment.'],
   ['src/lib/session/opencode-session-store.ts', 1, 'CM_OPENCODE_SESSION_FILE.'],
   ['src/lib/tmux/read-mode.ts', 1, 'Read mode pager script: the key binding names this path; no variable moves it.'],
-  ['src/lib/tmux/session-hook-scripts.ts', 1, 'CM_TMUX_SCRIPT_DIR.'],
+  ['src/lib/tmux/session-hook-scripts.ts', 2, 'CM_TMUX_SCRIPT_DIR; `$HOME/.commandmate/bin` inside a script is not moved (it only reads the pager).'],
   ['src/lib/verification/env-snapshot.ts', 1, 'Reads entry names only.'],
   ['src/lib/verification/machine-lock-sync-core.generated.ts', 1, 'CM_VERIFY_LOCK_ROOT (shared).'],
   ['src/lib/verification/machine-lock.ts', 1, 'CM_VERIFY_LOCK_ROOT (shared).'],
