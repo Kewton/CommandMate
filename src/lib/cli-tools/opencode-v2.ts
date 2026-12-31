@@ -313,9 +313,10 @@ const DIALOG_TITLE_MAX_SLACK_COLUMNS = 16;
  *  - the capture has no colours, or the theme paints no box;
  *  - its title is 48 columns or more (at 80 columns);
  *  - an emoji sequence (a character + FE0F, a keycap, a skin tone, a ZWJ sequence) is
- *    left of the title: its columns are counted wrong, and the box's edges move;
- *  - a painted block in the reply has more rows than the dialog and a row ending in `esc`
- *    among its first three: that block is read in the dialog's place;
+ *    left of the title or in it: its columns are counted wrong, and the box's edges move;
+ *  - a painted block in the reply has as many rows as the dialog or more (blocks with the
+ *    same edges count as one) and a row ending in `esc` among its first three: that block
+ *    is read in the dialog's place;
  *  - the column just left of the box holds `│`, `┃` or `╹`.
  * The other way, a painted block in a reply, of any width, is taken for a dialog and the
  * send refused when one of its first three rows is `<text>  esc` and the block is wider
