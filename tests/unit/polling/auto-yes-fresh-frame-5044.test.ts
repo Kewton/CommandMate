@@ -115,13 +115,14 @@ vi.mock('@/lib/polling/auto-yes-policy', async (importOriginal) => {
   };
 });
 
-/** Lets a row take something out of the reading the sender makes of the screen. */
-const reading = vi.hoisted(() => ({ dropApprovalTarget: false }));
+/** Lets a row take something out of the reading the sender makes of the screen, or make that reading fail. */
+const reading = vi.hoisted(() => ({ dropApprovalTarget: false, failsAfterForeground: false }));
 vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/polling/auto-yes-dialog-gate')>();
   return {
     ...actual,
     assessPromptAnswerability: (...args: Parameters<typeof actual.assessPromptAnswerability>) => {
+      if (reading.failsAfterForeground && pane.foregroundRead) throw new TypeError('the reader failed');
       const read = actual.assessPromptAnswerability(...args);
       if (!reading.dropApprovalTarget || !read.promptCheck.promptData) return read;
       const { approvalTarget: _dropped, ...promptData } = read.promptCheck.promptData;
@@ -397,6 +398,7 @@ beforeEach(() => {
   resetInstanceInputLocks();
   contract.override = null;
   reading.dropApprovalTarget = false;
+  reading.failsAfterForeground = false;
   resetPane();
 });
 
@@ -750,6 +752,89 @@ describe('[#5044] behind another writer', () => {
   });
 });
 
+describe('[#5044] a screen that was read, and one that could not be', () => {
+  /** The records of answers that were not typed, whole. */
+  const notDelivered = (): unknown[] =>
+    mockLogger.info.mock.calls.filter(([name]) => name === NOT_DELIVERED).map(([, fields]) => fields);
+
+  it.each(TICK_PATHS)('%s: the reader failing on it is an error, not a screen that could not be read', async (rowPath) => {
+    const { tool, screen } = SPECS[rowPath];
+    resetPane(screen);
+    const state = enable(tool);
+    if (tool === 'antigravity') receipt();
+    reading.failsAfterForeground = true;
+    expect(await tickOn(state, screen)).toMatchObject({ result: 'error', keys: [], skip: '-' });
+    expect(state.consecutiveErrors).toBe(1);
+    expect(notDelivered()).toEqual([]);
+    reading.failsAfterForeground = false;
+    expect(await tickOn(state, screen)).toMatchObject({ result: 'responded', keys: KEYS[rowPath] });
+  });
+
+  it.each(['digit', 'arrow-claude'] as const)('%s: why tmux could not read it is in the record of the answer', async (rowPath) => {
+    const { tool, screen } = SPECS[rowPath];
+    const of = { worktreeId: WT, cliToolId: tool, instanceId: tool };
+    const state = enable(tool);
+    resetPane(screen);
+    pane.after = () => {
+      throw new Error('Failed to capture pane: no server running');
+    };
+    expect((await tickOn(state, screen)).keys).toEqual([]);
+    expect(notDelivered()).toEqual([{ ...of, skip: 'recheck-failed', error: 'Failed to capture pane: no server running' }]);
+
+    // With no failure to tell of, and for a screen that was read, the record is as it was.
+    mockLogger.info.mockClear();
+    resetPane(screen, '');
+    await tickOn(state, screen);
+    resetPane(screen, NO_QUESTION);
+    await tickOn(state, screen);
+    expect(notDelivered()).toStrictEqual([{ ...of, skip: 'recheck-failed' }, { ...of, skip: 'target-changed' }]);
+  });
+});
+
+describe('[#5044] from the screen being read to the first key', () => {
+  it.each(['digit', 'arrow-claude'] as const)('%s: the key is on the pane before anything can draw another question', async (rowPath) => {
+    const spec = SPECS[rowPath];
+    resetPane(spec.screen);
+    let drawn!: () => void;
+    const another = new Promise<void>((resolve) => {
+      drawn = resolve;
+    });
+    // Queued as the capture comes back: the first thing to run once the answer lets go of the thread.
+    pane.duringReread = () => {
+      pane.duringReread = null;
+      setImmediate(() => {
+        pane.log.push('another question');
+        pane.after = () => spec.edits.question!(spec.screen);
+        drawn();
+      });
+    };
+    const done = await tickOn(enable(spec.tool), spec.screen);
+    await another;
+    expect(done).toMatchObject({ result: 'responded', keys: KEYS[rowPath] });
+    const firstKey = done.log.findIndex((entry) => entry.startsWith('key:'));
+    expect(firstKey).toBeGreaterThan(-1);
+    expect(firstKey).toBeLessThan(done.log.indexOf('another question'));
+  });
+});
+
+describe('[#5044] a screen that takes no number in its place', () => {
+  it.each([
+    ['text-copilot', '../unit/lib/detection/fixtures/copilot-live-1885/model-picker.txt'],
+    // Read as a question, and refused by the gate: a list in claude's reply.
+    ['arrow-claude', 'claude-idle-numbered-list-2457/reply-numbered-list-repaint.txt'],
+    ['digit', 'command-code-plan-review-2763/plan-review-action-focus-approve.txt'],
+  ] as const)('%s: %s gets no key, nor does it on the next tick', async (rowPath, name) => {
+    const { tool, screen } = SPECS[rowPath];
+    const another = fixture(name);
+    const state = enable(tool);
+    resetPane(screen, another);
+    expect(await tickOn(state, screen)).toMatchObject({ result: 'no_answer', keys: [], skip: 'target-changed' });
+    resetPane(another);
+    expect((await tickOn(state, another)).keys).toEqual([]);
+    expect(state.consecutiveErrors).toBe(0);
+  });
+});
+
 describe('[#5044] the cursor', () => {
   it.each([
     // The row the cursor rests on: a nudge that ends where it began, then Enter.
@@ -907,6 +992,32 @@ describe('[#5044] what approval is asked for, on one side only', () => {
       resetPane(screen);
       const oneRow = { ...decided, approvalTarget: decided.approvalTarget?.replace(/\s+/g, ' ') } as PromptData;
       expect(await sent(rechecking(direct(rowPath, oneRow)))).toMatchObject({ keys: [], skip: 'target-changed' });
+    },
+  );
+});
+
+describe('[#5044] what approval is asked for, its top cut off on the second reading only', () => {
+  /** As many rows above a `(y/n)` as its reader takes, and one more. */
+  const whole = [...Array.from({ length: 12 }, (_, i) => `  step ${i}`), 'Do you want to proceed? (y/n)', ''].join('\n');
+  const cut = `  rm -rf build\n${whole}`;
+
+  it.each(['yes-gemini', 'yes-vibe', 'yes-command-code', 'yes-agy'] as const)(
+    '%s: one more row above — nothing typed, and the next tick answers',
+    async (rowPath) => {
+      const { tool } = SPECS[rowPath];
+      const [decided, now] = [promptOn(tool, whole), promptOn(tool, cut)];
+      // The premise: the rows that were read are the same, and only the second says there were more.
+      expect(now.approvalTarget).toBe(decided.approvalTarget);
+      expect([decided.approvalTargetCompleteness, now.approvalTargetCompleteness]).toEqual([undefined, 'truncated']);
+
+      resetPane(whole, cut);
+      const state = enable(tool);
+      if (tool === 'antigravity') receipt();
+      expect(await tickOn(state, whole)).toMatchObject({ result: 'no_answer', keys: [], skip: 'target-changed' });
+      expect(state.consecutiveErrors).toBe(0);
+      // Cut off on both readings is the same question.
+      resetPane(cut);
+      expect(await tickOn(state, cut)).toMatchObject({ result: 'responded', keys: KEYS[rowPath] });
     },
   );
 });

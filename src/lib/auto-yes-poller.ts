@@ -575,6 +575,8 @@ function settleFailedTick(
       cliToolId,
       instanceId,
       skip: (error as { skip?: unknown }).skip,
+      // Issue #5044: why the screen could not be read again, when tmux said.
+      ...(error.cause !== undefined ? { error: getErrorMessage(error.cause) } : {}),
     });
     return 'no_answer';
   }

@@ -696,12 +696,16 @@ function alignedApprovalTarget(prompt: MultipleChoicePromptData, approvalTarget:
  * approval is asked for is compared character by character, so a command that
  * differs by an indent or a space is another one. Only the option rows' gutters
  * are made the same first, because the cursor moves them. When neither reading's
- * option rows can be told, the looser comparison is what is left.
+ * option rows can be told, the looser comparison is what is left. A target whose
+ * top is cut off on this reading and was not on the tick's has rows the tick
+ * never saw, however alike the rest is.
  */
 function sameQuestion(decided: PromptData, now: PromptData): boolean {
   if (decided.type !== now.type || !sameText(decided.question, now.question)) return false;
   const [before, after] = [decided.approvalTarget, now.approvalTarget];
   if ((before === undefined) !== (after === undefined)) return false;
+  // Not the whole value: only the tick can know `top-unknown`.
+  if (now.approvalTargetCompleteness === 'truncated' && decided.approvalTargetCompleteness !== 'truncated') return false;
   if (decided.type !== 'multiple_choice' || now.type !== 'multiple_choice') return before === after;
   if (decided.options.length !== now.options.length) return false;
   const sameOptions = decided.options.every(
@@ -746,31 +750,34 @@ function routeStillHolds(
  * `refusal`: the two differ under `CM_AUTOYES_DIALOG_GATE`.
  *
  * @throws {PromptAnswerNotDeliveredError} `recheck-failed` when the screen could
- *   not be read; `target-changed` when it does not ask the same question, or not
- *   in a way the chosen route answers
+ *   not be read (`cause`: the capture's own failure, when it had one);
+ *   `target-changed` when it does not ask the same question, or not in a way the
+ *   chosen route answers. A failure in making sense of a screen that was read is
+ *   neither, and is thrown as it is
  */
 async function rereadBeforeFirstKey(params: SendPromptAnswerParams, route: AnswerRoute): Promise<PromptData | null> {
   const { recheckLines, sessionName, cliToolId, promptData } = params;
   if (recheckLines === undefined) return null;
-  let now: PromptData | null = null;
+  let captured: string;
   try {
-    const capture = sliceOutput(await capturePane(sessionName, recheckLines), recheckLines);
-    if (capture === '') throw new Error('tmux did not answer');
-    const { promptCheck } = assessPromptAnswerability(cliToolId, capture);
-    const read = promptCheck.isPrompt ? promptCheck.promptData : undefined;
-    if (read !== undefined && promptData !== undefined) {
-      const frame = normalizeFrame(capture, cliToolId);
-      const asked =
-        evaluateAutoYesDialogGate(cliToolId, read.type, frame).allowed &&
-        sameQuestion(promptData, read) &&
-        routeStillHolds(params, route, read, frame);
-      if (asked) now = read;
-    }
-  } catch {
-    throw new PromptAnswerNotDeliveredError('recheck-failed', sessionName);
+    captured = await capturePane(sessionName, recheckLines);
+  } catch (cause: unknown) {
+    throw Object.assign(new PromptAnswerNotDeliveredError('recheck-failed', sessionName), { cause });
   }
-  if (now === null) throw new PromptAnswerNotDeliveredError('target-changed', sessionName);
-  return now;
+  // `''` is a capture that was cut off, not an empty pane.
+  if (captured === '') throw new PromptAnswerNotDeliveredError('recheck-failed', sessionName);
+  const capture = sliceOutput(captured, recheckLines);
+  const { promptCheck } = assessPromptAnswerability(cliToolId, capture);
+  const now = promptCheck.isPrompt ? promptCheck.promptData : undefined;
+  if (now !== undefined && promptData !== undefined) {
+    const frame = normalizeFrame(capture, cliToolId);
+    const asked =
+      evaluateAutoYesDialogGate(cliToolId, now.type, frame).allowed &&
+      sameQuestion(promptData, now) &&
+      routeStillHolds(params, route, now, frame);
+    if (asked) return now;
+  }
+  throw new PromptAnswerNotDeliveredError('target-changed', sessionName);
 }
 
 /**
