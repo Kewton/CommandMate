@@ -5,7 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { installBench, place, startBash, untilOr, outVars, type Bash } from './lock-bash-generation-bench-4559';
+import { installBench, place, startBash, untilOr, untilReached, reachedWith, outVars, type Bash } from './lock-bash-generation-bench-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -22,12 +22,45 @@ function holdLoopUntilReached(b: Bash, stage: string, limitMs = 20000): void {
 }
 
 describe('a variable read at a pause (#4956)', () => {
+  it('[positive control] is missing when the signal file alone is waited for and the pipe has not been read', async () => {
+    const b = startBash('head', place('4956p'), 'vr', 'echo "TOKEN=t1"; lock_test_pause held', { CM_VERIFY_TEST_HANDOFF: 'pause:held' });
+    holdLoopUntilReached(b, 'held');
+    expect(await untilOr(b, () => b.reached('held'))).toBe(true);
+    expect(outVars(b.out()).TOKEN).toBeUndefined();
+    b.go('held');
+    await b.exited;
+  });
+
   it('is there when the signal file is seen before the pipe has been read', async () => {
     const b = startBash('head', place('4956a'), 'vr', 'echo "TOKEN=t1"; lock_test_pause held', { CM_VERIFY_TEST_HANDOFF: 'pause:held' });
     holdLoopUntilReached(b, 'held');
-    expect(await untilOr(b, () => b.reached('held'))).toBe(true);
+    expect(await untilReached(b, 'held', 'TOKEN')).toBe(true);
     expect(outVars(b.out()).TOKEN).toBe('t1');
     b.go('held');
+    await b.exited;
+  });
+
+  it('a line cut before its newline has not arrived', async () => {
+    const b = startBash('head', place('4956c'), 'vr', 'printf "TOKEN=t"; lock_test_pause held', { CM_VERIFY_TEST_HANDOFF: 'pause:held' });
+    expect(await untilOr(b, () => b.reached('held') && b.out() === 'TOKEN=t')).toBe(true);
+    expect(reachedWith(b, 'held', 'TOKEN')).toBe(false);
+    b.go('held');
+    await b.exited;
+  });
+
+  it('a signal file without the line is not enough', async () => {
+    const b = startBash('head', place('4956n'), 'vr', 'echo "OTHER=1"; lock_test_pause held', { CM_VERIFY_TEST_HANDOFF: 'pause:held' });
+    expect(await untilOr(b, () => b.reached('held') && b.out() === 'OTHER=1\n')).toBe(true);
+    expect(reachedWith(b, 'held', 'TOKEN')).toBe(false);
+    b.go('held');
+    await b.exited;
+  });
+
+  it('the line without the signal file is not enough', async () => {
+    const b = startBash('head', place('4956s'), 'vr', 'echo "TOKEN=t1"; lock_test_pause other', { CM_VERIFY_TEST_HANDOFF: 'pause:other' });
+    expect(await untilOr(b, () => b.reached('other') && b.out() === 'TOKEN=t1\n')).toBe(true);
+    expect(reachedWith(b, 'held', 'TOKEN')).toBe(false);
+    b.go('other');
     await b.exited;
   });
 });

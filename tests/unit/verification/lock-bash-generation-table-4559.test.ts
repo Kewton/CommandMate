@@ -35,6 +35,7 @@ import {
   startBash,
   runBash,
   untilOr,
+  untilReached,
   outVars,
   namedPoint,
   G,
@@ -177,6 +178,7 @@ const RUNS: Record<RowId, (impl: Impl) => Promise<Obs>> = {
       b.go('gen-owner-tmp#1');
     }
     await b.exited;
+    if (outVars(b.out()).rc !== '0' || (impl === 'head' && endOf(chain, 1) !== 'dead')) console.error(`S11 ${impl} bash stderr: ${b.err()}`);
     return { rc: Number(outVars(b.out()).rc), gen: genOfToken(chain, outVars(b.out()).TOKEN), g1end: endOf(chain, 1) };
   },
   async S12(impl) {
@@ -390,7 +392,7 @@ lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" $$ 2222; echo "SECOND=$LHO_STAGE"`,
     const b = startBash(impl, p, 'vr', `${VR_ACQ('x')}; lock_test_pause acquired; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" $$ 3333; lock_test_pause handed`, { CM_VERIFY_TEST_HANDOFF: 'pause:acquired,pause:handed' });
     let mirrored = false;
     let handoffMirrored = false;
-    if (await untilOr(b, () => b.reached('acquired'))) {
+    if (await untilReached(b, 'acquired', 'TOKEN')) {
       const token = outVars(b.out()).TOKEN;
       const beacon = fs.readFileSync(path.join(p.root, 'x.lock', 'owner'), 'utf8');
       mirrored = beacon.includes(`"token":"${token}"`) && beacon.includes('"g":1') && genOfToken(namedChain(p, 'x'), token) === G(1);
@@ -503,7 +505,7 @@ lock_release_held "$L"; echo "LRH=$LRH_RESULT"`,
     try {
       let sameDir = false;
       let jsBusy = false;
-      if (await untilOr(b, () => b.reached('held'))) {
+      if (await untilReached(b, 'held', 'TOKEN')) {
         const token = outVars(b.out()).TOKEN;
         const js = lockSync.genDirOf(lockPath);
         const ts = tsCore.genDirOf(lockPath);
@@ -656,7 +658,7 @@ lock_release_held "$L"; echo "FIRST=$LRH_RESULT"`,
     let bGenOpen = false;
     if (await untilOr(a, () => a.reached('again'))) {
       const b = startBash(impl, pb, 'ml', `${body}; echo "TOKEN=$LOCK_TOKEN"; lock_test_pause held`, { CM_VERIFY_TEST_HANDOFF: 'pause:held', CM_VERIFY_TEST_HANDOFF_DIR: pb.pause });
-      if (await untilOr(b, () => b.reached('held'))) {
+      if (await untilReached(b, 'held', 'TOKEN')) {
         a.go('again');
         await a.exited;
         const token = outVars(b.out()).TOKEN;
