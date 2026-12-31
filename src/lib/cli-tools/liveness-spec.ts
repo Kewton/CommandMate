@@ -50,6 +50,7 @@ import {
   OPENCODE_PROMPT_AFTER_RESPONSE,
   OPENCODE_SELECTION_LIST_PATTERN,
   OPENCODE_THINKING_PATTERN,
+  OPENCODE_V2_BOX_FOOTER_PATTERN,
   OPENCODE_V2_FOOTER_PATTERN,
   OPENCODE_V2_IDLE_COMPOSER_PATTERN,
   OPENCODE_V2_THINKING_PATTERN,
@@ -280,13 +281,16 @@ const LIVENESS_SPECS: Record<CLIToolType, ToolLivenessSpec> = {
   },
 
   /**
-   * OpenCode V2 2.0.18 — measured at 80x200 (Issue #2934).
+   * OpenCode V2 2.0.18 — measured at 80x200 (Issue #2934) — and 2.4.4 at
+   * 40 to 80 columns (Issue #4705).
    *
-   * The footer (`… ctrl+p commands`) is drawn on every frame the TUI paints,
-   * before and after a turn and while one runs, so it alone carries liveness;
-   * the placeholder and the running hint are listed as well so a frame with
-   * either is not taken for a shell. None of the three can be matched by a
-   * shell prompt. After the TUI exits the alternate screen is gone and only the
+   * At 80 columns the footer (`… ctrl+p commands`) is drawn on nearly every
+   * frame the TUI paints, before and after a turn and while one runs; the
+   * placeholder and the running hint are listed as well so a frame with either
+   * is not taken for a shell. A narrow pane, or a long usage column, drops
+   * those words: there the box, its border and its footer's row are read
+   * together. None of the four can be matched by a shell prompt at the start
+   * of its row. After the TUI exits the alternate screen is gone and only the
    * shell's rows remain, which is what makes the verdict flip.
    */
   'opencode-v2': {
@@ -296,6 +300,7 @@ const LIVENESS_SPECS: Record<CLIToolType, ToolLivenessSpec> = {
       OPENCODE_V2_IDLE_COMPOSER_PATTERN,
       OPENCODE_V2_FOOTER_PATTERN,
       OPENCODE_V2_THINKING_PATTERN,
+      OPENCODE_V2_BOX_FOOTER_PATTERN,
     ],
   },
 
