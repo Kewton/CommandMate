@@ -27,6 +27,7 @@
  * Issue #3510: フッターは共通の設定メニュー（`SettingsMenu`）を開くボタン 1 つ。設定・言語・テーマ・ログアウトはメニューの中。
  * Issue #3512: PC の上部はロゴ＋開閉 → New task → 検索（⌘K）→ 移動先 3 行（`SidebarTopControls`）。
  * Issue #3515: スマホの引き出しも同じ並び。開閉は「閉じる（×）」、キー表示なし（`SidebarTopControls drawer`）。
+ * Issue #5049: the hover-freeze holds order and membership only; each row is drawn from the live list.
  */
 
 'use client';
@@ -114,6 +115,18 @@ const SIDEBAR_SCROLL_TOP_STORAGE_KEY = 'mcbd-sidebar-scroll-top';
  * Applied to the sync button icon (Issue #946).
  */
 const HEADER_ICON_CLASS = 'w-4 h-4';
+
+/**
+ * Issue #5049: the row to draw at a place the (possibly frozen) list decided.
+ * Apply only AFTER sorting / filtering / grouping — live rows fed into those
+ * would move under the pointer. A row gone from the live list keeps its copy.
+ */
+function liveRow(
+  row: SidebarBranchItem,
+  liveBranchById: ReadonlyMap<string, SidebarBranchItem>
+): SidebarBranchItem {
+  return liveBranchById.get(row.id) ?? row;
+}
 
 /** In-memory cache used across client-side remounts */
 let lastSidebarScrollTop = 0;
@@ -266,8 +279,9 @@ export const Sidebar = memo(function Sidebar() {
   const branchItems = useMemo(() => visibleWorktrees.map(toBranchItem), [visibleWorktrees]);
 
   // Issue #3509: the live rows by id. The hover-freeze below holds the list
-  // ORDER, so the rows it renders can be stale; whether a detached row folds
-  // into "Other" is decided on these instead.
+  // ORDER, so the rows it holds can be stale; whether a detached row folds
+  // into "Other" is decided on these instead, and (Issue #5049) every row is
+  // drawn from these (see `liveRow`).
   const liveBranchById = useMemo(
     () => new Map(branchItems.map((item) => [item.id, item])),
     [branchItems]
@@ -452,12 +466,25 @@ export const Sidebar = memo(function Sidebar() {
 
   // Issue #2656: one row per agent instance. Built from the same filtered,
   // hover-frozen list as the flat view, so search and the freeze apply as-is.
+  // Issue #5049: once sorted, each row is drawn from the live row of the same
+  // key; an instance added while frozen waits for the release.
+  // The live rows are memoised apart, so the deferred list catching up hands
+  // the memoized rows the same objects again.
+  const liveSessionRowByKey = useMemo(
+    () =>
+      new Map(
+        (viewMode === 'sessions' ? buildSessionRows(branchItems) : []).map((row) => [row.key, row])
+      ),
+    [viewMode, branchItems]
+  );
   const sessionRows = useMemo(
     () =>
       viewMode === 'sessions'
-        ? sortSessionRows(buildSessionRows(flatBranches), sortKey, sortDirection)
+        ? sortSessionRows(buildSessionRows(flatBranches), sortKey, sortDirection).map(
+            (row) => liveSessionRowByKey.get(row.key) ?? row
+          )
         : [],
-    [viewMode, flatBranches, sortKey, sortDirection]
+    [viewMode, flatBranches, liveSessionRowByKey, sortKey, sortDirection]
   );
 
   // Persist groupCollapsed to localStorage
@@ -776,7 +803,7 @@ export const Sidebar = memo(function Sidebar() {
           flatBranches.map((branch) => (
             <BranchListItem
               key={branch.id}
-              branch={branch}
+              branch={liveRow(branch, liveBranchById)}
               isSelected={branch.id === selectedWorktreeId}
               onClick={() => handleBranchClick(branch.id)}
             />
@@ -846,7 +873,7 @@ function SortableGroupItem({
   isDragDisabled: boolean;
   /** The filter field is in use: "Other" opens (Issue #3509) */
   isFiltering: boolean;
-  /** Current rows by id, for the "Other" decision under the hover-freeze */
+  /** Current rows by id: what is drawn, and the "Other" decision, under the hover-freeze */
   liveBranchById: ReadonlyMap<string, SidebarBranchItem>;
   /** Rows held outside "Other" until the hover-freeze ends, or null */
   stickyShownIds: ReadonlySet<string> | null;
@@ -894,7 +921,7 @@ function SortableGroupItem({
         shown.map((branch) => (
           <BranchListItem
             key={branch.id}
-            branch={branch}
+            branch={liveRow(branch, liveBranchById)}
             isSelected={branch.id === selectedWorktreeId}
             onClick={() => onBranchClick(branch.id)}
             showRepositoryName={false}
@@ -902,7 +929,7 @@ function SortableGroupItem({
         ))}
       {isExpanded && other.length > 0 && (
         <OtherBranchesGroup
-          branches={other}
+          branches={other.map((branch) => liveRow(branch, liveBranchById))}
           selectedWorktreeId={selectedWorktreeId}
           onBranchClick={onBranchClick}
           forceExpanded={isFiltering}
