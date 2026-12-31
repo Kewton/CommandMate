@@ -11,7 +11,7 @@
  * Issue #3863: Added the answer mode (おまかせ `recommended` / 慎重 `careful`)
  * Issue #3823: For a tool Auto-Yes does not support, one sentence saying so stands
  *   in for everything that says what is answered (the feature list, the answer
- *   mode, the long-duration note)
+ *   mode, the long-duration note, the risk of automatic responses). The disclaimer stays
  */
 
 'use client';
@@ -274,12 +274,15 @@ export function AutoYesConfirmDialog({
           )}
         </div>
 
-        <div className="text-sm text-foreground">
-          <p className="font-medium mb-2">{t('aboutRisks')}</p>
-          <p>
-            {t('riskWarning')}
-          </p>
-        </div>
+        {/* Issue #3823: the risk of automatic responses, which an unsupported tool never gets */}
+        {!unsupported && (
+          <div className="text-sm text-foreground">
+            <p className="font-medium mb-2">{t('aboutRisks')}</p>
+            <p>
+              {t('riskWarning')}
+            </p>
+          </div>
+        )}
 
         <div className="bg-warning-subtle border-l-4 border-warning p-3">
           <p className="text-sm text-warning-foreground">

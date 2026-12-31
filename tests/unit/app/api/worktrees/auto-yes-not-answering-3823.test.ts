@@ -107,6 +107,18 @@ let db: Database.Database;
 // Without a declared plan the tool policy refuses antigravity's Auto-Yes (#4436).
 withUsageDeclaration('api-key');
 
+/** The worktree row, with `tool` as its default agent. */
+function saveWorktree(tool: CLIToolType): void {
+  upsertWorktree(db, {
+    id: WT,
+    name: WT,
+    path: `/nonexistent-3823/${WT}`,
+    repositoryPath: '/nonexistent-3823',
+    repositoryName: 'repo',
+    cliToolId: tool,
+  } as Worktree);
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   clearAllAutoYesStates();
@@ -116,14 +128,7 @@ beforeEach(async () => {
   runMigrations(db);
   const { setMockDb } = await import('@/lib/db/db-instance');
   setMockDb(db);
-  upsertWorktree(db, {
-    id: WT,
-    name: WT,
-    path: `/nonexistent-3823/${WT}`,
-    repositoryPath: '/nonexistent-3823',
-    repositoryName: 'repo',
-    cliToolId: 'claude',
-  } as Worktree);
+  saveWorktree('claude');
   setAgentInstances(
     db,
     WT,
@@ -191,6 +196,13 @@ describe.each(UNSUPPORTED)('[#3823] %s: on, and not answering', (tool) => {
     expect(whole.agents).toEqual({ [tool]: entry });
     // The top level is the worktree's default agent, claude, which is off.
     expect(whole).not.toHaveProperty('notAnswering');
+  });
+
+  it('as the worktree\'s default agent: the top level of a GET that names no target', async () => {
+    saveWorktree(tool);
+    setAutoYesEnabled(WT, tool, true, HOUR_MS);
+
+    expect(await get()).toMatchObject({ enabled: true, cliToolId: tool, notAnswering: NOT_SUPPORTED });
   });
 
   it('the worktree list', async () => {

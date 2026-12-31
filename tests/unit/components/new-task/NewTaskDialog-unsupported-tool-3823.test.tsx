@@ -132,15 +132,21 @@ function worktreesWith(...armed: string[]) {
 const field = (): HTMLElement => screen.getByText('Auto-Yes', { selector: 'label' }).parentElement!;
 
 const LANGUAGES = [
-  { language: 'ja', notice: 'Auto-Yes はこの道具の確認に答えません（非対応）', promises: /自動で答え|おまかせ|慎重/ },
+  {
+    language: 'ja',
+    notice: 'Auto-Yes はこの道具の確認に答えません（非対応）',
+    promises: /自動で答え|自動応答|おまかせ|慎重/,
+    risk: '自動応答により、意図しない操作',
+  },
   {
     language: 'en',
     notice: 'Auto-Yes does not answer the confirmations of this tool (not supported)',
-    promises: /are answered|answered automatically|Careful|Recommended/i,
+    promises: /are answered|answered automatically|Automatic responses|Careful|Recommended/i,
+    risk: 'Automatic responses may result in unintended operations',
   },
 ] as const;
 
-describe.each(LANGUAGES)('[#3823] NewTaskDialog in $language', ({ language, notice, promises }) => {
+describe.each(LANGUAGES)('[#3823] NewTaskDialog in $language', ({ language, notice, promises, risk }) => {
   beforeEach(() => {
     locale.current = language;
   });
@@ -156,6 +162,7 @@ describe.each(LANGUAGES)('[#3823] NewTaskDialog in $language', ({ language, noti
 
       expect(screen.getByTestId('new-task-auto-yes-unsupported').textContent).toContain(notice);
       expect(screen.queryByTestId('new-task-auto-yes-answer-mode-options')).toBeNull();
+      expect(screen.queryByTestId('new-task-auto-yes-risk')).toBeNull();
       expect(field().textContent).not.toMatch(promises);
     });
 
@@ -179,6 +186,7 @@ describe.each(LANGUAGES)('[#3823] NewTaskDialog in $language', ({ language, noti
     expect(screen.queryByTestId('new-task-auto-yes-unsupported')).toBeNull();
     expect(screen.getByTestId('new-task-auto-yes-answer-mode-options')).toBeDefined();
     expect(field().textContent).toMatch(promises);
+    expect(screen.getByTestId('new-task-auto-yes-risk').textContent).toContain(risk);
   });
 });
 

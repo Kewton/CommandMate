@@ -35,7 +35,9 @@ const LANGUAGES = [
       'vibe-local':
         'Auto-Yes はこの道具の確認に答えません（非対応）。vibe-local は確認なしで実行する設定（`-y`）で起動しています',
     },
-    promises: /自動で答え|自動で「yes」|おまかせ|慎重/,
+    promises: /自動で答え|自動で「yes」|自動応答|おまかせ|慎重/,
+    risk: '自動応答により、意図しない操作',
+    disclaimer: '開発者は一切の責任を負いません',
   },
   {
     language: 'en',
@@ -45,7 +47,9 @@ const LANGUAGES = [
       'vibe-local':
         'Auto-Yes does not answer the confirmations of this tool (not supported). vibe-local is started with the setting that runs without confirming (`-y`)',
     },
-    promises: /are answered|answered automatically|automatically sends|Careful|Recommended/i,
+    promises: /are answered|answered automatically|automatically sends|Automatic responses|Careful|Recommended/i,
+    risk: 'Automatic responses may result in unintended operations',
+    disclaimer: 'The developers assume no responsibility',
   },
 ] as const;
 
@@ -62,7 +66,7 @@ function wording(root: HTMLElement): string {
 const on = () => ({ enabled: true, expiresAt: Date.now() + 3_600_000 });
 const off = () => ({ enabled: false, expiresAt: null });
 
-describe.each(LANGUAGES)('[#3823] in $language', ({ language, label, notices, promises }) => {
+describe.each(LANGUAGES)('[#3823] in $language', ({ language, label, notices, promises, risk, disclaimer }) => {
   beforeEach(() => {
     locale.current = language;
   });
@@ -94,6 +98,7 @@ describe.each(LANGUAGES)('[#3823] in $language', ({ language, label, notices, pr
       expect(within(dialog).queryByTestId('auto-yes-long-duration-note')).toBeNull();
       expect(within(dialog).queryByTestId('auto-yes-answer-mode-careful')).toBeNull();
       expect(wording(dialog)).not.toMatch(promises);
+      expect(dialog.textContent).toContain(disclaimer);
 
       fireEvent.click(within(dialog).getByTestId('confirm-button'));
       await waitFor(() => expect(onToggle).toHaveBeenCalledTimes(1));
@@ -118,5 +123,7 @@ describe.each(LANGUAGES)('[#3823] in $language', ({ language, label, notices, pr
     expect(within(dialog).queryByTestId('auto-yes-unsupported-notice')).toBeNull();
     expect(within(dialog).getByTestId('auto-yes-long-duration-note')).toBeDefined();
     expect(wording(dialog)).toMatch(promises);
+    expect(dialog.textContent).toContain(risk);
+    expect(dialog.textContent).toContain(disclaimer);
   });
 });

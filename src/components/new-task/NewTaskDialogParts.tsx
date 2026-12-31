@@ -328,18 +328,16 @@ export function AutoYesField({
             </p>
           )}
           <p className="mt-1 text-xs text-muted-foreground">{t('newTask.autoYesScope')}</p>
-          {autoYesChoice !== null && (
+          {autoYesChoice !== null && !unsupported && (
             <>
-              {!unsupported && (
-                <div className="mt-2">
-                  <AutoYesAnswerModeOptions
-                    value={answerMode}
-                    onChange={onAnswerModeChange}
-                    idPrefix="new-task-auto-yes-answer-mode"
-                    labelClassName={LABEL_CLASS}
-                  />
-                </div>
-              )}
+              <div className="mt-2">
+                <AutoYesAnswerModeOptions
+                  value={answerMode}
+                  onChange={onAnswerModeChange}
+                  idPrefix="new-task-auto-yes-answer-mode"
+                  labelClassName={LABEL_CLASS}
+                />
+              </div>
               <p className="mt-1 text-xs text-warning-foreground" data-testid="new-task-auto-yes-risk">
                 {tAutoYes('riskWarning')}
               </p>
