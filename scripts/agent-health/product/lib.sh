@@ -501,29 +501,56 @@ reclaim_server() {
 }
 
 # tmux_await <pid> — waits for a tmux call put in the background: its own status once it has ended, 124 once more than
-# the limit passed on the clock (whole seconds). Only whether it is there is looked at (kill -0): nothing is sent to a
-# client that does not answer, it is left running (#4923). The limit is CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or
-# more), else 30 s, and is left in TMUX_AWAIT_LIMIT for the caller's message.
+# the limit passed on the clock (whole seconds) and it is still there 1 s later. Only whether it is there is looked at
+# (kill -0): nothing is sent to a client that does not answer, it is left running (#4923). The limit is
+# CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or more, of 5 digits at most), else 30 s, and is left in TMUX_AWAIT_LIMIT for
+# the caller's message.
 # The same letters in scripts/uat/run-server.sh and scripts/agent-health/product/lib.sh, which do not load each other.
 tmux_await() {
     local limit=${CM_UAT_TMUX_LIMIT_SEC:-30} from
     case "$limit" in
-        *[!0-9]*) limit=30 ;;
+        *[!0-9]* | ??????*) limit=30 ;;
     esac
     TMUX_AWAIT_LIMIT=$((10#$limit))
     [ "$TMUX_AWAIT_LIMIT" -ge 1 ] || TMUX_AWAIT_LIMIT=30
     from=$(date +%s)
     while kill -0 "$1" 2>/dev/null; do
-        [ "$(date +%s)" -le $((from + TMUX_AWAIT_LIMIT)) ] || return 124
+        if [ "$(date +%s)" -gt $((from + TMUX_AWAIT_LIMIT)) ]; then
+            # Looked at once more: a clock that jumped (a Mac waking) does not fail a call about to end. A clock set
+            # back is not allowed for: the wait is only longer.
+            sleep 1
+            ! kill -0 "$1" 2>/dev/null || return 124
+            break
+        fi
         sleep 0.05 2>/dev/null || sleep 1
     done
     wait "$1" 2>/dev/null
 }
 
+# tmux_client_left <socket dir> — 0, with its pid on stdout, when a client written in <socket dir>/tmux.unfinished is
+# still that client: alive, with the socket's path in its command line (a pid used again is not one). A command line
+# that cannot be read counts as that client. Nothing is sent to it. The same letters in both files (#4923).
+tmux_client_left() {
+    local client line
+    [ -f "$1/tmux.unfinished" ] || return 1
+    while read -r client; do
+        kill -0 "$client" 2>/dev/null || continue
+        line=$(ps -ww -o command= -p "$client" 2>/dev/null)
+        case "$line" in
+            '' | *"$1/tmux.sock"*)
+                echo "$client"
+                return 0
+                ;;
+        esac
+    done <"$1/tmux.unfinished"
+    return 1
+}
+
 # remove_run_socket_dir <socket dir> <run dir> — the private tmux server and
 # its directory, when the directory's `run-dir` pointer names <run dir> (1: it
-# does not). 2, the directory kept, when tmux did not answer within the limit
-# (#4923); the client that is left is $!.
+# does not). 2, the directory kept, when tmux did not answer within the limit,
+# or a client written in the directory is still there (#4923); why is left in
+# TMUX_KEPT_WHY, and that client's pid in TMUX_KEPT_PID.
 remove_run_socket_dir() {
     local dir=$1 run_dir=$2 sock
     [ -d "$dir" ] || return 0
@@ -532,22 +559,35 @@ remove_run_socket_dir() {
     if [ -e "$sock" ]; then
         tmux -S "$sock" kill-server >/dev/null 2>&1 </dev/null &
         tmux_await $!
-        [ $? -ne 124 ] || return 2
+        if [ $? -eq 124 ]; then
+            TMUX_KEPT_WHY="tmux -S $sock kill-server did not answer in $TMUX_AWAIT_LIMIT s"
+            TMUX_KEPT_PID=$!
+            return 2
+        fi
+    fi
+    if client=$(tmux_client_left "$dir"); then
+        TMUX_KEPT_WHY="a tmux client of $sock was not seen to end"
+        TMUX_KEPT_PID=$client
+        return 2
     fi
     rm -rf "$dir"
 }
 
-# reclaim_tmux_unanswered <ledger> <id> <socket dir> — after remove_run_socket_dir answered 2: says so, and the
-# ledger reads `unknown` (#4923). $! is still the client that was left.
+# reclaim_tmux_unanswered <ledger> <id> <state> <socket dir> <times> — after remove_run_socket_dir answered 2: the
+# ledger keeps its state, so the next reclaim tries again, and the resource's note says the socket, that the directory
+# is kept and how many reclaims so far got no answer (#4923).
 reclaim_tmux_unanswered() {
-    local file=$1 id=$2 dir=$3 sock="$3/tmux.sock"
-    product_log "tmux $id: tmux -S $sock kill-server did not answer in $TMUX_AWAIT_LIMIT s: its client (pid $!) is left running and $dir is kept; by hand, once that process is stopped: tmux -S $sock kill-server; rm -rf $dir"
-    ledger mark "$file" "$id" unknown "tmux -S $sock kill-server did not answer in $TMUX_AWAIT_LIMIT s: the directory is kept"
+    local file=$1 id=$2 state=$3 dir=$4 times=$5 sock="$4/tmux.sock"
+    product_log "tmux $id: $TMUX_KEPT_WHY: its client (pid $TMUX_KEPT_PID) is left running and $dir is kept (unanswered reclaims: $times); by hand, once that process is stopped: tmux -S $sock kill-server; rm -rf $dir"
+    ledger set "$file" "tmux_unanswered_$id" "$times"
+    ledger mark "$file" "$id" "$state" "$TMUX_KEPT_WHY: the directory is kept (unanswered reclaims: $times)"
 }
 
 # reclaim_tmux <ledger> <id> <state> <sock> <run dir>
 reclaim_tmux() {
-    local file=$1 id=$2 state=$3 sock=$4 run_dir=$5 dir unanswered=0
+    local file=$1 id=$2 state=$3 sock=$4 run_dir=$5 dir times unanswered=0
+    # The number this reclaim has if it gets no answer: the ledger holds how many did so far (#4923).
+    times=$(($(ledger get "$file" "tmux_unanswered_$id") + 1))
     if [ "$state" = acquired ] && [ "$sock" != - ]; then
         if [ ! -e "$sock" ] && [ ! -d "$(dirname "$sock")" ]; then
             ledger mark "$file" "$id" released gone
@@ -565,7 +605,7 @@ reclaim_tmux() {
                 return 0
                 ;;
             2)
-                reclaim_tmux_unanswered "$file" "$id" "$(dirname "$sock")"
+                reclaim_tmux_unanswered "$file" "$id" "$state" "$(dirname "$sock")" "$times"
                 return 1
                 ;;
         esac
@@ -585,7 +625,7 @@ reclaim_tmux() {
         product_log "tmux $id: found $dir by its run-dir pointer (planned only): stopping it"
         remove_run_socket_dir "$dir" "$run_dir"
         if [ $? -eq 2 ]; then
-            reclaim_tmux_unanswered "$file" "$id" "$dir"
+            reclaim_tmux_unanswered "$file" "$id" "$state" "$dir" "$times"
             unanswered=1
         fi
     done

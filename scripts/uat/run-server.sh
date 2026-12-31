@@ -63,7 +63,8 @@
 #   - No tmux call is waited for without end (#4923: CM_UAT_TMUX_LIMIT_SEC, else
 #     30 s). Past the limit the command fails and says so. The client is left
 #     (nothing is signalled), and a socket directory is kept while a call on its
-#     socket is not seen to end.
+#     socket is not seen to end: its pid is written into the directory
+#     (tmux.unfinished), so the processes after this one keep it too.
 #
 # Isolation of the server itself (env -i, CM_DB_PATH / CM_ROOT_DIR / TMUX ...)
 # is unchanged from #2590 / #3342; `.commandmate/uat.yaml` describes why. The
@@ -115,20 +116,27 @@ log() {
 TMUX_UNFINISHED=""
 
 # tmux_await <pid> — waits for a tmux call put in the background: its own status once it has ended, 124 once more than
-# the limit passed on the clock (whole seconds). Only whether it is there is looked at (kill -0): nothing is sent to a
-# client that does not answer, it is left running (#4923). The limit is CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or
-# more), else 30 s, and is left in TMUX_AWAIT_LIMIT for the caller's message.
+# the limit passed on the clock (whole seconds) and it is still there 1 s later. Only whether it is there is looked at
+# (kill -0): nothing is sent to a client that does not answer, it is left running (#4923). The limit is
+# CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or more, of 5 digits at most), else 30 s, and is left in TMUX_AWAIT_LIMIT for
+# the caller's message.
 # The same letters in scripts/uat/run-server.sh and scripts/agent-health/product/lib.sh, which do not load each other.
 tmux_await() {
     local limit=${CM_UAT_TMUX_LIMIT_SEC:-30} from
     case "$limit" in
-        *[!0-9]*) limit=30 ;;
+        *[!0-9]* | ??????*) limit=30 ;;
     esac
     TMUX_AWAIT_LIMIT=$((10#$limit))
     [ "$TMUX_AWAIT_LIMIT" -ge 1 ] || TMUX_AWAIT_LIMIT=30
     from=$(date +%s)
     while kill -0 "$1" 2>/dev/null; do
-        [ "$(date +%s)" -le $((from + TMUX_AWAIT_LIMIT)) ] || return 124
+        if [ "$(date +%s)" -gt $((from + TMUX_AWAIT_LIMIT)) ]; then
+            # Looked at once more: a clock that jumped (a Mac waking) does not fail a call about to end. A clock set
+            # back is not allowed for: the wait is only longer.
+            sleep 1
+            ! kill -0 "$1" 2>/dev/null || return 124
+            break
+        fi
         sleep 0.05 2>/dev/null || sleep 1
     done
     wait "$1" 2>/dev/null
@@ -141,11 +149,53 @@ tmux_settle() {
     tmux_await "$3"
     rc=$?
     if [ "$rc" -eq 124 ]; then
+        tmux_record "$1" "$3"
         log "the tmux $2 on $1 did not answer in $TMUX_AWAIT_LIMIT s: its client (pid $3) is left running and the socket directory is kept; by hand, once that process is stopped: tmux -S $1 kill-server; rm -rf ${1%/tmux.sock}"
         return 124
     fi
     TMUX_UNFINISHED=${TMUX_UNFINISHED/"|$1|"/}
     return "$rc"
+}
+
+# tmux_record <socket> <pid> — writes a client that was not seen to end into the socket directory, for the processes
+# after this one (the reclaim, the next `up` / `cleanup`). Added to: a later call that answers takes no pid out (#4923).
+tmux_record() {
+    [ -n "$2" ] && [ -d "${1%/tmux.sock}" ] || return 0
+    echo "$2" >>"${1%/tmux.sock}/tmux.unfinished"
+}
+
+# tmux_record_marked — the same from the clean-up after an INT / TERM during a wait: `$!` is the client waited on, and
+# is written for every socket still marked (for another socket it does not count, tmux_client_left).
+tmux_record_marked() {
+    local marks=$TMUX_UNFINISHED client
+    # bash 3.2: under `set -u`, `$!` cannot be read before anything was put in the background, not even as ${!:-}.
+    set +u
+    client=$!
+    set -u
+    while [ -n "$marks" ]; do
+        marks=${marks#|}
+        tmux_record "${marks%%|*}" "$client"
+        marks=${marks#*|}
+    done
+}
+
+# tmux_client_left <socket dir> — 0, with its pid on stdout, when a client written in <socket dir>/tmux.unfinished is
+# still that client: alive, with the socket's path in its command line (a pid used again is not one). A command line
+# that cannot be read counts as that client. Nothing is sent to it. The same letters in both files (#4923).
+tmux_client_left() {
+    local client line
+    [ -f "$1/tmux.unfinished" ] || return 1
+    while read -r client; do
+        kill -0 "$client" 2>/dev/null || continue
+        line=$(ps -ww -o command= -p "$client" 2>/dev/null)
+        case "$line" in
+            '' | *"$1/tmux.sock"*)
+                echo "$client"
+                return 0
+                ;;
+        esac
+    done <"$1/tmux.unfinished"
+    return 1
 }
 
 # tmux_unfinished <socket dir> — 0, and says so, when a call on its socket was started and not seen to end.
@@ -555,10 +605,10 @@ down_procedure() {
 
 # remove_socket_dir <socket dir> — stops the private tmux server and removes
 # the directory. Only a directory this script made (it holds `run-dir`). 124,
-# the directory kept, when a call on its socket (this stop or an earlier call)
-# was not seen to end (#4923).
+# the directory kept, when a call on its socket (this stop, an earlier call, or
+# the client of an earlier process) was not seen to end (#4923).
 remove_socket_dir() {
-    local dir=$1 sock
+    local dir=$1 sock client
     [ -n "$dir" ] && [ -d "$dir" ] || return 0
     if [ ! -f "$dir/run-dir" ]; then
         log "$dir was not made by this script: left alone"
@@ -571,6 +621,10 @@ remove_socket_dir() {
         tmux_settle "$sock" "server stop" $!
     fi
     tmux_unfinished "$dir" && return 124
+    if client=$(tmux_client_left "$dir"); then
+        log "$dir is kept: a tmux client of its socket was not seen to end and is still there (pid $client); by hand, once that process is stopped: tmux -S $sock kill-server; rm -rf $dir"
+        return 124
+    fi
     rm -rf "$dir"
 }
 
@@ -1007,6 +1061,8 @@ up_on_exit() {
     local rc=$? st expect sock_dir copy
     [ "$UP_DONE" -eq 1 ] && return 0
     [ -n "$UP_TOKEN" ] || return 0
+    # Before anything else is put in the background: the client an INT / TERM left waited on (#4923).
+    tmux_record_marked
     up_exit_mark trap
     log "up failed (exit $rc): removing what this run made"
     sock_dir=$UP_SOCK_DIR

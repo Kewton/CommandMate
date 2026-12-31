@@ -1168,7 +1168,7 @@ describe('run-server.sh is held whole (#4908 r2, V15)', () => {
     });
     const starts = lines.flatMap((line, i) => (/^\w+\(\) \{/.test(line) ? [i] : []));
     const ends = starts.map((from) => lines.indexOf('}', from));
-    expect(starts.length).toBe(43);
+    expect(starts.length).toBe(46);
     starts.slice(1).forEach((from, i) => {
       const [a, aEnd, bEnd] = [starts[i], ends[i], ends[i + 1]];
       const parts = [lines.slice(0, a), lines.slice(from, bEnd + 1), lines.slice(aEnd + 1, from), lines.slice(a, aEnd + 1), lines.slice(bEnd + 1)];
