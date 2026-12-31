@@ -89,6 +89,7 @@ import { useLocale, useTranslations } from 'next-intl';
 import { TerminalDisplay } from '@/components/worktree/TerminalDisplay';
 import { TerminalEscapeHatch } from '@/components/worktree/TerminalEscapeHatch';
 import { SessionStartingNotice } from '@/components/worktree/SessionStartingNotice';
+import { KeepTailInView, TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
 import {
   sessionStartingScopeKey,
   useSessionStartingGate,
@@ -570,7 +571,7 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
   branchName,
   instances,
 }: MobileTerminalTabProps) {
-  const { terminal, prompt, agentSession, setAutoScroll, refresh } = useTerminalPanePolling({
+  const { terminal, prompt, screenUnreadable, agentSession, setAutoScroll, refresh } = useTerminalPanePolling({
     worktreeId,
     cliToolId,
     instanceId,
@@ -875,6 +876,13 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
           onCancel={closeNoteEditor}
         />
       ) : null}
+      {/* Issue #5036: the last row stays in view as the notice below comes and
+          goes, on either surface. */}
+      <KeepTailInView
+        marked={Boolean(screenUnreadable)}
+        boxRef={regionRef}
+        followTerminal={terminal.autoScroll && !disableAutoFollow}
+      />
       <div ref={regionRef} className="relative flex-1 min-h-0 overflow-hidden" data-testid="mobile-terminal-region">
         {surfaceMode === 'chat' ? (
           <div className="h-full min-h-0" data-testid="mobile-chat-surface">
@@ -923,6 +931,13 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
           </div>
         ) : null}
       </div>
+      {/* Issue #5036: in the flow, directly under the screen it is about. Drawn
+          while direct input is open too — it is not one of the pads. */}
+      {screenUnreadable ? (
+        <div className="shrink-0 px-2 py-1">
+          <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} />
+        </div>
+      ) : null}
       {/* Issue #2799: the three pads below stand down while the direct-input
           keyboard is open — it stands in for them, and the terminal needs
           their rows (the keyboard's height comes out of this column). */}

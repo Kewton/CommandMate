@@ -135,6 +135,7 @@ import { buildPaneSessionLabels } from '@/components/worktree/pane-session-label
 import { Tooltip } from '@/components/common/Tooltip';
 import { SplitRoleStatus } from '@/components/roles/SplitRoleStatus';
 import { SessionStartingNotice } from '@/components/worktree/SessionStartingNotice';
+import { KeepTailInView, TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import {
   beginHandoffPageOperation,
@@ -487,6 +488,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   const {
     terminal,
     prompt,
+    screenUnreadable,
     agentSession,
     setAutoScroll,
     setPromptAnswering,
@@ -619,6 +621,8 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   const { visible: historyVisible, width: historyWidth, toggle: toggleHistory, setWidth: setHistoryWidth } =
     useHistoryPaneState();
   const historyContainerRef = React.useRef<HTMLDivElement>(null);
+  // Issue #5036: whichever output box is mounted (terminal or chat).
+  const outputBoxRef = React.useRef<HTMLDivElement>(null);
 
   const handleHistoryResize = useCallback(
     (deltaPx: number) => {
@@ -1074,6 +1078,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       >
         {historyColumnSlot}
         <div
+          ref={outputBoxRef}
           // Issue #2131: the measured half of the pair above. This is the box
           // `TerminalDisplay` fills, so its `getBoundingClientRect().height` IS
           // the "terminal height" the Issue's table reports.
@@ -1115,6 +1120,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       >
         {historyColumnSlot}
         <div
+          ref={outputBoxRef}
           data-testid={`split-chat-output-${splitIndex}`}
           // Issue #2259's rule, applied to this surface: with the column
           // collapsed there is nothing beside the chat surface, so it is given
@@ -1143,6 +1149,10 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       // footer costs the terminal. The footer is the `flex-shrink-0` half of the
       // pane's flex column; whatever it grows by, TerminalDisplay loses.
       <div ref={setFooterEl} className="space-y-2" data-testid={`split-footer-${splitIndex}`}>
+        {/* Issue #5036: first, so it sits right under the screen it is about. */}
+        {screenUnreadable ? (
+          <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} />
+        ) : null}
         {/* Issue #3305: the same part the chat surface's card mounts, handed
             the same frame (`terminal.output`, #2809), so the two surfaces
             cannot offer different controls for one selection list. What it
@@ -1445,6 +1455,8 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       </div>
     ),
     [
+      // Issue #5036.
+      screenUnreadable,
       showNav,
       showPrompt,
       showEscapeHatch,
@@ -1610,48 +1622,56 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     usageDetail: paneAgentUsageDetail,
   } = buildPaneSessionLabels(agentModel, agentSession, t, locale);
   return (
-    <TerminalSplitPane
-      worktreeId={worktreeId}
-      splitIndex={splitIndex}
-      cliToolId={cliToolId}
-      instanceId={resolvedInstanceId}
-      instance={instance}
-      availableInstances={availableInstances}
-      onInstanceChange={onInstanceChange}
-      headerExtras={endSessionExtras}
-      // Issue #1079: the derived agent status now renders as a StatusDot inside
-      // the selector trigger (session title bar). BranchStatus ⊂ StatusDotStatus.
-      status={cliStatus}
-      // Issue #2775: the "cannot tell" ring for a `ready` nothing read.
-      statusUnclassified={cliStatusUnclassified}
-      statusHeldSince={cliStatusHeldSince}
-      // Issue #1783: the model the agent reported, shown beside the alias.
-      // Issue #2042 prefixes the persona when the agent named one.
-      agentModel={paneAgentModel}
-      // Issue #2042: cost / context, as a second muted chip.
-      agentUsage={paneAgentUsage}
-      agentUsageDetail={paneAgentUsageDetail}
-      roleStatus={roleStatus}
-      onFocus={onFocus}
-      attaching={terminal.attaching}
-      // Issue #2193: the header control's pressed state, and the body it names.
-      surfaceMode={surfaceMode}
-      onSurfaceModeChange={handleSurfaceModeChange}
-      // Issue #2261: the title bar's half of the maximize toggle.
-      isMaximized={isMaximized}
-      onToggleMaximize={onToggleMaximize}
-      maximizeDisabled={maximizeDisabled}
-      // Issue #3514: the selected-split frame, and End in the "…" menu under
-      // the same condition the × button uses (a handler and a live session).
-      showFocusFrame={showFocusFrame}
-      onEndSession={onRequestSessionEnd && terminal.isRunning ? handleRequestSessionEnd : undefined}
-      terminal={surfaceMode === 'chat' ? chatSlot : terminalSlot}
-      footer={footerSlot}
-      bodyRef={setPaneBodyEl}
-      // Issue #786 / #869: drag-drop pass-through (optional; inert when omitted).
-      onDropInstance={onDropInstance}
-      draggedInstanceId={draggedInstanceId}
-    />
+    <>
+      {/* Issue #5036: the last row stays in view as the notice comes and goes. */}
+      <KeepTailInView
+        marked={Boolean(screenUnreadable)}
+        boxRef={outputBoxRef}
+        followTerminal={terminal.autoScroll && !disableAutoFollow}
+      />
+      <TerminalSplitPane
+        worktreeId={worktreeId}
+        splitIndex={splitIndex}
+        cliToolId={cliToolId}
+        instanceId={resolvedInstanceId}
+        instance={instance}
+        availableInstances={availableInstances}
+        onInstanceChange={onInstanceChange}
+        headerExtras={endSessionExtras}
+        // Issue #1079: the derived agent status now renders as a StatusDot inside
+        // the selector trigger (session title bar). BranchStatus ⊂ StatusDotStatus.
+        status={cliStatus}
+        // Issue #2775: the "cannot tell" ring for a `ready` nothing read.
+        statusUnclassified={cliStatusUnclassified}
+        statusHeldSince={cliStatusHeldSince}
+        // Issue #1783: the model the agent reported, shown beside the alias.
+        // Issue #2042 prefixes the persona when the agent named one.
+        agentModel={paneAgentModel}
+        // Issue #2042: cost / context, as a second muted chip.
+        agentUsage={paneAgentUsage}
+        agentUsageDetail={paneAgentUsageDetail}
+        roleStatus={roleStatus}
+        onFocus={onFocus}
+        attaching={terminal.attaching}
+        // Issue #2193: the header control's pressed state, and the body it names.
+        surfaceMode={surfaceMode}
+        onSurfaceModeChange={handleSurfaceModeChange}
+        // Issue #2261: the title bar's half of the maximize toggle.
+        isMaximized={isMaximized}
+        onToggleMaximize={onToggleMaximize}
+        maximizeDisabled={maximizeDisabled}
+        // Issue #3514: the selected-split frame, and End in the "…" menu under
+        // the same condition the × button uses (a handler and a live session).
+        showFocusFrame={showFocusFrame}
+        onEndSession={onRequestSessionEnd && terminal.isRunning ? handleRequestSessionEnd : undefined}
+        terminal={surfaceMode === 'chat' ? chatSlot : terminalSlot}
+        footer={footerSlot}
+        bodyRef={setPaneBodyEl}
+        // Issue #786 / #869: drag-drop pass-through (optional; inert when omitted).
+        onDropInstance={onDropInstance}
+        draggedInstanceId={draggedInstanceId}
+      />
+    </>
   );
 });
 
