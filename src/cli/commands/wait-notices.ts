@@ -140,6 +140,7 @@ const CONTRACT_POLICY_CAUSE = 'by contract policy';
  * and the resolver's choice of a question's recommended option
  * (`recommended-option-unidentified`, Issue #3863),
  * and the poller's agy receipt-gate branch (`no-hook-receipt`, Issue #3767),
+ * and the poller's unsupported-tool branch and the resolver's (`tool-not-supported`, Issue #3823),
  * and a contract lookup that failed on either of the policy paths
  * (`policy-lookup-failed`, Issue #3822).
  */
@@ -207,6 +208,10 @@ const SUPPRESSION_CAUSE: Record<AutoYesSuppressionReason, string> = {
   // and a dialog is still up past the grace — so "no unused question" covers both.
   'no-hook-receipt':
     "because there is no unused agy hook permission question for this dialog (none arrived in time, or the last one was spent on keys that did not clear it); answer it yourself (auto-yes --disable, prompt --json, respond --expect-screen) or check hooks.json",
+  // Issue #3823. gemini and vibe-local: no rules tell their confirmations from
+  // text of the same shape. No setting changes it, so none is suggested.
+  'tool-not-supported':
+    'because Auto-Yes does not support this tool and answers none of its confirmations; answer it yourself (prompt --json, respond)',
 };
 
 /**

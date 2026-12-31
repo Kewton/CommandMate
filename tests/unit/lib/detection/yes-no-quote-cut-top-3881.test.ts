@@ -37,15 +37,15 @@ const FRAMES = {
 /** The capture's top: known whole (`headCut === false`), or a window it filled. */
 function captureTop(frame: string, known: boolean) {
   const rows = frame.split('\n').length;
-  return known ? captureTopOf(frame, 1000, 'gemini', false) : captureTopOf(frame, rows, 'gemini');
+  return known ? captureTopOf(frame, 1000, 'command-code', false) : captureTopOf(frame, rows, 'command-code');
 }
 
 function resolvedUnder(frame: string, known: boolean, denyPatterns: string[]) {
-  const detection = withCaptureTopCompleteness(detectPromptWithOptions(frame, 'gemini'), captureTop(frame, known));
+  const detection = withCaptureTopCompleteness(detectPromptWithOptions(frame, 'command-code'), captureTop(frame, known));
   expect(detection.promptData?.type).toBe('yes_no');
   return {
     promptData: detection.promptData!,
-    resolution: resolveAutoAnswerWithPolicy(detection.promptData!, { mode: null, allowPromptTypes: [], denyPatterns }, 'gemini'),
+    resolution: resolveAutoAnswerWithPolicy(detection.promptData!, { mode: null, allowPromptTypes: [], denyPatterns }, 'command-code'),
   };
 }
 

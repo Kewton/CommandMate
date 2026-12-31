@@ -9,6 +9,7 @@ import type { PromptData } from '@/types/models';
 import type { NormalizedFrame } from '../detection/tools/types';
 import type { OptionRecommendation } from '../detection/option-recommendation';
 import type { AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { isCodexModelPickerFrame } from '../detection/tools/codex/detect';
 import { getCodexLifecycleDialog } from '../detection/cli-patterns';
 import { isAntigravityTrustScreen } from '../detection/tools/antigravity/patterns';
@@ -31,6 +32,7 @@ import {
   DECLINED_QUESTION_SUPPRESSION_REASON,
   QUESTION_CONFIRM_PAGE_SUPPRESSION_REASON,
   STARTUP_TRUST_UNHANDLED_SUPPRESSION_REASON,
+  TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
 } from './auto-yes-suppression-reason';
 import { isAutoYesDeclinedConfirmPage } from './auto-yes-confirm-page';
 import { recordPolicySuppression, type AutoYesPolicySuppression } from './auto-yes-suppression-state';
@@ -166,25 +168,20 @@ function isGeminiTrustPrompt(promptData: PromptData): boolean {
  * the launch (step 3). Judged only for a prompt whose options are the dialog's
  * declared rows ({@link isGeminiTrustPrompt}): a reply quoting the question
  * over another prompt, or the authentication picker under a dismissed dialog,
- * is answered as any prompt is.
+ * is judged as any prompt is.
  *
- * Left alone by default — the poller answers only when nothing else will and
- * the answer is the safe one:
- * - While the launch window is open (`cli-tools/launch-window`), never: the
+ * Decides which reason is recorded, not whether a key is sent: since Issue
+ * #3823 the poller answers nothing of gemini's, and a dialog this does not leave
+ * to the launch is left to a human (step 3.45). Left to the launch:
+ * - While the launch window is open (`cli-tools/launch-window`), always: the
  *   launch answers it, and an answered dialog stays drawn above gemini's
  *   restart line, where a `1` lands on whatever the restart draws next. Nor
  *   for a while after the launch's Enter, window or not (Issue #3790,
  *   {@link isLaunchStillAnswering}).
  * - After it — the launch's Enter did not land, or gemini drew the dialog late
- *   (an auto-update, a slow start) — only when the prompt's default (the
- *   cursor row, which is what the poller sends) is `1. Trust folder`, and,
- *   when the screen reads as the declared dialog, the launch's own reading is
- *   `press` (not a dismissed dialog).
- *
- * A screen that does not read as the dialog (the wording changed, the options
- * sit further below the question than declared) is not a reason to answer
- * (review of #3776): with the cursor on `3. Don't trust` the poller's default
- * would write that answer for good.
+ *   (an auto-update, a slow start) — unless the prompt's default (the cursor
+ *   row) is `1. Trust folder` and, when the screen reads as the declared
+ *   dialog, the launch's own reading is `press` (not a dismissed dialog).
  */
 function isGeminiTrustDialogLeftToLaunch(prompt: JudgedPrompt, frame: NormalizedFrame): boolean {
   const { promptData } = prompt;
@@ -230,7 +227,8 @@ function isCopilotTrustDialogLeftToLaunch(prompt: JudgedPrompt, frame: Normalize
 }
 
 /**
- * Issue #3214: steps 3, 3.2, 3.3 (Issue #3497), 3.4 (Issue #4313) and 3.5 of
+ * Issue #3214: steps 3, 3.2, 3.3 (Issue #3497), 3.4 (Issue #4313), 3.45
+ * (Issue #3823) and 3.5 of
  * `detectAndRespondToPrompt` -- the frames that read as a prompt and are still
  * not Auto-Yes's to answer, judged in the order they always were. "The
  * detection above" in the comments below is that function's step 1.
@@ -271,7 +269,7 @@ export function suppressIfNotOursToAnswer(prompt: JudgedPrompt, frame: Normalize
   // on the restarted gemini's authentication picker), and answered `3` —
   // `Don't trust`, written for good — when the cursor sat there. The launch
   // confirms only `1. Trust folder` (`cli-tools/launch-dialog`). See
-  // {@link isGeminiTrustDialogLeftToLaunch} for when the poller may answer.
+  // {@link isGeminiTrustDialogLeftToLaunch} for when it is the launch's.
   //
   // Issue #3790: copilot's folder-trust question too, whose launch answers a
   // bare `1` (see {@link isCopilotTrustDialogLeftToLaunch}).
@@ -375,6 +373,23 @@ export function suppressIfNotOursToAnswer(prompt: JudgedPrompt, frame: Normalize
             ? promptData.options.map((option) => `${option.number}. ${option.label}`)
             : [...promptData.options],
       },
+    );
+    return { kind: 'left-alone' };
+  }
+
+  // 3.45. Issue #3823: a tool Auto-Yes does not support. After step 3, so the
+  // folder-trust dialog the launch is answering keeps its own reason; before the
+  // question step (3.7), whose reason tells the operator to change the answer
+  // mode, which would change nothing here. Recorded, not just skipped: with no
+  // reason on the instance the prompt Push reads "Auto-Yes is answering" and
+  // holds the notification.
+  if (isAutoYesUnsupported(cliToolId)) {
+    suppressAndWarnOnce(
+      prompt,
+      { reason: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON, mode: null, promptType: promptData.type },
+      `${frameKey}\u0000${TOOL_NOT_SUPPORTED_SUPPRESSION_REASON}`,
+      'poller:auto-yes-skipped-unsupported-tool',
+      { reason: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON, promptType: promptData.type },
     );
     return { kind: 'left-alone' };
   }

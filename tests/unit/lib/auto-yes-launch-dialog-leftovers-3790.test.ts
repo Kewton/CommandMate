@@ -6,8 +6,8 @@
  *   window that closed in between (the wait ran out on its last attempts) used
  *   to hand it to the poller as unanswered — `1` + Enter beside the launch's
  *   Enter. The poller now leaves it alone for `LAUNCH_DIALOG_PRESS_SETTLE_MS`
- *   after the launch's key, and answers it again after that (a key that did not
- *   land still has a backup).
+ *   after the launch's key; after that it is a person's (Issue #3823: Auto-Yes
+ *   answers nothing of gemini's).
  * - copilot's folder-trust dialog gets the same window: its launch confirms
  *   with a bare `1`, and the poller's `1` + Enter beside it was submitted as a
  *   user message (measured on 1.0.91).
@@ -135,10 +135,16 @@ afterEach(() => {
 
 describe('[#3790] gemini: the launch\'s Enter is not answered again after its window closes', () => {
   const TRUST = (): string => read(LIVE, 'gemini-trust-dialog-0-64-0.txt');
+  /** Issue #3823: not the launch's any more, and Auto-Yes answers nothing of gemini's. */
+  const expectLeftToAPerson = async (raw: string): Promise<void> => {
+    expect(await tick('gemini', raw)).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
+  };
 
   it('fixture: 0.64.0 draws the declared dialog, cursor on 1. Trust folder', async () => {
-    expect(await tick('gemini', TRUST())).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    expect(TRUST()).toContain('● 1. Trust folder');
+    await expectLeftToAPerson(TRUST());
   });
 
   it('window closed, the launch pressed a moment ago: no answer (was `1` + Enter)', async () => {
@@ -148,23 +154,21 @@ describe('[#3790] gemini: the launch\'s Enter is not answered again after its wi
     expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('agent-launch-dialog');
   });
 
-  it('negative control: once the settle time has passed, a dialog still drawn is answered (the key did not land)', async () => {
+  it('negative control: once the settle time has passed, a dialog still drawn is left to a person (the key did not land)', async () => {
     recordLaunchDialogPress(session('gemini'), Date.now() - LAUNCH_DIALOG_PRESS_SETTLE_MS - 1);
-    expect(await tick('gemini', TRUST())).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    await expectLeftToAPerson(TRUST());
   });
 
   it('a new launch forgets the earlier launch\'s key', async () => {
     recordLaunchDialogPress(session('gemini'));
     beginLaunchWindow(session('gemini'));
     endLaunchWindow(session('gemini'));
-    expect(await tick('gemini', TRUST())).toBe('responded');
+    await expectLeftToAPerson(TRUST());
   });
 
-  it('negative control: the authentication picker after the restart is answered while the press settles', async () => {
+  it('negative control: the authentication picker after the restart is not the launch\'s while the press settles', async () => {
     recordLaunchDialogPress(session('gemini'));
-    expect(await tick('gemini', read(GEMINI_3776, 'after-enter-auth.txt'))).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    await expectLeftToAPerson(read(GEMINI_3776, 'after-enter-auth.txt'));
   });
 
   it('live: 100 ms after the poller\'s `1` the dialog reads as answered, so its next tick sends nothing', async () => {
