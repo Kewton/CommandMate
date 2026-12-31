@@ -1,7 +1,7 @@
 /**
  * Issue #5062: the E2E server must not read or write the real `~/.commandmate` state.
  * This catches a setting or a site added and forgotten; deliberate obfuscation is out of scope.
- * Not seen: a constant imported from another file, or a path function (`getConfigDir()`).
+ * Not seen: a constant imported from another file, a path function (`getConfigDir()`), or a second use of a constant in the same file.
  *
  * `playwright.config.ts` is read as a syntax tree, never imported (it mkdirs and runs git).
  *
@@ -34,10 +34,10 @@ const nodes = (root: ts.Node): ts.Node[] => {
 /** Literals naming a home `.commandmate`, in a file that can reach the home directory (`$HOME` in a script too). */
 function countHomeSites(text: string): number {
   const all = nodes(parse(text));
-  const home = all.some((n) => ts.isIdentifier(n) && /^(homedir|homeDir|HOME)$/.test(n.text));
+  const home = all.some((n) => ts.isIdentifier(n) && /^(homedir|homeDir|home|HOME)$/.test(n.text));
   return all.filter((n) => {
     if (!ts.isStringLiteralLike(n) && !ts.isTemplateHead(n) && !ts.isTemplateMiddleOrTemplateTail(n)) return false;
-    if (n.text.includes('$HOME/.commandmate')) return true;
+    if (/\$\{?HOME\}?\/\.commandmate/.test(n.text)) return true;
     return home && !/\s/.test(n.text) && /(^|\/)\.commandmate(\/|$)/.test(n.text);
   }).length;
 }
@@ -154,8 +154,8 @@ describe('Issue #5062: each forgotten step is red', () => {
     for (const text of [
       "join(homedir(), '.commandmate/new.json');",
       '`${homedir()}/.commandmate/new.json`;',
-      "const script = 'cat \"$HOME/.commandmate/new\"';",
-      "join(process.env.HOME ?? '', '.commandmate', 'new');",
+      "const script = 'cat \"$HOME/.commandmate/new\"';", "const braced = 'cat \"${HOME}/.commandmate/new\"';",
+      "join(process.env.HOME ?? '', '.commandmate', 'new');", "(home: string) => join(home, '.commandmate');",
     ]) {
       expect(added(text), text).toHaveLength(1);
     }
