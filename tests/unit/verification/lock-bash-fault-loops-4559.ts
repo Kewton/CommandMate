@@ -233,8 +233,9 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     load: 'lib',
     prepare: none,
     // a live child of the scene waited for until the limit (124, nothing sent to it), on the scene's clock: `date`
-    // answers the count of its calls, so a limit of 2 is 3 passes. The child starts before `sleep` is replaced.
-    bash: `sleep 30 >/dev/null 2>&1 & C=$!; date() { __n=$(( $(cat ${CLOCK_FILE} 2>/dev/null || echo 0) + 1 )); echo "$__n" > ${CLOCK_FILE}; echo "$__n"; }; sleep() { :; }; CM_UAT_TMUX_LIMIT_SEC=2; rc=0; tmux_await $C || rc=$?; alive=0; kill -0 $C 2>/dev/null && alive=1; kill $C 2>/dev/null; wait $C 2>/dev/null; [ $rc = 124 ] && [ $alive = 1 ] || exit 1`,
+    // answers 1800 s more at each call, so a limit of 3600 (3600 or more: the guard's R4) is passed in the 3rd pass.
+    // The child starts before `sleep` is replaced.
+    bash: `sleep 30 >/dev/null 2>&1 & C=$!; date() { __n=$(( $(cat ${CLOCK_FILE} 2>/dev/null || echo 0) + 1 )); echo "$__n" > ${CLOCK_FILE}; echo "$(( __n * 1800 ))"; }; sleep() { :; }; CM_UAT_TMUX_LIMIT_SEC=3600; rc=0; tmux_await $C || rc=$?; alive=0; kill -0 $C 2>/dev/null && alive=1; kill $C 2>/dev/null; wait $C 2>/dev/null; [ $rc = 124 ] && [ $alive = 1 ] || exit 1`,
   },
   {
     id: 'lib/tmux-client-left-stale',
