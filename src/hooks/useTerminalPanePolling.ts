@@ -58,7 +58,12 @@ import {
 import { laterAutoYesDecision, type AutoYesDecisionPublished } from '@/types/auto-yes-decision';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage } from '@/lib/handoff/page-owner';
-import { SESSION_STATE_UNREADABLE_CODE } from '@/lib/session/session-state-unreadable';
+import {
+  failureCodeOf,
+  isUnreadableResponse,
+  useScreenUnreadable,
+  type ScreenUnreadable,
+} from '@/hooks/useScreenUnreadable';
 import {
   DETAIL_PANE_POLLING_CADENCE,
   isGeneratingStatus,
@@ -81,16 +86,6 @@ export const FOREIGN_SESSION_ERROR_CODE = 'session_owned_by_other_server';
  */
 export async function isForeignSessionResponse(response: Response): Promise<boolean> {
   return (await failureCodeOf(response)) === FOREIGN_SESSION_ERROR_CODE;
-}
-
-/** The `code` of a failed response's body, or undefined. Never throws. Reads the body. */
-async function failureCodeOf(response: Response): Promise<unknown> {
-  try {
-    const body: unknown = await response.json();
-    return typeof body === 'object' && body !== null ? (body as { code?: unknown }).code : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -400,13 +395,7 @@ export interface UseTerminalPanePollingOptions {
  * The pane holds a screen that is not the current one: `/current-output` answered
  * that tmux could not be asked (Issue #5036).
  */
-export interface PaneScreenUnreadable {
-  /**
-   * Epoch ms (this browser's clock) a screen of the current target was last
-   * applied, or null when none has been.
-   */
-  lastReadAt: number | null;
-}
+export type PaneScreenUnreadable = ScreenUnreadable;
 
 export interface UseTerminalPanePollingReturn {
   terminal: PaneTerminalState;
@@ -475,20 +464,15 @@ export function useTerminalPanePolling({
   // Stale-response guard. Bump on every fetch; ignore older resolutions.
   const requestIdRef = useRef(0);
 
-  // Issue #5036. The refs are what the callbacks read; the state is what renders,
-  // and it is set only when the value changes, so a run of 503s renders once.
-  const [screenUnreadable, setScreenUnreadable] = useState<PaneScreenUnreadable | null>(null);
-  const screenUnreadableRef = useRef<PaneScreenUnreadable | null>(null);
-  const lastReadAtRef = useRef<number | null>(null);
-  // Screens applied so far, and the newest request the server has answered (or
-  // that a target change wrote off): what makes a 503 too old to say anything.
-  const appliedCountRef = useRef(0);
-  const answeredRequestIdRef = useRef(0);
-  const publishScreenUnreadable = useCallback((next: PaneScreenUnreadable | null): void => {
-    if (screenUnreadableRef.current === next) return;
-    screenUnreadableRef.current = next;
-    setScreenUnreadable(next);
-  }, []);
+  // Issue #5036: the mark on a screen tmux did not answer for, and its time.
+  const {
+    screenUnreadable,
+    ask: askScreen,
+    answered: screenAnswered,
+    applied: screenApplied,
+    unreadable: screenNotRead,
+    reset: resetScreenMark,
+  } = useScreenUnreadable();
   // The cliToolId active when the in-flight request was started. Even if the
   // requestId race protects against ordering inversions within the same CLI,
   // we also need to drop responses that landed under a different CLI.
@@ -621,9 +605,7 @@ export function useTerminalPanePolling({
     carriesDecision = false,
     ): void => {
       // Issue #5036: whatever brought it, this is a screen that was read.
-      lastReadAtRef.current = Date.now();
-      appliedCountRef.current += 1;
-      publishScreenUnreadable(null);
+      screenApplied();
 
       const nextOutput = data.fullOutput ?? data.realtimeSnippet ?? '';
       const rawUnclassified = data.isUnclassifiedActive === true
@@ -715,14 +697,14 @@ export function useTerminalPanePolling({
         setPrompt({ visible: false, data: null, messageId: null, answering: false });
       }
     },
-    [publishScreenUnreadable],
+    [screenApplied],
   );
 
   const fetchCurrentOutput = useCallback(async (): Promise<void> => {
     const requestedCli = cliToolId;
     const requestedInstance = resolvedInstanceId;
     const requestId = ++requestIdRef.current;
-    const appliedAtRequest = appliedCountRef.current;
+    const screenAsk = askScreen();
     // Drop if the pane unmounted (Issue #2559), a newer request superseded us,
     // or the CLI / instance changed. One predicate for both exits.
     const isStale = (): boolean =>
@@ -738,23 +720,18 @@ export function useTerminalPanePolling({
         handoffOwner,
         `/api/worktrees/${worktreeId}/current-output?cliTool=${requestedCli}&instance=${encodeURIComponent(requestedInstance)}`,
       );
-      answeredRequestIdRef.current = Math.max(answeredRequestIdRef.current, requestId);
+      screenAnswered(screenAsk);
       if (!response.ok) {
         // Issue #5036: tmux could not be asked. Mark the screen held; change
-        // nothing else. NOT `isStale`: tmux is given 5 seconds and a running
-        // pane asks every 2, so this 503 is nearly always behind a later request
-        // that has not been answered yet, and dropping it would never mark.
-        // It is dropped once something newer has been heard — a later answer, a
-        // screen from any path, or a change of target.
-        if (response.status === 503 && (await failureCodeOf(response)) === SESSION_STATE_UNREADABLE_CODE) {
+        // nothing else. NOT `isStale`: `useScreenUnreadable` says which 503 is
+        // too old, and this one is only dropped here for another target.
+        if (await isUnreadableResponse(response)) {
           if (
             mountedRef.current &&
-            answeredRequestIdRef.current === requestId &&
-            appliedCountRef.current === appliedAtRequest &&
             inFlightCliToolRef.current === requestedCli &&
             inFlightInstanceRef.current === requestedInstance
           ) {
-            publishScreenUnreadable(screenUnreadableRef.current ?? { lastReadAt: lastReadAtRef.current });
+            screenNotRead(screenAsk);
           }
           return;
         }
@@ -803,7 +780,16 @@ export function useTerminalPanePolling({
       // Network errors are swallowed; next interval will retry.
       console.error('[useTerminalPanePolling] fetch error:', err);
     }
-  }, [worktreeId, cliToolId, resolvedInstanceId, applySnapshot, handoffOwner, publishScreenUnreadable]);
+  }, [
+    worktreeId,
+    cliToolId,
+    resolvedInstanceId,
+    applySnapshot,
+    handoffOwner,
+    askScreen,
+    screenAnswered,
+    screenNotRead,
+  ]);
 
   // When (worktreeId, cliToolId) changes, treat it like a fresh attach.
   // We reset attaching=true and clear stale output/prompt so the new CLI starts
@@ -817,9 +803,7 @@ export function useTerminalPanePolling({
     requestIdRef.current += 1;
     // Issue #5036: the mark and the time were the previous target's, and so is
     // every request up to here.
-    answeredRequestIdRef.current = requestIdRef.current;
-    lastReadAtRef.current = null;
-    publishScreenUnreadable(null);
+    resetScreenMark();
     // Issue #1120: reset the push version guard so the new session's snapshots
     // (which restart their own version counter) are not rejected as stale.
     lastSnapshotVersionRef.current = 0;
@@ -852,7 +836,7 @@ export function useTerminalPanePolling({
     // never shows the previous instance's cost while its first poll is in
     // flight — the same reason the terminal output above is blanked.
     setAgentSession(EMPTY_AGENT_SESSION);
-  }, [compositeKey, publishScreenUnreadable]);
+  }, [compositeKey, resetScreenMark]);
 
   // Issue #1120: subscribe to the worktree room so terminal snapshots stream in.
   useEffect(() => {
