@@ -222,7 +222,7 @@ An extra step for measuring gemini under a private tmux socket (`tmux -L`), a pr
   ```
 
 - As a fallback in case the setting does not take, also pass `npm_config_prefix=<a temp dir>` and `npm_config_cache=<a temp dir>` in the start's environment, so an update that does run writes into the temp location. Check with `ps eww <pid>` that the environment has them.
-- On a HOME that never signed in, the authentication picker (`● 1. Sign in with Google`) follows the folder-trust question. Auto-Yes answers its default (unchanged). That writes `security.auth.selectedType: "oauth-personal"` to the private HOME's `settings.json` and starts the Google sign-in; with `NO_BROWSER=true` gemini opens no browser and stops at a URL and `Enter the authorization code:`.
+- On a HOME that never signed in, the authentication picker (`● 1. Sign in with Google`) follows the folder-trust question. Auto-Yes does not answer it, so a person does (gemini is a tool Auto-Yes does not support, Issue #3823). Answering `1` writes `security.auth.selectedType: "oauth-personal"` to the private HOME's `settings.json` and starts the Google sign-in; with `NO_BROWSER=true` gemini opens no browser and stops at a URL and `Enter the authorization code:`.
 
 Measured (2026-10-18, in the isolation above): gemini 0.62.0 installed into a temp prefix (0.64.0 was the latest), started with `npm_config_prefix` pointing at that prefix.
 

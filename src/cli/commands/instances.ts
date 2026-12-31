@@ -95,6 +95,12 @@ type InstanceRow = {
    */
   autoYesBlockedByContract?: true;
   /**
+   * Issue #3823: Auto-Yes is armed but answers nothing on this instance,
+   * whatever the contract says — `tool-not-supported`. `AUTO_YES` reads
+   * `unsupported`. Present only then, for the reason above.
+   */
+  autoYesNotAnswering?: string;
+  /**
    * Issue #3730: Auto-Yes is off because the last server restart released this
    * instance's grant — `AUTO_YES` reads `no(restart)`, one token, so the table
    * still splits on whitespace. Present only then, for the reason
@@ -210,7 +216,7 @@ function formatInstancesTable(rows: InstanceRow[]): string {
     r.cliTool,
     r.running ? 'yes' : 'no',
     r.autoYes
-      ? (r.autoYesBlockedByContract ? 'blocked' : 'yes')
+      ? (r.autoYesNotAnswering === 'tool-not-supported' ? 'unsupported' : r.autoYesBlockedByContract ? 'blocked' : 'yes')
       : (r.autoYesStopReason === 'server-restart' ? 'no(restart)' : 'no'),
     // Blank, not a placeholder: an unknown model is the ordinary state (the
     // session is stopped, the tool publishes none, the server restarted), and a
@@ -480,7 +486,13 @@ async function fetchOpencodeSessions(
  * session's own reading, which is what this command printed before.
  */
 /** One instance's Auto-Yes as the state store reports it (Issue #3300 / #3723). */
-type ArmedAutoYes = { enabled: boolean; blockedByContract: boolean; releasedByRestart: boolean; answerMode?: string };
+type ArmedAutoYes = {
+  enabled: boolean;
+  blockedByContract: boolean;
+  notAnswering?: string;
+  releasedByRestart: boolean;
+  answerMode?: string;
+};
 
 async function fetchArmedAutoYes(
   client: ApiClient,
@@ -499,6 +511,8 @@ async function fetchArmedAutoYes(
         return [instanceId, {
           enabled,
           blockedByContract: enabled && state?.blockedByContract === true,
+          // Issue #3823: an older server sends none — the row then says nothing of it.
+          ...(enabled && typeof state?.notAnswering === 'string' ? { notAnswering: state.notAnswering } : {}),
           // Issue #3730: a server older than the field sends none — plain `no`.
           releasedByRestart: !enabled && state?.stopReason === 'server-restart',
           // Issue #3863: an older server sends none — the row then carries none.
@@ -612,6 +626,8 @@ async function listInstances(
         ...(entry?.answerMode !== undefined ? { autoYesAnswerMode: entry.answerMode } : {}),
         // Issue #3723: only the state store says this, so only this path sets it.
         ...(entry?.blockedByContract ? { autoYesBlockedByContract: true as const } : {}),
+        // Issue #3823: likewise.
+        ...(entry?.notAnswering !== undefined ? { autoYesNotAnswering: entry.notAnswering } : {}),
         // Issue #3730: likewise only the state store knows the restart took it.
         ...(entry?.releasedByRestart ? { autoYesStopReason: 'server-restart' as const } : {}),
       };
