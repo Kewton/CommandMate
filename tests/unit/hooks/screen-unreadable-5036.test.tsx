@@ -10,6 +10,9 @@
  * @vitest-environment jsdom
  */
 
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
 import {
@@ -18,6 +21,7 @@ import {
   type ScreenAsk,
   type ScreenUnreadable,
 } from '@/hooks/useScreenUnreadable';
+import { walkTree } from '../../helpers/tolerant-walk';
 
 const START = new Date('2027-01-01T10:21:33.000Z').getTime();
 
@@ -160,9 +164,30 @@ describe('A10: every order of two requests (Issue #5036)', () => {
 
     expect(first).toStrictEqual({ lastReadAt: START });
     expect(second).toBe(first);
-    for (const name of ['ask', 'answered', 'applied', 'unreadable', 'reset'] as const) {
+    for (const name of ['ask', 'answered', 'applied', 'unreadable', 'writeOff', 'reset'] as const) {
       expect(pane.tracker()[name]).toBe(before[name]);
     }
+  });
+
+  it('A10: after writeOff an earlier 503 does not mark, a later one does, and a mark stays', () => {
+    const pane = mount();
+    const tracker = () => pane.tracker();
+    const earlier = tracker().ask();
+    act(() => tracker().writeOff());
+    act(() => {
+      tracker().answered(earlier);
+      tracker().unreadable(earlier);
+    });
+    expect(tracker().screenUnreadable).toBeNull();
+
+    act(() => {
+      const later = tracker().ask();
+      tracker().answered(later);
+      tracker().unreadable(later);
+    });
+    act(() => tracker().writeOff());
+
+    expect(tracker().screenUnreadable).toStrictEqual({ lastReadAt: START });
   });
 
   it.each([
@@ -180,5 +205,52 @@ describe('A10: every order of two requests (Issue #5036)', () => {
     } as unknown as Response;
 
     await expect(isUnreadableResponse(response)).resolves.toBe(answer);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// A11: the rule is written once
+// -----------------------------------------------------------------------------
+
+const RULE_FILE = 'useScreenUnreadable.ts';
+/** The code of the 503, and the counts it is judged by. */
+const RULE = /session_state_unreadable|SESSION_STATE_UNREADABLE_CODE|appliedCountRef|answeredRequestId|answeredIdRef|appliedAtAsk/;
+
+/** The files of the client under `directory` that hold a part of the rule. */
+function holdingTheRule(directory: string): string[] {
+  const holding: string[] = [];
+  walkTree(directory, (full, name, stat) => {
+    if (stat.isDirectory() || !/\.tsx?$/.test(name)) return;
+    if (RULE.test(readFileSync(full, 'utf-8'))) holding.push(relative(directory, full));
+  });
+  return holding.sort();
+}
+
+describe('A11: the rule is in one place (Issue #5036)', () => {
+  let scratch: string | null = null;
+
+  afterEach(() => {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    scratch = null;
+  });
+
+  it('A11: among the hooks and the components only the shared hook holds it', () => {
+    expect(holdingTheRule(join(process.cwd(), 'src/hooks'))).toStrictEqual([RULE_FILE]);
+    expect(holdingTheRule(join(process.cwd(), 'src/components'))).toStrictEqual([]);
+  });
+
+  it('A11: the two readers call it', () => {
+    for (const file of ['useTerminalPanePolling.ts', 'useWorktreeDetailController.ts']) {
+      const text = readFileSync(join(process.cwd(), 'src/hooks', file), 'utf-8');
+      expect(text).toContain('useScreenUnreadable()');
+      expect(text).toContain('isUnreadableResponse(response)');
+    }
+  });
+
+  it('A11 (対照): a copy written into another file is found', () => {
+    scratch = mkdtempSync(join(tmpdir(), 'screen-unreadable-5036-'));
+    writeFileSync(join(scratch, 'copy.ts'), "if (body.code === 'session_state_unreadable') mark();\n");
+
+    expect(holdingTheRule(scratch)).toStrictEqual(['copy.ts']);
   });
 });

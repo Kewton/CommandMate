@@ -24,6 +24,7 @@ import { AGENT_MODE_UNKNOWN } from '@/types/cli-tool-contracts';
 import { useWorktreeUIState } from '@/hooks/useWorktreeUIState';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { isForeignSessionResponse } from '@/hooks/useTerminalPanePolling';
+import { isUnreadableResponse, useScreenUnreadable } from '@/hooks/useScreenUnreadable';
 import { useSidebarContext } from '@/contexts/SidebarContext';
 import { useOptionalWorktreesCacheContext } from '@/components/providers/WorktreesCacheProvider';
 import {
@@ -766,6 +767,17 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
   // polls/tab switches from overwriting the active CLI tab state.
   const latestMessagesRequestIdRef = useRef(0);
   const latestCurrentOutputRequestIdRef = useRef(0);
+  // Issue #5036: the mark on what this screen's own read keeps while tmux does
+  // not answer, and its time. The phone's question sheet draws it.
+  const {
+    screenUnreadable: promptScreenUnreadable,
+    ask: askScreen,
+    answered: screenAnswered,
+    applied: screenApplied,
+    unreadable: screenNotRead,
+    writeOff: writeOffScreenAsks,
+    reset: resetScreenMark,
+  } = useScreenUnreadable();
   // Issue #902: Latest-request guard for the bulk per-instance auto-yes refetch
   // so a slow reply for worktree A can't pollute worktree B's map during rapid
   // A→B→A navigation (newest reply wins; the server is the source of truth).
@@ -902,6 +914,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       // has arrived"; the initial load below fetches this worktree's.
       actions.clearPrompt();
       setPaneGate(CONTROLLER_PANE_GATE_NOTHING_ARRIVED);
+      // Issue #5036: the mark and the time were the previous worktree's.
+      resetScreenMark();
       // Reset initial load flag to trigger fresh data fetch
       initialLoadCompletedRef.current = false;
       // Issue #736: terminal output reset is handled by the mobile terminal
@@ -925,7 +939,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       // Update ref for next comparison
       prevWorktreeIdRef.current = worktreeId;
     }
-  }, [worktreeId, actions, cancelDetailRetry]);
+  }, [worktreeId, actions, cancelDetailRetry, resetScreenMark]);
 
   // ========================================================================
   // API Fetch Functions
@@ -1190,6 +1204,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       latestCurrentOutputRequestIdRef.current !== requestId ||
       activeCliTabRef.current !== requestedCliTool ||
       (onMobile && activeInstanceIdRef.current !== requestedInstance);
+    const screenAsk = askScreen();
     try {
       const outputUrl = onMobile
         ? `/api/worktrees/${worktreeId}/current-output?cliTool=${requestedCliTool}&instance=${encodeURIComponent(requestedInstance)}`
@@ -1198,7 +1213,21 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       const reportAuth = beginHandoffPageResponseReport(handoffRegistrationRef);
       const response = await fetchApiResponse(outputUrl, POLL_REQUEST_OPTIONS);
       reportAuth?.(response);
+      screenAnswered(screenAsk);
       if (!response.ok) {
+        // Issue #5036: tmux could not be asked. Mark what is kept; change nothing
+        // else. NOT `isStale`: `useScreenUnreadable` says which 503 is too old,
+        // and this one is only dropped here for another target.
+        if (await isUnreadableResponse(response)) {
+          if (
+            worktreeId === worktreeIdRef.current &&
+            activeCliTabRef.current === requestedCliTool &&
+            (!onMobile || activeInstanceIdRef.current === requestedInstance)
+          ) {
+            screenNotRead(screenAsk);
+          }
+          return;
+        }
         // Issue #3334: the one refusal that will not go away on the next poll —
         // the session under this name is another CommandMate server's (#2865).
         // Returning left the last prompt sheet and selection-list pad of the
@@ -1210,6 +1239,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           && (await isForeignSessionResponse(response))
           && !isStale()
         ) {
+          screenApplied();
           actions.clearPrompt();
           setPromptAnswerable(undefined);
           setPromptAutoYesEnterSent(false);
@@ -1226,6 +1256,9 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       if (data.cliToolId && data.cliToolId !== requestedCliTool) {
         return;
       }
+
+      // Issue #5036
+      screenApplied();
 
       // Issue #736: terminal output/isActive/isThinking are no longer mirrored
       // into a reducer slice. The mobile terminal tab owns its own
@@ -1340,7 +1373,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       }
       console.error('[WorktreeDetailRefactored] Error fetching current output:', err);
     }
-  }, [worktreeId, actions, state.prompt.visible]);
+  }, [worktreeId, actions, state.prompt.visible, askScreen, screenAnswered, screenApplied, screenNotRead]);
 
   /**
    * Issue #902: Re-fetch the FULL per-instance auto-yes map in one request.
@@ -1571,12 +1604,14 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       // heard from yet, and `shift+tab` on a permission dialog allows every edit
       // (#2592).
       setPaneGate(CONTROLLER_PANE_GATE_NOTHING_ARRIVED);
+      // Issue #5036: nor is the mark, or the time, the next agent's.
+      resetScreenMark();
       // Fetch fresh data for the new agent. Each call takes the next request id,
       // so a response still in flight for the previous one is dropped (#597).
       void fetchMessages();
       void fetchCurrentOutput();
     }
-  }, [polledAgentKey, actions, fetchMessages, fetchCurrentOutput]);
+  }, [polledAgentKey, actions, fetchMessages, fetchCurrentOutput, resetScreenMark]);
 
   // Issue #168: Re-fetch messages when showArchived toggle changes
   useEffect(() => {
@@ -2061,6 +2096,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
             // Issue #4145: the same for a current-output poll, which writes the
             // same map. The next poll brings what the retired answer also carried.
             ++latestCurrentOutputRequestIdRef.current;
+            // Issue #5036: its 503 is retired with it.
+            writeOffScreenAsks();
             // Issue #525/#896: Store per-instance state keyed by the toggled instance.
             setAutoYesStateMap(prev => {
               const next = new Map(prev);
@@ -2101,7 +2138,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           console.error('[WorktreeDetailRefactored] Error toggling auto-yes:', err);
         }
       },
-    [worktreeId, fetchAutoYesStates],
+    [worktreeId, fetchAutoYesStates, writeOffScreenAsks],
   );
 
   /**
@@ -2187,6 +2224,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
         // after this it would put back what is cleared here.
         ++latestMessagesRequestIdRef.current;
         ++latestCurrentOutputRequestIdRef.current;
+        // Issue #5036: nor does its 503 mark anything.
+        writeOffScreenAsks();
         actions.clearMessages();
         // Issue #736: terminal reset is reflected per-split by
         // useTerminalPanePolling; only non-terminal global state is cleared here.
@@ -2255,7 +2294,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
       isKillPendingRef.current = false;
       setIsKillPending(false);
     }
-  }, [worktreeId, actions, fetchWorktree, showToast, tWorktree, tCommon]);
+  }, [worktreeId, actions, fetchWorktree, showToast, tWorktree, tCommon, writeOffScreenAsks]);
 
   const handleKillConfirm = useCallback(async (): Promise<void> => {
     await stopSession(killTarget);
@@ -3070,6 +3109,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
     isReconnecting,
     isSelectionListActive: paneGate.isSelectionListActive,
     isPagerActive: paneGate.isPagerActive,
+    // Issue #5036: MobilePromptSheet's `screenUnreadable`.
+    promptScreenUnreadable,
     // Issue #2870: MobilePromptSheet's `answerable`.
     promptAnswerable,
     // Issue #3397: MobilePromptSheet's `autoYesEnterSent`.

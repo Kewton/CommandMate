@@ -23,6 +23,8 @@ import {
   readQuestionFreeText,
 } from '@/components/worktree/prompt-decision-id';
 import { PromptStuckHint } from '@/components/worktree/PromptStuckHint';
+import { TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
+import type { ScreenUnreadable } from '@/hooks/useScreenUnreadable';
 
 import {
   promptHeadingText,
@@ -101,6 +103,12 @@ export interface MobilePromptSheetProps {
    * the hint says so instead of offering direct input.
    */
   autoYesEnterSent?: boolean;
+  /**
+   * Issue #5036: set while tmux does not answer, so the question here is the
+   * last one read and not the current one. It only informs: the answering and
+   * the dismissing are unchanged.
+   */
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -120,6 +128,7 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
   onSwitchToDirectInput,
   answerable,
   autoYesEnterSent,
+  screenUnreadable,
 }: MobilePromptSheetProps) {
   const { shouldRender, animationClass } = usePromptAnimation({
     visible: visible && promptData !== null,
@@ -239,6 +248,14 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
             aria-hidden="true"
           />
         </div>
+
+        {/* Issue #5036: the pane's own line, which this sheet covers. In the
+            flow, between the handle and the question. */}
+        {screenUnreadable && (
+          <div className="px-4 pb-2">
+            <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} />
+          </div>
+        )}
 
         {/* Content */}
         <div className="px-4 pb-6">

@@ -747,6 +747,20 @@ export default function SessionsPage() {
                     (a) => isWorkingStatus(a.status) || a.unclassified
                   );
                   const idleCount = agentStatuses.length - workingAgents.length;
+                  // Issue #5036: a held status folded into "+N" gives the counter
+                  // its time — the oldest, idle agents left out. What is folded
+                  // and N are not changed by it.
+                  const foldedHeldTimes = agentStatuses.flatMap((a) =>
+                    a.heldSince !== undefined && a.status !== 'idle' && !workingAgents.includes(a)
+                      ? [a.heldSince]
+                      : []
+                  );
+                  const foldedHeld =
+                    foldedHeldTimes.length === 0
+                      ? null
+                      : tCommon('heldStatus.short', {
+                          time: formatConfirmedTime(Math.min(...foldedHeldTimes)),
+                        });
                   // [Issue #1051] Active (running) cards get an accent border +
                   // subtle glow so a working session stands out at a glance.
                   const isActive = isWorktreeActive(wt, agents);
@@ -796,7 +810,7 @@ export default function SessionsPage() {
                             instead of squeezing the names out on a phone. */}
                         <div
                           className={`flex items-center gap-2 ml-4 ${
-                            workingAgents.some((a) => a.heldSince !== undefined)
+                            workingAgents.some((a) => a.heldSince !== undefined) || foldedHeld !== null
                               ? 'min-w-0 max-w-[60%] flex-wrap justify-end'
                               : 'flex-shrink-0'
                           }`}
@@ -833,12 +847,24 @@ export default function SessionsPage() {
                             <div
                               className="flex items-center gap-1"
                               data-testid={`session-idle-cluster-${wt.id}`}
-                              aria-label={tCommon('sessions.idleAgents', { count: idleCount })}
+                              aria-label={
+                                foldedHeld === null
+                                  ? tCommon('sessions.idleAgents', { count: idleCount })
+                                  : `${tCommon('sessions.idleAgents', { count: idleCount })} (${foldedHeld})`
+                              }
                             >
                               <StatusDot status="idle" size="sm" aria-hidden title={undefined} />
                               <span className="text-xs text-muted-foreground tabular-nums">
                                 +{idleCount}
                               </span>
+                              {foldedHeld !== null && (
+                                <span
+                                  aria-hidden="true"
+                                  className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
+                                >
+                                  {foldedHeld}
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>

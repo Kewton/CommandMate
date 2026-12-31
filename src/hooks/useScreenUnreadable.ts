@@ -45,6 +45,8 @@ export interface UseScreenUnreadableReturn {
   /** A screen of the current target was applied, whatever brought it. */
   applied: () => void;
   unreadable: (ask: ScreenAsk) => void;
+  /** Every request so far is too old to mark: what it read may be gone. The mark stays. */
+  writeOff: () => void;
   /** The target changed: the mark, the time and every request so far are the previous one's. */
   reset: () => void;
 }
@@ -109,11 +111,15 @@ export function useScreenUnreadable(): UseScreenUnreadableReturn {
     [publish],
   );
 
-  const reset = useCallback((): void => {
+  const writeOff = useCallback((): void => {
     answeredIdRef.current = ++askedIdRef.current;
+  }, []);
+
+  const reset = useCallback((): void => {
+    writeOff();
     lastReadAtRef.current = null;
     publish(null);
-  }, [publish]);
+  }, [publish, writeOff]);
 
-  return { screenUnreadable, ask, answered, applied, unreadable, reset };
+  return { screenUnreadable, ask, answered, applied, unreadable, writeOff, reset };
 }
