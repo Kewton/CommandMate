@@ -21,6 +21,7 @@ import { CLI_TOOL_IDS } from '@/lib/cli-tools/types';
 import { claudeProjectSlug } from '@/lib/hooks/sources/claude/transcript';
 import { findCodexRolloutPath } from '@/lib/hooks/sources/codex/history';
 import { parseCodexRollout } from '@/lib/hooks/sources/codex/transcript';
+import { stopDemoServer, type StopOps } from './demo-server-stop';
 import { sweepStaleScratchDirs } from './stale-scratch';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -222,6 +223,13 @@ async function portListening(port: number): Promise<boolean> {
   });
 }
 
+const stopOps: StopOps = {
+  kill: (pid) => process.kill(pid, 'SIGKILL'),
+  alive,
+  listening: portListening,
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
 beforeAll(async () => {
   // Collect dirs left by runs that were killed before afterAll (#3025). Only
   // under the temp dir: this file no longer writes to, or sweeps, the real home.
@@ -283,16 +291,18 @@ beforeAll(async () => {
   );
 });
 
-afterEach(() => {
-  if (fs.existsSync(STATE_FILE)) {
-    const state = readState();
-    run(ENV_DOWN, []);
-    if (state.CM_DEMO_PID && alive(Number(state.CM_DEMO_PID))) {
-      process.kill(Number(state.CM_DEMO_PID), 'SIGKILL');
+afterEach(async () => {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const state = readState();
+      run(ENV_DOWN, []);
+      // The port is this file's, never the state file's: a test above records 3000 in it.
+      if (state.CM_DEMO_PID) await stopDemoServer({ pid: Number(state.CM_DEMO_PID), port: TEST_PORT }, stopOps);
     }
+  } finally {
     fs.rmSync(STATE_FILE, { force: true });
+    fs.rmSync(REQUEST_LOG, { force: true });
   }
-  fs.rmSync(REQUEST_LOG, { force: true });
 });
 
 // Leaving the scratch dir behind is a leak: one directory per
