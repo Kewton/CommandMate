@@ -62,7 +62,8 @@ vi.mock('@/lib/tmux/tmux', async (importOriginal) => ({
   listSessions: vi.fn(async () => []),
   createSession: vi.fn(async () => undefined),
   killSession: vi.fn(async () => true),
-  capturePane: vi.fn(async () => ''),
+  // Issue #5044: Auto-Yes reads the pane again right before its first key: the same screen.
+  capturePane: vi.fn(async () => capture.frame),
   sendKeys: typing.recorded('sendKeys'),
   sendSpecialKeys: typing.recorded('sendSpecialKeys'),
   sendSpecialKey: typing.recorded('sendSpecialKey'),

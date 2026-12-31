@@ -25,6 +25,8 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
 }));
 vi.mock('@/lib/tmux/tmux', () => ({
   readPaneForeground: async () => 'other' as const,
+  // Issue #5044: the pane, read again right before the first key, still shows what the tick read.
+  capturePane: async () => vi.mocked(captureSessionOutput).mock.results.at(-1)?.value ?? '',
   sendKeys: vi.fn(),
   sendSpecialKeys: vi.fn(),
 }));
