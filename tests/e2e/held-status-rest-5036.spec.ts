@@ -12,15 +12,18 @@
  * that the sheet, which has no height limit (see pwa-update-toast-4103.spec.ts),
  * can lose its top off the window and keep the line. E1 covers S3 for a choice.
  *
- * Negative control for S4: the sheet as it was with the line under the drag
- * handle (`git show ba0425eb6:src/components/mobile/MobilePromptSheet.tsx` over
- * a throwaway copy) is red on the long question.
+ * Negative control for S4: the sheet with the line moved back under the drag
+ * handle. In a throwaway copy of MobilePromptSheet.tsx, take out every
+ * `screenLine(screenUnreadable)` call (the ones above the answering buttons and
+ * the one that ends the content) and draw it right after the drag handle's div,
+ * in a `px-4 pb-2` wrapper: S4 is red on the long question.
  * Negative control for E1: a build whose `WorktreeDetailRefactored` does not pass
  * `screenUnreadable` to the sheet has no line there.
  */
 
 import { test, expect, type Locator, type Page, type Route } from '@playwright/test';
 import { mockStartPreview } from './fixtures/start-preview-helpers';
+import { mockWorktreeApi } from './fixtures/terminal-split-helpers';
 import {
   E2E_OPENCODE_WORKTREE,
   PHONE_VIEWPORTS,
@@ -371,6 +374,14 @@ async function mockLists(page: Page, held: boolean, repositories = 1) {
   await mockStartPreview(page);
 }
 
+/**
+ * The repository strip is drawn only while the sidebar is closed, and the
+ * sidebar starts open (the same seed as repository-tab-bar-2374.spec.ts).
+ */
+async function closeSidebar(page: Page): Promise<void> {
+  await page.addInitScript(() => window.localStorage.setItem('mcbd-sidebar-open', 'false'));
+}
+
 /** The words a held status writes, each in an element of its own. */
 function times(scope: Locator): Locator {
   return scope.locator('span[aria-hidden="true"]').filter({ hasText: TIME });
@@ -390,6 +401,10 @@ test.describe('Issue #5036: the held time on the lists', () => {
         branch: row.getByText(LONG_BRANCH),
         badge: row.getByText(/レビュー中|In Review/),
       };
+      // Review writes every agent by name, working or not.
+      for (const tool of ['Claude', 'Antigravity', 'Codex']) {
+        targets[tool] = row.getByText(tool, { exact: true });
+      }
       for (let i = 0; i < 3; i += 1) {
         await expectWhole(times(row).nth(i), `${label}: Review time ${i}`);
         targets[`time ${i}`] = times(row).nth(i);
@@ -406,10 +421,16 @@ test.describe('Issue #5036: the held time on the lists', () => {
       const agents = page.getByTestId('session-agents-e2e-5036-0');
       // Two working agents and the counter.
       await expect(times(agents)).toHaveCount(3, { timeout: 30_000 });
+      // The row slides in; measure it once it has stopped.
+      await settledBox(page.getByTestId('session-item-e2e-5036-0'));
       const targets: Record<string, Locator> = {
         branch: page.getByTestId('session-item-e2e-5036-0').getByText(LONG_BRANCH),
         counter: agents.getByText('+1'),
       };
+      // Codex is waiting for a message, so it is folded into "+1" and not named.
+      for (const tool of ['Claude', 'Antigravity']) {
+        targets[tool] = agents.getByText(tool, { exact: true });
+      }
       for (let i = 0; i < 3; i += 1) {
         await expectWhole(times(agents).nth(i), `${label}: Sessions time ${i}`);
         targets[`time ${i}`] = times(agents).nth(i);
@@ -425,6 +446,8 @@ test.describe('Issue #5036: the held time on the lists', () => {
     await page.goto('/sessions');
     await expect(page.getByTestId('session-item-e2e-5036-0')).toBeVisible({ timeout: 30_000 });
     await page.keyboard.press('ControlOrMeta+k');
+    // The panel zooms in; measure it once it has stopped.
+    await settledBox(page.getByTestId('command-palette-panel'));
     const item = page.locator('[cmdk-item]').filter({ hasText: LONG_BRANCH });
     const time = times(item);
     await expectWhole(time, 'palette time');
@@ -435,11 +458,12 @@ test.describe('Issue #5036: the held time on the lists', () => {
     measure('E4 palette', { item: await boxOf(item), time: await boxOf(time) });
   });
 
-  test('E4: 1440px, the tab keeps its width; the "…" list and the header', async ({ page, browser }) => {
+  test('E4: 1440px, the tab keeps its width', async ({ browser }) => {
     const widths: number[] = [];
     for (const held of [false, true]) {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const probe = await context.newPage();
+      await closeSidebar(probe);
       await mockLists(probe, held);
       await probe.goto('/sessions');
       const tab = probe.getByTestId('repository-tab').first();
@@ -448,7 +472,11 @@ test.describe('Issue #5036: the held time on the lists', () => {
       await context.close();
     }
     expect(widths[1]).toBe(widths[0]);
+  });
 
+  test('E4: 1440px, the "…" list', async ({ page }) => {
+    await closeSidebar(page);
+    // Sixteen repositories: more tabs than the strip can hold, so "…" is drawn.
     await mockLists(page, true, 16);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/sessions');
@@ -460,12 +488,29 @@ test.describe('Issue #5036: the held time on the lists', () => {
         name: item.getByText(/e2e-repository-number-/),
         dot: item.locator('span.rounded-full'),
         time: times(item),
+        // Each of these repositories has one worktree.
         count: item.getByText('1', { exact: true }),
       },
       '"…" list',
     );
+  });
 
-    await page.goto('/worktrees/e2e-5036-0');
+  test('E4: 1440px, the PC header', async ({ page }) => {
+    // The worktree screen asks for more than the lists do, so its answers come
+    // from the fixture that other specs open it with; only the worktree is ours.
+    const worktree = listed('e2e-5036-0', LONG_BRANCH, 'e2e-repository-number-0', true);
+    await mockWorktreeApi(page, [worktree.id]);
+    await page.route(
+      (url) => url.pathname === '/api/worktrees',
+      (route) => json(route, { worktrees: [worktree], repositories: [] }),
+    );
+    await page.route(
+      (url) => url.pathname === `/api/worktrees/${worktree.id}`,
+      (route) => json(route, worktree),
+    );
+    await mockStartPreview(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/worktrees/${worktree.id}`);
     const dot = page.getByTestId('desktop-status-indicator');
     await expect(dot).toHaveAttribute('aria-label', TIME, { timeout: 30_000 });
     await expectAllApart(
