@@ -1,8 +1,9 @@
 /**
  * The worktree in OpenCode V2's GET queries (Issue #4754).
  *
- * V2 takes it as `location[directory]=`. The V1 form `?directory=` is ignored by
- * the server, which then answers for its own default worktree (X here), so a
+ * V2 takes it as `location[directory]=`. The V1 form `?directory=` was measured
+ * to be ignored on `/api/config`, which then answers for the server's default
+ * worktree (X here). The fake server ignores it on every route, so there a
  * question about another worktree (Y) is answered with X's data.
  *
  * The fake servers listen on 127.0.0.1 (a port the OS picks) and read the raw
@@ -187,6 +188,16 @@ describe('the worktree in OpenCode V2 GET queries (Issue #4754)', () => {
     });
   });
 
+  it('sends a space as %20, not +', async () => {
+    const directory = '/srv/work tree';
+    const raw = 'location%5Bdirectory%5D=%2Fsrv%2Fwork%20tree';
+    const fake = await startFake('lenient', { other: directory });
+    await readConfig(fake, directory);
+    await listed(fake.port, ONLY_Y, directory);
+    await readCommands(fake, directory);
+    expect(fake.seen.map((s) => s.rawQuery)).toEqual([raw, raw, raw, raw]);
+  });
+
   it('does not list a model that only the default worktree has', async () => {
     const fake = await startFake('lenient');
     expect(await listed(fake.port, ONLY_X, Y)).toBe(false);
@@ -201,9 +212,13 @@ describe('the worktree in OpenCode V2 GET queries (Issue #4754)', () => {
   describe.each(['unauthorized', 'broken-json', 'hang'] as const)('a server that fails: %s', (failure) => {
     // `hang` waits out the real timeouts.
     it('gives a null config and no listed model', async () => {
-      const fake = await startFake('lenient', { failure });
+      // A hang costs a real timeout per request, so its first one ends the wait.
+      const clockStepMs = failure === 'hang' ? PAST_DEADLINE_MS : 9_000;
+      const fake = await startFake('lenient', { failure, clockStepMs });
       expect(await readConfig(fake, Y)).toBeNull();
       expect(await listed(fake.port, ONLY_Y, Y)).toBe(false);
+      const asked = fake.seen.filter((s) => s.route === '/api/model');
+      expect(asked).toHaveLength(failure === 'hang' ? 1 : 3);
     }, 20_000);
   });
 

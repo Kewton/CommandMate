@@ -66,8 +66,9 @@ export function opencodeV2AuthorizationHeader(password: string): string {
 
 /**
  * The query parameter naming the worktree, without the leading `?` (Issue #4754).
- * V2's GET routes take `location[directory]`; the server ignores V1's
- * `directory` and answers for its own default worktree.
+ * V2's GET routes take `location[directory]`. V1's `directory` was measured to
+ * be ignored on `/api/config`, which then answers for the server's default
+ * worktree; `/api/model` was sent the same form.
  */
 export function opencodeV2LocationQuery(directory: string): string {
   return `${encodeURIComponent('location[directory]')}=${encodeURIComponent(directory)}`;
