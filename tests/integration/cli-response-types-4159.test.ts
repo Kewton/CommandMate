@@ -69,6 +69,7 @@ const AUTO_YES_KEYS: Record<keyof AutoYesSetResult, true> = {
   resolvedBy: true,
   conflict: true,
   contractPolicy: true,
+  notAnswering: true,
 };
 const GRANT_FIELD: keyof AutoYesSetResult = 'grantId';
 const REVISION_FIELD: keyof WorktreeDetailResponse = 'rosterRevision';
