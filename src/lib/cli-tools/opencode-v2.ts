@@ -60,6 +60,8 @@ import {
   isOpencodeV2ComposerVisible,
   stripAnsi,
 } from '../detection/cli-patterns';
+import { detectOpenCodeModalOverlay } from '../detection/opencode-modal-overlay';
+import { visibleWidth } from '../detection/terminal-columns';
 import { readOpencodeV2ModelRow } from '@/lib/detection/tools/opencode-v2/patterns';
 import { sendMessageWithSubmitVerification } from './submit-verified-sender';
 import type { InputReadiness } from './submit-verified-sender-shared';
@@ -277,6 +279,49 @@ const WRAPPER_LINE = /(?:^|\s)--password-file\s/;
 
 /** The label the readiness refusal under the input lock names (`OpenCode V2 prompt not ready …`). */
 const OPENCODE_V2_READINESS_LABEL = 'OpenCode V2';
+
+/** A code point a terminal draws two columns wide: CJK, kana, hangul, full-width forms, and emoji drawn as such. */
+const WIDE_CHARACTER =
+  /(?![\p{M}\u{1f1e6}-\u{1f1ff}])(?:[\u1100-\u115f\u2e80-\u303e\u3041-\u3247\u3250-\u4dbf\u4e00-\ua4cf\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]|\p{Emoji_Presentation})/gu;
+/** Stands for a wide character's second column. Private use: not a column of text, and taken out of the title again. */
+const WIDE_CHARACTER_PAD = '\u{e000}';
+/**
+ * How many columns wider than its own title row's text a dialog's painted box may be.
+ * Every saved dialog is 8 wider (four columns of padding each side); a painted code
+ * block or diff in a reply runs on to the conversation's edge (51 and 55 measured).
+ */
+const DIALOG_TITLE_MAX_SLACK_COLUMNS = 16;
+
+/**
+ * The title of the dialog open on the pane, or null (Issue #4705): what every read
+ * before the first key asks.
+ *
+ * The title row first ({@link findOpencodeV2DialogTitle}). It misses a dialog whose
+ * title row still shows the conversation on its left — a real 2.6.7 pane
+ * (`tests/fixtures/opencode-v2-live-4705/p2-open.ansi`) — or whose title leaves fewer
+ * than eight spaces before `esc`. Then the painted box
+ * ({@link detectOpenCodeModalOverlay}), held to the width of its own title row.
+ *
+ * That reader counts a wide character as one column, so Japanese on the title row moves
+ * the box's edges off the other rows' and hides the dialog. Each wide character is
+ * therefore followed by one pad for that read only, and the pads are taken out of the
+ * title again.
+ *
+ * Known limits: a capture with no colours, and a theme that paints no box, leave the
+ * title row alone to go by; at 80 columns a title of 48 or more is still missed. The other way,
+ * a painted block in a reply no wider than its first rows' `<text>  esc` plus the slack
+ * is taken for a dialog, and the send refused.
+ *
+ * @param frame - The capture with its ANSI intact (`capture-pane -e`)
+ */
+function findOpenDialogTitle(frame: string): string | null {
+  const title = findOpencodeV2DialogTitle(stripAnsi(frame));
+  if (title !== null) return title;
+  const box = detectOpenCodeModalOverlay(frame.replace(WIDE_CHARACTER, `$&${WIDE_CHARACTER_PAD}`));
+  if (box === null) return null;
+  if (box.right - box.left - visibleWidth(box.headerText) > DIALOG_TITLE_MAX_SLACK_COLUMNS) return null;
+  return box.headerText.replaceAll(WIDE_CHARACTER_PAD, '').replace(/\s+esc$/, '');
+}
 
 /** The refusal for a dialog over the composer (Issue #2971), one wording for every wait that finds one. */
 function composerDialogRefusal(dialog: string): Error {
@@ -644,7 +689,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * check alone passes and the text went into the dialog's filter. The send is
    * refused instead, on the first frame that shows one: the dialog is someone's
    * choice in progress, so it is neither dismissed (Escape would throw that
-   * choice away) nor waited out (nothing closes it but a person).
+   * choice away) nor waited out (nothing closes it but a person). Issue #4705:
+   * a dialog the title row alone does not show is refused too
+   * ({@link findOpenDialogTitle}).
    *
    * @throws When a dialog is open, or when the composer does not appear within
    *   {@link OPENCODE_V2_COMPOSER_WAIT_MS}
@@ -654,9 +701,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
     for (;;) {
       let dialog: string | null = null;
       try {
-        const output = stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES));
-        dialog = findOpencodeV2DialogTitle(output);
-        if (dialog === null && isOpencodeV2ComposerVisible(output)) return;
+        const frame = await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES);
+        dialog = findOpenDialogTitle(frame);
+        if (dialog === null && isOpencodeV2ComposerVisible(stripAnsi(frame))) return;
       } catch {
         // Treated as "not yet".
       }
@@ -709,9 +756,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
       let dialog: string | null = null;
       let row: string | null = null;
       try {
-        const output = stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES));
-        dialog = findOpencodeV2DialogTitle(output);
-        row = readOpencodeV2ModelRow(output);
+        const frame = await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES);
+        dialog = findOpenDialogTitle(frame);
+        row = readOpencodeV2ModelRow(stripAnsi(frame));
       } catch {
         // An unreadable frame: no row.
       }
@@ -754,8 +801,7 @@ export class OpenCodeV2Tool extends BaseCLITool {
     return {
       label: OPENCODE_V2_READINESS_LABEL,
       isReady: (frame: string): boolean => {
-        const text = stripAnsi(frame);
-        const ready = findOpencodeV2DialogTitle(text) === null && readOpencodeV2ModelRow(text) === row;
+        const ready = findOpenDialogTitle(frame) === null && readOpencodeV2ModelRow(stripAnsi(frame)) === row;
         if (ready) dropFreshPane(sessionName, mark);
         return ready;
       },
