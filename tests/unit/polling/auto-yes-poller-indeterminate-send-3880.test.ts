@@ -43,7 +43,8 @@ let failNext: { at: 'text' | 'enter'; delivery: 'not-started' | 'indeterminate' 
 vi.mock('@/lib/tmux/tmux', () => ({
   // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
   readPaneForeground: async () => 'other' as const,
-  capturePane: vi.fn(async () => ''),
+  // Issue #5044: the pane shows the prompt this tick's reading gives, for the read right before the first key.
+  capturePane: vi.fn(async () => (screen.prompt === null ? '' : `${(screen.prompt as PromptData).approvalTarget}\n`)),
   sendKeys: vi.fn(async (_session: string, keys: string, enter = true) => {
     const key = enter ? `${keys}<Enter>` : keys;
     const fail = failNext;
@@ -69,7 +70,11 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
-vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
+// Issue #5044: only the invalidation is stood in for; the rows read again right before the first key are cut by the real `sliceOutput`.
+vi.mock('@/lib/tmux/tmux-capture-cache', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tmux/tmux-capture-cache')>()),
+  invalidateCache: vi.fn(),
+}));
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
@@ -134,7 +139,8 @@ const proceed = (command: string): PromptData => ({
   question: 'Do you want to proceed?',
   status: 'pending',
   options: ['yes', 'no'],
-  approvalTarget: command,
+  // Issue #5044: as the real reading of that screen has it.
+  approvalTarget: `${command}\n\nDo you want to proceed? (y/n)`,
 });
 
 function pollerState(): AutoYesPollerState {

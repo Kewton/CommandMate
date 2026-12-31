@@ -24,13 +24,14 @@ import { readCommandCodeQuestionDialog } from '@/lib/detection/tools/command-cod
 import { readCommandCodeReviewPage } from '@/lib/detection/selection-shape';
 import type { MultipleChoicePromptData, PromptData, PromptType, SubmitMode } from '@/types/models';
 import { isValidSubmitMode } from '@/types/models';
-import { invalidateCache } from './tmux/tmux-capture-cache';
+import { invalidateCache, sliceOutput } from './tmux/tmux-capture-cache';
 import { hasCheckboxOptions } from '@/lib/prompt-answer-semantic';
 import {
   TUI_MESSAGE_PROCESSED_WAIT_MS,
   TUI_TEXT_INPUT_WAIT_MS,
 } from '@/config/cli-tool-timing-config';
-import { assessPromptAnswerability } from '@/lib/polling/auto-yes-dialog-gate';
+import { assessPromptAnswerability, evaluateAutoYesDialogGate } from '@/lib/polling/auto-yes-dialog-gate';
+import { approvalTargetWithOptionRowsAligned } from '@/lib/prompt-observation/appearance';
 import {
   answerUnderInstanceInputLock,
   instanceInputReadMark,
@@ -656,11 +657,11 @@ function samePromptTarget(target: PromptData, now: PromptData): boolean {
 }
 
 /**
- * The re-check an answer makes once it owns the session's input after another
- * writer (Issue #3952): the caller still acts (Auto-Yes's `stillCurrent`), and
- * a fresh capture still shows the prompt the answer was decided for — the one
- * read off the caller's frame, else the caller's `promptData`, else any
- * answerable prompt. Returns that fresh reading, or null when it does not.
+ * The re-check a person's answer makes once it owns the session's input after
+ * another writer (Issue #3952; Auto-Yes's is {@link rereadBeforeFirstKey}): the
+ * caller still acts (`stillCurrent`), and a fresh capture still shows the prompt
+ * the answer was decided for — the one read off the caller's frame, else the
+ * caller's `promptData`, else any answerable prompt. Returns that fresh reading, or null when it does not.
  */
 async function answerTargetStillOnScreen(params: SendPromptAnswerParams): Promise<PromptData | null> {
   if (params.stillCurrent && !params.stillCurrent()) return null;
@@ -670,6 +671,113 @@ async function answerTargetStillOnScreen(params: SendPromptAnswerParams): Promis
     ?? params.promptData
     ?? null;
   return target === null || samePromptTarget(target, now) ? now : null;
+}
+
+/** How an answer is about to be typed, as chosen before its first key. */
+type AnswerRoute = { kind: 'checkbox' } | { kind: 'cursor' } | { kind: 'typed'; pressesEnter: boolean };
+
+/** A text with runs of whitespace as one, every glyph kept. */
+function spaced(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** What a multiple choice asks approval for, its option rows' gutters made the same; null when they cannot be told. */
+function alignedApprovalTarget(prompt: MultipleChoicePromptData, approvalTarget: string): string | null {
+  return approvalTargetWithOptionRowsAligned(
+    approvalTarget,
+    prompt.options.map((option) => option.label),
+    (read, named) => spaced(read).startsWith(spaced(named)),
+  );
+}
+
+/**
+ * Whether the screen still asks exactly what Auto-Yes decided on (Issue #5044).
+ * Stricter than {@link samePromptTarget}, which a person's answer keeps: what
+ * approval is asked for is compared character by character, so a command that
+ * differs by an indent or a space is another one. Only the option rows' gutters
+ * are made the same first, because the cursor moves them. When neither reading's
+ * option rows can be told, the looser comparison is what is left. A target whose
+ * top is cut off on this reading and was not on the tick's has rows the tick
+ * never saw, however alike the rest is.
+ */
+function sameQuestion(decided: PromptData, now: PromptData): boolean {
+  if (decided.type !== now.type || !sameText(decided.question, now.question)) return false;
+  const [before, after] = [decided.approvalTarget, now.approvalTarget];
+  if ((before === undefined) !== (after === undefined)) return false;
+  // Not the whole value: only the tick can know `top-unknown`.
+  if (now.approvalTargetCompleteness === 'truncated' && decided.approvalTargetCompleteness !== 'truncated') return false;
+  if (decided.type !== 'multiple_choice' || now.type !== 'multiple_choice') return before === after;
+  if (decided.options.length !== now.options.length) return false;
+  const sameOptions = decided.options.every(
+    (option, i) => option.number === now.options[i].number && sameText(option.label, now.options[i].label),
+  );
+  if (!sameOptions) return false;
+  if (before === undefined || after === undefined) return true;
+  const [alignedBefore, alignedAfter] = [alignedApprovalTarget(decided, before), alignedApprovalTarget(now, after)];
+  if (alignedBefore === null && alignedAfter === null) return sameText(before, after);
+  return alignedBefore === alignedAfter;
+}
+
+/** Whether the route chosen for the answer is the one the screen just read calls for (Issue #5044). */
+function routeStillHolds(
+  params: SendPromptAnswerParams,
+  route: AnswerRoute,
+  now: PromptData,
+  frame: ReturnType<typeof normalizeFrame>,
+): boolean {
+  const detector = getToolStatusDetector(params.cliToolId);
+  const dialog = detector.hasDialogRules ? detector.detectDialog(frame) : null;
+  if (dialog !== null && dialog.answerMode !== TEXT_ANSWERABLE_ANSWER_MODE) return false;
+  if (route.kind === 'typed') {
+    const onScreen: SendPromptAnswerParams = { ...params, promptData: now };
+    return shouldSuppressEnter(onScreen, resolveSubmitMode(onScreen, dialog), dialog) === !route.pressesEnter;
+  }
+  if (route.kind === 'cursor') {
+    const hasCursor = (prompt: PromptData | undefined): boolean =>
+      prompt?.type === 'multiple_choice' && prompt.options.some((option) => option.isDefault === true);
+    // A list that never showed its cursor is counted from row 1, as before.
+    return hasCursor(now) || !hasCursor(params.promptData);
+  }
+  return true;
+}
+
+/**
+ * Auto-Yes's own reading of the screen, right before the first key (Issue
+ * #5044): the prompt to type at, or null when the caller did not ask for one
+ * (`recheckLines`). Called after the foreground read, so that nothing is awaited
+ * between this capture and the key but its own return. Judged by the gate the
+ * tick was judged by (`evaluateAutoYesDialogGate`), not by a person's
+ * `refusal`: the two differ under `CM_AUTOYES_DIALOG_GATE`.
+ *
+ * @throws {PromptAnswerNotDeliveredError} `recheck-failed` when the screen could
+ *   not be read (`cause`: the capture's own failure, when it had one);
+ *   `target-changed` when it does not ask the same question, or not in a way the
+ *   chosen route answers. A failure in making sense of a screen that was read is
+ *   neither, and is thrown as it is
+ */
+async function rereadBeforeFirstKey(params: SendPromptAnswerParams, route: AnswerRoute): Promise<PromptData | null> {
+  const { recheckLines, sessionName, cliToolId, promptData } = params;
+  if (recheckLines === undefined) return null;
+  let captured: string;
+  try {
+    captured = await capturePane(sessionName, recheckLines);
+  } catch (cause: unknown) {
+    throw Object.assign(new PromptAnswerNotDeliveredError('recheck-failed', sessionName), { cause });
+  }
+  // `''` is a capture that was cut off, not an empty pane.
+  if (captured === '') throw new PromptAnswerNotDeliveredError('recheck-failed', sessionName);
+  const capture = sliceOutput(captured, recheckLines);
+  const { promptCheck } = assessPromptAnswerability(cliToolId, capture);
+  const now = promptCheck.isPrompt ? promptCheck.promptData : undefined;
+  if (now !== undefined && promptData !== undefined) {
+    const frame = normalizeFrame(capture, cliToolId);
+    const asked =
+      evaluateAutoYesDialogGate(cliToolId, now.type, frame).allowed &&
+      sameQuestion(promptData, now) &&
+      routeStillHolds(params, route, now, frame);
+    if (asked) return now;
+  }
+  throw new PromptAnswerNotDeliveredError('target-changed', sessionName);
 }
 
 /**
@@ -766,7 +874,8 @@ interface InputWriterKeys {
 
 /**
  * The keys of an answer, typed as the session's input writer. Given the prompt
- * as read again under the lock (null when nothing was read again), it types
+ * as read again under the lock (null when nothing was read again: a person's
+ * answer that did not wait), it types
  * and returns nothing, or returns why it typed nothing — before any key.
  */
 type InputWriterSend = (reread: PromptData | null, keys: InputWriterKeys) => Promise<'target-changed' | void>;
@@ -782,7 +891,9 @@ function stillAllowedNow(params: SendPromptAnswerParams): boolean {
 
 /**
  * Run an answer's keys as the session's input writer (Issue #3952): a send in
- * progress is waited out, and the prompt is read again after it. The keys are
+ * progress is waited out, and the prompt is read again after it — or, for a
+ * caller that asked for it (`recheckLines`, Issue #5044), once right before the
+ * first key whether or not it waited. The keys are
  * built from that fresh reading (review P1-1: the cursor may have moved), and
  * the caller's `stillAllowedAtSend` is asked again right before the first key
  * (review P1-2: the contract may have changed during the wait). Refused, the
@@ -791,6 +902,7 @@ function stillAllowedNow(params: SendPromptAnswerParams): boolean {
 async function sendAsInputWriter(
   params: SendPromptAnswerParams,
   readMark: number,
+  route: AnswerRoute,
   send: InputWriterSend,
 ): Promise<void> {
   let reread: PromptData | null = null;
@@ -798,12 +910,16 @@ async function sendAsInputWriter(
     params.sessionName,
     readMark,
     async () => {
+      // Issue #5044: read once, below, whether or not the answer waited.
+      if (params.recheckLines !== undefined) return params.stillCurrent === undefined || params.stillCurrent();
       reread = await answerTargetStillOnScreen(params);
       return reread !== null;
     },
     async (ticket): Promise<PromptAnswerNotDeliveredSkip | void> => {
       // Issue #4303: right before the first key, the agent must hold the pane.
       await assertAnswerTargetInForeground(params.sessionName);
+      // Issue #5044: and Auto-Yes's question must still be on the screen.
+      if (params.recheckLines !== undefined) reread = await rereadBeforeFirstKey(params, route);
       // Issue #4303 review P1: that read is an await, so what the answer goes
       // out under is looked at after it, right before the first key — the
       // caller's last look (the contract / deny; review P1-b: always, wait or
@@ -1004,20 +1120,27 @@ export interface SendPromptAnswerParams {
    * {@link instanceInputReadMark} taken before the screen the answer was decided
    * on was read (Issue #3952). An answer that sends an Enter types as the
    * session's input writer; when a send was admitted or let go after this mark,
-   * the prompt is read again before the first key. Omitted, it is taken when
+   * the prompt is read again before the first key (with `recheckLines` it is
+   * read again in any case). Omitted, it is taken when
    * this function is called.
    */
   readMark?: number;
   /**
-   * The caller's last look before a key (Issue #3952 review P1-2), asked again
-   * under the session's input lock once the answer had to wait for another
-   * writer and read the screen again, right before its first key. `false`
+   * The caller's last look before a key (Issue #3952 review P1-2), asked right
+   * before the first one, after every wait and read of the screen. `false`
    * types nothing ({@link PromptAnswerNotDeliveredError}, skip
    * `answer-withheld`). Auto-Yes passes its contract and grant check
    * (`withheldAtSend`), which it otherwise made before the wait. Omitted,
    * nothing more is asked.
    */
   stillAllowedAtSend?: () => boolean;
+  /**
+   * Read the screen again right before the first key, this many rows of it, and
+   * type only when it still asks exactly what `promptData` does (Issue #5044).
+   * Auto-Yes passes the window its tick read. Omitted (a person's answer, whose
+   * caller has just read the screen), nothing more is read.
+   */
+  recheckLines?: number;
 }
 
 /**
@@ -1038,10 +1161,14 @@ export interface SendPromptAnswerParams {
  * (`instance-input-lock`), from its first key to its last, so a message send
  * cannot type between the answer's text and its Enter, and an answer waits for
  * a send in progress and is read again after it. An `answer_only` digit sends
- * no Enter and is typed as before.
+ * no Enter and waits for nobody.
+ *
+ * Issue #5044: with `recheckLines` (Auto-Yes) the screen is read again right
+ * before the first key on every one of those paths, the digit's too, and an
+ * answer whose question is not there is not typed.
  *
  * @throws {PromptAnswerNotDeliveredError} when the answer waited for another
- *   writer and was then not typed
+ *   writer, or read the screen again, and was then not typed
  */
 export async function sendPromptAnswer(params: SendPromptAnswerParams): Promise<void> {
   const touch: PaneTouch = { touched: false };
@@ -1067,9 +1194,9 @@ async function sendPromptAnswerKeys(params: SendPromptAnswerParams, touch: PaneT
   // a two-stage confirm, not a digit and an Enter.
   const multiSelect = readMultiSelectRequest(params);
   if (multiSelect !== null) {
-    await sendAsInputWriter(params, readMark, async (reread, keys) => {
+    await sendAsInputWriter(params, readMark, { kind: 'checkbox' }, async (reread, keys) => {
       // Review P1-1: the toggles come from the ticks on the screen they go
-      // to — read again after a wait — not from the reading the request saw.
+      // to, when it was read again, not from the reading the request saw.
       const shown = reread === null ? multiSelect.promptData : reread;
       if (shown.type !== 'multiple_choice' || shown.multiSelect !== true) return 'target-changed';
       await sendCommandCodeMultiSelectAnswer(
@@ -1132,8 +1259,8 @@ async function sendPromptAnswerKeys(params: SendPromptAnswerParams, touch: PaneT
 
     /**
      * The keys for the answer on a screen read as `shown`. Issue #3952 review
-     * P1-1: called again with the prompt as read under the input lock after a
-     * wait, so the offset is from where the cursor IS — a cursor that moved
+     * P1-1: called with the prompt as read again under the input lock, when it
+     * was, so the offset is from where the cursor IS — a cursor that moved
      * while the answer waited would otherwise turn "2" into a bare Enter on 1.
      */
     const cursorKeys = (shown: PromptData | undefined): string[] => {
@@ -1191,7 +1318,7 @@ async function sendPromptAnswerKeys(params: SendPromptAnswerParams, touch: PaneT
         : [...navigationKeys, 'Enter'];
     };
 
-    await sendAsInputWriter(params, readMark, async (reread, writer) => {
+    await sendAsInputWriter(params, readMark, { kind: 'cursor' }, async (reread, writer) => {
       // A re-read that is not a choice list says nothing about the cursor:
       // the keys cannot be placed, so none are typed.
       if (reread !== null && reread.type !== 'multiple_choice') return 'target-changed';
@@ -1219,6 +1346,8 @@ async function sendPromptAnswerKeys(params: SendPromptAnswerParams, touch: PaneT
       // a capture since the caller's own look).
       // Issue #4303: right before its only key, the agent must hold the pane.
       await assertAnswerTargetInForeground(sessionName);
+      // Issue #5044: and Auto-Yes's question must still be on the screen.
+      await rereadBeforeFirstKey(params, { kind: 'typed', pressesEnter: false });
       // Issue #4303 review P1: the last look and the tick's generation are
       // taken after that await, right before the key.
       if (!stillAllowedNow(params)) throw new PromptAnswerNotDeliveredError('answer-withheld', sessionName);
@@ -1227,8 +1356,8 @@ async function sendPromptAnswerKeys(params: SendPromptAnswerParams, touch: PaneT
     } else {
       // Issue #3952: text, wait and Enter as one writer, so no send's body can
       // be typed in the wait and submitted by this Enter.
-      await sendAsInputWriter(params, readMark, async (reread, writer) => {
-        // Review P1-a: free text read again after a wait is judged on that
+      await sendAsInputWriter(params, readMark, { kind: 'typed', pressesEnter: true }, async (reread, writer) => {
+        // Review P1-a: free text whose screen was read again is judged on that
         // reading — a field still there, and the cursor still on it (#2573 /
         // #2584) — or the Enter after it confirms whatever row the cursor
         // moved to. A refusal here types nothing, as the one before the wait.
