@@ -42,6 +42,12 @@ in the CLI setup guide.
   `opencode2 --standalone`. Started that way no structured events reach CommandMate, so the state display and
   answering approvals do not work.
 - Stopping the session stops both the TUI and the private server, and the port closes.
+- When CommandMate starts, it removes only the password files it wrote itself and whose session is gone. Files of
+  another CommandMate on the same machine, files written before the database was recreated, files written by an older
+  version, and files it could not check are kept. A kept file is overwritten the next time the same instance is
+  started, and removed when that session is stopped. Stopping an instance that has no session does not remove it. Do
+  not start an instance that another CommandMate on this machine is using for a worktree with the same ID (for
+  example, a folder of the same name): that overwrites the file in use (Issue #5062).
 
 ---
 

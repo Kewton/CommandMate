@@ -208,20 +208,14 @@ function answerOf<T>(answer: Answer<T>, target: AgentInstanceRef): T | Promise<T
 /**
  * Collaborators of one sweep, recording whom they were asked about. `resume`
  * answers as the real one does for an instance with no password: false.
- *
- * `isPaneRunning` is the collaborator's name before #5062; it hears "absent"
- * where the new `probePane` does, so a row is red for what the sweep does and
- * not for a name it does not know yet.
  */
 function collaborators(options: { pane: Answer<Pane>; server?: Answer<boolean> }) {
   const asked = { pane: [] as string[], server: [] as string[] };
-  const probePane = async (target: AgentInstanceRef): Promise<Pane> => {
-    asked.pane.push(target.worktreeId);
-    return answerOf(options.pane, target);
-  };
   const deps = {
-    isPaneRunning: async (target: AgentInstanceRef) => (await probePane(target)) === 'present',
-    probePane,
+    probePane: async (target: AgentInstanceRef): Promise<Pane> => {
+      asked.pane.push(target.worktreeId);
+      return answerOf(options.pane, target);
+    },
     isServerOurs: async (target: AgentInstanceRef, _port: number): Promise<boolean> => {
       asked.server.push(target.worktreeId);
       return answerOf(options.server ?? false, target);

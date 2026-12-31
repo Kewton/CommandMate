@@ -281,6 +281,15 @@ describe('scripts/opencode-v2/launch.sh (Issue #2934 D2)', () => {
     expect(standardArgs(port).join(' ')).not.toContain(PASSWORD);
   });
 
+  it('hands over the first line of a file that also says whose it is (Issue #5062)', async () => {
+    writeFileSync(join(sandbox, 'pw'), `${PASSWORD}\nowner=a1b2c3d4\n`, { mode: 0o600 });
+    const run = runWrapper(standardArgs(await freePort()), { FAKE_TUI_MODE: 'exit' });
+    const { code } = await run.exited;
+    expect(code).toBe(0);
+    expect(readRecord('serve').passwordEnv === PASSWORD).toBe(true);
+    expect(readRecord('tui').passwordEnv === PASSWORD).toBe(true);
+  });
+
   it('keeps the project package.json untouched: no corepack auto-pin, no self-update check (Issue #2957)', async () => {
     const port = await freePort();
     // Whatever the caller had set, the wrapper's values win.
