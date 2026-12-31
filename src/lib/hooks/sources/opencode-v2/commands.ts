@@ -41,7 +41,7 @@ import {
   type OpencodeLiveCommand,
 } from '@/lib/slash-command-reconcile/providers/opencode';
 import { isPlainObject } from '../event-mapper';
-import { opencodeV2AuthorizationHeader, opencodeV2BaseUrl } from './client';
+import { opencodeV2AuthorizationHeader, opencodeV2BaseUrl, opencodeV2LocationQuery } from './client';
 
 /** Per-request timeout. Short: this runs behind a palette open. */
 export const OPENCODE_V2_COMMANDS_TIMEOUT_MS = 2_000;
@@ -106,13 +106,10 @@ async function getDocument(
   path: string,
   options: FetchOpencodeV2CommandsOptions
 ): Promise<{ ok: true; data: unknown[] } | { ok: false; warning: string }> {
-  const query = new URLSearchParams();
-  if (options.directory) query.set('location[directory]', options.directory);
-  const qs = query.toString();
-  const suffix = qs.length > 0 ? `?${qs}` : '';
   // The URL names the port and the route only; it never carries the password.
   const label = `${opencodeV2BaseUrl(options.port)}${path}`;
   try {
+    const suffix = options.directory ? `?${opencodeV2LocationQuery(options.directory)}` : '';
     const response = await (options.fetchImpl ?? fetch)(`${label}${suffix}`, {
       headers: {
         Accept: 'application/json',
