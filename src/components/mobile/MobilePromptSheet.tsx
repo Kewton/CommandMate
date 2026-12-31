@@ -217,8 +217,7 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
 
   // Issue #5036: a dialog with no verdicts and no choices to send by id draws no
   // button that answers.
-  const nothingAnswers =
-    !isAnswerablePromptData(promptData) && derivePromptView(promptData)?.apiTarget === null;
+  const nothingAnswers = derivePromptView(promptData)?.kind === 'unreadable';
 
   // Compute animation styles
   // Sheet should be visible when NOT animating out (i.e., during fade-in OR when fully visible)
