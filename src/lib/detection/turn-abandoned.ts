@@ -26,14 +26,23 @@
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { stripAnsi } from './ansi';
 import { isCodexTurnInterruptedFrame } from './tools/codex/patterns';
+import { readCodexTurnScreen } from './tools/codex/turn-region';
 
 /** A tool whose hook turns the screen does not end, and the frames it still may. */
 interface HookTurnScreenPolicy {
   /**
    * Whether the frame shows a turn the agent abandoned without a `Stop` — the
-   * one case the screen still ends the turn in.
+   * one case the screen still ends the turn in. Receives the capture before
+   * ANSI is stripped.
    */
-  showsAbandonedTurn: (lines: readonly string[]) => boolean;
+  showsAbandonedTurn: (output: string) => boolean;
+}
+
+/** codex: a confirmed box reads the screen's own interrupted verdict; else the old ANSI-free reader. */
+function codexShowsAbandonedTurn(output: string): boolean {
+  const reading = readCodexTurnScreen(output);
+  if (reading !== null) return reading.interrupted;
+  return isCodexTurnInterruptedFrame(stripAnsi(output).split('\n'));
 }
 
 /**
@@ -43,7 +52,7 @@ interface HookTurnScreenPolicy {
 const HOOK_TURN_SCREEN_POLICIES: Partial<Record<CLIToolType, HookTurnScreenPolicy>> = {
   // Measured on 0.160.0: mid-turn frames read `ready`; an Esc fires no `Stop`
   // and leaves `■ Conversation interrupted` above the composer.
-  codex: { showsAbandonedTurn: isCodexTurnInterruptedFrame },
+  codex: { showsAbandonedTurn: codexShowsAbandonedTurn },
 };
 
 /**
@@ -52,12 +61,12 @@ const HOOK_TURN_SCREEN_POLICIES: Partial<Record<CLIToolType, HookTurnScreenPolic
  * True for a tool with no policy, and for a listed tool whose frame shows an
  * abandoned turn.
  *
- * @param output - The pane as captured (ANSI is stripped here)
+ * @param output - The pane as captured (ANSI intact: a confirmed codex box is read from its attributes)
  */
 export function screenMayCloseHookTurn(cliToolId: CLIToolType, output: string): boolean {
   const policy = HOOK_TURN_SCREEN_POLICIES[cliToolId];
   if (!policy) return true;
-  return policy.showsAbandonedTurn(stripAnsi(output).split('\n'));
+  return policy.showsAbandonedTurn(output);
 }
 
 /**
@@ -65,10 +74,10 @@ export function screenMayCloseHookTurn(cliToolId: CLIToolType, output: string): 
  * (Issue #3377) — the same reading {@link screenMayCloseHookTurn} closes on,
  * false for a tool with no policy.
  *
- * @param output - The pane as captured (ANSI is stripped here)
+ * @param output - The pane as captured (ANSI intact: a confirmed codex box is read from its attributes)
  */
 export function screenShowsAbandonedHookTurn(cliToolId: CLIToolType, output: string): boolean {
   const policy = HOOK_TURN_SCREEN_POLICIES[cliToolId];
   if (!policy) return false;
-  return policy.showsAbandonedTurn(stripAnsi(output).split('\n'));
+  return policy.showsAbandonedTurn(output);
 }

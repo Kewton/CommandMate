@@ -297,6 +297,8 @@ WorkingDirectory=/path/to/CommandMate
 Environment=NODE_ENV=production
 ExecStart=/usr/bin/npm start
 Restart=on-failure
+# Meant to stop restarts after a failure that starting again does not fix (exit code 78). Not tested with CommandMate on a real machine
+# RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target
@@ -309,6 +311,10 @@ sudo systemctl enable commandmate
 sudo systemctl start commandmate
 sudo systemctl status commandmate
 ```
+
+On a failure that starting again does not fix (it cannot use its database, a setting is wrong, and so on), the server ends with exit code 78 without opening its port ([how to read the log](./user-guide/troubleshooting.md#server-ends-because-it-cannot-use-its-database)). The settings meant to keep it from being restarted over and over in that case are `RestartPreventExitStatus=78` under `[Service]` for systemd, and `--stop-exit-codes 78` on `pm2 start` (before the `--`) for PM2. Both have not been tested with CommandMate on a real machine. A certificate file (`CM_HTTPS_CERT`, `CM_HTTPS_KEY`) that is missing, unreadable or too large ends the server with exit code 2, which these settings do not stop.
+
+The server also ends with 78 without opening its port when it is started without authentication and a `commandmate remote` session left open points at the same port, or when a record of such a session cannot be read (Issue #5021). The server does not close the session. The same goes for an automatic start at boot (systemd, PM2): it does not open until the session is cleaned up. When it is started by a user who cannot read `.commandmate` under HOME, it refuses even if nothing was ever published. For what to do next, see [`commandmate remote`](./user-guide/cli-operations-guide.md#commandmate-remote).
 
 ## Security
 
@@ -430,6 +436,8 @@ fi
 
 ### Database Errors
 
+Before you reset it, look for the reason in the server log first ([Server ends because it cannot use its database?](./user-guide/troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
+
 ```bash
 # Reset the database
 npm run db:reset
@@ -454,6 +462,8 @@ chmod 644 data/db.sqlite
 ```
 
 ## Update Procedure
+
+**If you upgrade from v0.65.0 or earlier and have ever used `commandmate remote`, do not use any of the ways below (`commandmate update`, manual, or git clone). Follow the steps in [Caveats](./user-guide/cli-setup-guide.md#caveats) instead.**
 
 ### npm Global Install
 

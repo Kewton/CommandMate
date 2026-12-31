@@ -61,6 +61,12 @@ vi.mock('../../../../src/cli/utils/prompt', () => ({
   isInteractive: vi.fn(() => true),
   closeReadline: vi.fn(),
 }));
+// Issue #5021: an update looks for sessions `commandmate remote` left open. None here: the mocked
+// fs would answer with something no record looks like.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 import * as fs from 'fs';
 import { updateCommand } from '../../../../src/cli/commands/update';

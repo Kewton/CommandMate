@@ -5,7 +5,10 @@
 
 import { BaseCLITool } from './base';
 import { answerClaudeAutoDefaultNudgeUntil } from './claude-auto-default-nudge';
-import type { CLIToolType, IImageCapableCLITool } from './types';
+import { resolveLivenessSpec } from './liveness-spec';
+import { probeSessionLiveness } from './session-liveness';
+import { readSessionIdentity } from '../tmux/tmux';
+import type { CLIToolType, IImageCapableCLITool, NotRunningExplanation } from './types';
 import type { NavigationKeySpec } from '@/types/cli-tool-contracts';
 import { CLAUDE_NAVIGATION_KEY_VALUES } from '@/types/terminal-keys';
 import {
@@ -62,6 +65,20 @@ export class ClaudeTool extends BaseCLITool implements IImageCapableCLITool {
    */
   async isRunning(worktreeId: string, instanceId?: string): Promise<boolean> {
     return await isClaudeRunning(worktreeId, instanceId);
+  }
+
+  /**
+   * Issue #5027. Claude's `isRunning` reads the screen as well, so it alone can
+   * say no to a session that is there: one whose screen shows Claude has exited
+   * (`ended`), or one whose screen could not be read (`unknown`).
+   */
+  async explainNotRunning(worktreeId: string, instanceId?: string): Promise<NotRunningExplanation> {
+    const sessionName = this.getSessionName(worktreeId, instanceId);
+    const { state } = await readSessionIdentity(sessionName);
+    if (state === 'absent') return 'absent';
+    if (state === 'unreadable') return 'unknown';
+    const verdict = await probeSessionLiveness(sessionName, resolveLivenessSpec(this.id));
+    return !verdict.alive && !verdict.unreadable ? 'ended' : 'unknown';
   }
 
   /**

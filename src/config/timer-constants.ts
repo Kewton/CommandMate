@@ -66,6 +66,35 @@ export const TIMER_STATUS = {
 export type TimerStatus = typeof TIMER_STATUS[keyof typeof TIMER_STATUS];
 
 // =============================================================================
+// Delivery Unknown (Issue #4732)
+// =============================================================================
+
+/** Marker at the head of a failed timer's reason when its delivery could not be told. */
+export const TIMER_DELIVERY_UNKNOWN_PREFIX = '[delivery_unknown] ';
+
+/**
+ * The recovery reason written by versions before Issue #4732 for a timer stuck
+ * in `sending` across a restart (without the marker above). Kept so rows already
+ * recorded are still read as delivery-unknown while history remains.
+ */
+export const TIMER_STUCK_SENDING_RECOVERY_ERROR_LEGACY =
+  "Recovered from a stuck 'sending' state after a server restart.";
+
+/**
+ * Whether a failed timer's recorded reason says the delivery is unknown
+ * (Issue #4732): status `failed`, and the reason either starts with the marker
+ * or equals the pre-#4732 recovery sentence as a whole. Any other status (e.g.
+ * `sent` with a stale reason) is never unknown.
+ */
+export function isTimerDeliveryUnknown(status: string, error: string | null): boolean {
+  if (status !== TIMER_STATUS.FAILED || typeof error !== 'string') return false;
+  return (
+    error.startsWith(TIMER_DELIVERY_UNKNOWN_PREFIX) ||
+    error === TIMER_STUCK_SENDING_RECOVERY_ERROR_LEGACY
+  );
+}
+
+// =============================================================================
 // Polling
 // =============================================================================
 

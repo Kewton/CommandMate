@@ -34,6 +34,12 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
 vi.mock('../../../../src/cli/utils/package-info', () => ({
   readPackageVersion: () => '1.2.3',
 }));
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here: the mocked
+// fs would answer with something no record looks like.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 // Import after mocking
 import { DaemonManager } from '../../../../src/cli/utils/daemon';

@@ -3,7 +3,7 @@
  * `operationKey` on its one request — two presses (past the 1 s debounce) are two keys, and a resend
  * of one request by the network layer is the same body.
  *
- * Every row runs for the primary instance (no `instanceId`, #869/#901) and for another instance (E1).
+ * Every row runs for the primary instance (`instanceId` prop omitted or `=== cliToolId`, the body names `'claude'`; #869/#901, #5041) and for another instance (E1).
  *
  * - Red before the fix (T-E3): the rows that read `operationKey`.
  * - Green before the fix: one press is one fetch, also on a 500 and a network failure (I1); a
@@ -30,8 +30,8 @@ const press = () => fireEvent.click(screen.getByTestId('interrupt-button'));
 const settled = () => waitFor(() => expect(screen.getByTestId('interrupt-button')).not.toBeDisabled());
 
 const INSTANCES = [
-  ['the primary instance', undefined, undefined],
-  ['the primary instance named (instanceId === cliToolId)', 'claude', undefined],
+  ['the primary instance', undefined, 'claude'],
+  ['the primary instance named (instanceId === cliToolId)', 'claude', 'claude'],
   ['another instance', 'claude-2', 'claude-2'],
 ] as const;
 
@@ -59,7 +59,7 @@ describe('[#4684 I1] T-E3: one press, one request, one new operationKey', () => 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/worktrees/wt-4684/interrupt');
     expect(bodies()[0]).toEqual({
       cliToolId: 'claude',
-      ...(expected ? { instanceId: expected } : {}),
+      instanceId: expected,
       operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN),
     });
   });

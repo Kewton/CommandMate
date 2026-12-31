@@ -196,6 +196,10 @@
       "cancelled": "キャンセル済み",
       "no_session": "セッション未起動"
     },
+    "deliveryUnknown": {
+      "status": "失敗（届いたか不明）",
+      "notice": "届いたかどうか分かりません。タイマーを作り直すと、同じメッセージが 2 回届くことがあります。先に送り先の画面で、届いていないことを確かめてください。"
+    },
     "sessionWarning": "セッションが起動していません。タイマー実行時にセッションが起動していない場合、メッセージは送信されません。",
     "minutesShort": "{minutes}分",
     "hoursMinutesShort": "{hours}時間{minutes}分",

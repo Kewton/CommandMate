@@ -13,8 +13,10 @@ import { DaemonManager } from '../utils/daemon';
 import { readPackageVersion } from '../utils/package-info';
 import { PreflightChecker } from '../utils/preflight';
 import { getEnvPath, getPidFilePath } from '../utils/env-setup';
+import { getServerLogPath } from '../utils/paths';
 import { isInteractive } from '../utils/prompt';
-import { waitForServer } from '../utils/server-ready';
+import { isPortInUse, waitForServer } from '../utils/server-ready';
+import { reportStartFailure } from '../utils/start-outcome';
 import { openBrowser, shouldOpenBrowser } from '../utils/browser';
 import { buildProgram } from '../program';
 import { runInit } from './init';
@@ -72,7 +74,13 @@ async function runQuickstart(options: QuickstartOptions): Promise<number> {
     }
 
     if (started.url) {
-      announceServer(started.url, options);
+      if (started.notice === 'still-starting') {
+        announceStillStarting(started.url, options);
+      } else if (started.notice === 'running-unconfirmed') {
+        announceRunningUnconfirmed(started.url, options);
+      } else {
+        announceServer(started.url, options);
+      }
     }
 
     return ExitCode.SUCCESS;
@@ -103,14 +111,18 @@ async function ensureConfiguration(): Promise<ExitCode | null> {
   return null;
 }
 
+interface RunningStart {
+  url?: string;
+  exitCode?: ExitCode;
+  notice?: 'ready' | 'still-starting' | 'running-unconfirmed';
+}
+
 /**
  * Start the server unless it is already up
  *
  * @returns The server URL, or an exit code to stop on
  */
-async function ensureServerRunning(
-  daemonManager: DaemonManager
-): Promise<{ url?: string; exitCode?: ExitCode }> {
+async function ensureServerRunning(daemonManager: DaemonManager): Promise<RunningStart> {
   if (await daemonManager.isRunning()) {
     // start.ts reports an already-running server as START_FAILED, so it must not be called here
     const status = await daemonManager.getStatus();
@@ -121,17 +133,45 @@ async function ensureServerRunning(
     warnOnVersionMismatch(status);
     // Issue #1266: getStatus() now gives .env precedence over exported variables, so the URL
     // it reports is the one the server is on; this no longer needs to be re-derived here
-    return { url: status?.url };
+    const url = status?.url;
+    if (!url) {
+      return { url };
+    }
+    const endpoint = parseEndpoint(url);
+    if (endpoint === null) {
+      return { url, notice: 'running-unconfirmed' };
+    }
+    const listening = await isPortInUse(endpoint.host, endpoint.port);
+    return { url, notice: listening ? 'ready' : 'still-starting' };
   }
 
+  const startCalledAt = Date.now();
   const result = await runStart({ daemon: true });
   if (!result.ok) {
     return { exitCode: result.exitCode };
   }
 
-  await waitUntilReady(result.url);
+  const wait = await waitUntilReady(result.url);
+  const outcome = result.outcome;
 
-  return { url: result.url };
+  // Preserve the old announcement when no outcome is supplied and the address could not be polled.
+  if (wait.skipped && outcome === undefined) {
+    return { url: result.url };
+  }
+
+  const alive = await daemonManager.isRunning();
+  if (!alive) {
+    reportStartFailure({
+      serverLabel: 'Main server',
+      pid: result.pid ?? 0,
+      logPath: getServerLogPath(),
+      startCalledAt,
+    });
+    return { exitCode: ExitCode.START_FAILED };
+  }
+
+  const ready = outcome === undefined ? wait.ready : outcome === 'listening' || wait.ready;
+  return { url: result.url, notice: ready ? 'ready' : 'still-starting' };
 }
 
 /**
@@ -163,10 +203,12 @@ function warnOnVersionMismatch(status: DaemonStatus | null): void {
 /**
  * Poll the server until it accepts connections; a timeout is not fatal
  */
-async function waitUntilReady(url: string | undefined): Promise<void> {
+async function waitUntilReady(
+  url: string | undefined
+): Promise<{ ready: boolean; skipped: boolean }> {
   const endpoint = url === undefined ? null : parseEndpoint(url);
   if (endpoint === null) {
-    return;
+    return { ready: false, skipped: true };
   }
 
   logger.info('Waiting for the server to become ready...');
@@ -175,6 +217,8 @@ async function waitUntilReady(url: string | undefined): Promise<void> {
   if (!ready) {
     logger.warn('Server is taking longer than expected to respond. It may still be starting up.');
   }
+
+  return { ready, skipped: false };
 }
 
 /**
@@ -183,7 +227,22 @@ async function waitUntilReady(url: string | undefined): Promise<void> {
 function announceServer(url: string, options: QuickstartOptions): void {
   logger.blank();
   logger.success(`CommandMate is ready: ${url}`);
+  openBrowserIfAllowed(url, options);
+}
 
+function announceStillStarting(url: string, options: QuickstartOptions): void {
+  logger.blank();
+  logger.warn(`CommandMate is still starting: ${url} (not confirmed to be usable yet)`);
+  openBrowserIfAllowed(url, options);
+}
+
+function announceRunningUnconfirmed(url: string, options: QuickstartOptions): void {
+  logger.blank();
+  logger.warn(`CommandMate is running, but it has NOT been confirmed to be usable: ${url}`);
+  openBrowserIfAllowed(url, options);
+}
+
+function openBrowserIfAllowed(url: string, options: QuickstartOptions): void {
   if (options.open !== false && shouldOpenBrowser()) {
     logger.info('Opening your browser...');
     openBrowser(url);

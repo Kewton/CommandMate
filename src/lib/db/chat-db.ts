@@ -152,8 +152,14 @@ export function getLastAssistantMessageAt(
  *
  * The sidebar's session rows need a time of their own: `worktrees.updated_at`
  * moves on a message from ANY instance, so every row of one worktree used to
- * share it. One `GROUP BY` for the whole server — the list polls it, so a
- * query per worktree would multiply every poll.
+ * share it. One statement for the whole server — the list polls it, so a query
+ * per worktree would multiply every poll.
+ *
+ * It must not visit every message either (Issue #5024): it runs on the main
+ * thread, and history only grows. So it starts from `worktrees` and seeks in
+ * `idx_messages_instance`: from one instance id to the next, then to the newest
+ * time of each. The first id is a `MIN` as well, because an empty string is an
+ * instance id too and a walk that began at `> ''` would lose it.
  *
  * A row belongs to `COALESCE(instance_id, cli_tool_id, 'claude')`, the instance
  * `getMessages` reads it as, so pre-#868 rows (`instance_id IS NULL`) count
@@ -161,16 +167,38 @@ export function getLastAssistantMessageAt(
  * what moves `updated_at` (`createMessage` touches it for every row).
  *
  * @returns worktreeId → (instanceId → latest message time); worktrees without
- *   messages are absent
+ *   messages are absent, and so is the kept history of a deleted worktree
  */
 export function getLastMessageAtByInstance(
   db: Database.Database
 ): Map<string, Record<string, Date>> {
+  // CROSS JOIN fixes the order: with a plain JOIN, SQLite reads every message first.
   const rows = db.prepare(`
-    SELECT worktree_id,
-           COALESCE(instance_id, cli_tool_id, 'claude') AS resolved_instance_id,
-           MAX(timestamp) AS last_message_at
-    FROM chat_messages
+    WITH RECURSIVE instance_keys(worktree_id, instance_id) AS (
+      SELECT w.id,
+             (SELECT MIN(c1.instance_id) FROM chat_messages c1
+              WHERE c1.worktree_id = w.id)
+      FROM worktrees w
+      UNION ALL
+      SELECT k.worktree_id,
+             (SELECT MIN(c2.instance_id) FROM chat_messages c2
+              WHERE c2.worktree_id = k.worktree_id AND c2.instance_id > k.instance_id)
+      FROM instance_keys k
+      WHERE k.instance_id IS NOT NULL
+    )
+    SELECT worktree_id, resolved_instance_id, MAX(message_at) AS last_message_at
+    FROM (
+      SELECT k.worktree_id AS worktree_id,
+             k.instance_id AS resolved_instance_id,
+             (SELECT MAX(c3.timestamp) FROM chat_messages c3
+              WHERE c3.worktree_id = k.worktree_id AND c3.instance_id = k.instance_id) AS message_at
+      FROM instance_keys k
+      WHERE k.instance_id IS NOT NULL
+      UNION ALL
+      SELECT c.worktree_id, COALESCE(c.cli_tool_id, 'claude'), c.timestamp
+      FROM worktrees w CROSS JOIN chat_messages c
+      WHERE c.worktree_id = w.id AND c.instance_id IS NULL
+    )
     GROUP BY worktree_id, resolved_instance_id
   `).all() as Array<{ worktree_id: string; resolved_instance_id: string; last_message_at: number | null }>;
 

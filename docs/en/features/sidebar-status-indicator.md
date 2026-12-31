@@ -45,6 +45,65 @@ revealed on hover/focus.
 > Sorting (`STATUS_PRIORITY`, `waiting` first) operates on the per-branch `status`, so this
 > aggregated icon does not change existing sort behavior.
 
+## While tmux is not answering (Issue #5027)
+
+While tmux does not answer in time, the **last confirmed status stays on screen for up to 60 seconds**.
+It then carries the time it was confirmed, as in "Checked at 10:21:33" (your device's local time, 24-hour clock).
+Where the time is shown, a status without one was either just read, or is what is shown when tmux does not answer and
+there is no confirmed status to show (after the 60 seconds, or right after the server starts, for example).
+
+- **Where the time appears**: branch rows and session rows in the sidebar, the header of the worktree screen on a PC,
+  the header of the worktree screen on a phone, and the Sessions list and tiles.
+- **Where it is only in a tooltip or for screen readers**: a split title bar on a PC has it in the agent name's tooltip
+  only, however wide the split is. The agent tabs on a phone carry it for screen readers only.
+- **A branch row** shows the oldest time among its running agents. The dot's description gives each agent's own time.
+- The dot's description also says "tmux is not answering. This is the last confirmed status."
+- Where there is little room, the time is shortened or left out rather than cut off.
+  - A branch row or a session row in the sidebar: it is just "10:21:33".
+  - The header on a PC (under 860px, or under about 968px with the "Large" display size): it is not on the current
+    session's pill, but in the pill's tooltip and in the session list.
+  - A narrow tile, such as on a phone: it is only in the dot's description.
+
+**When the time disappears**:
+
+- tmux answers. The new status takes its place.
+- 60 seconds have passed since the last confirmation. The dot goes back to "not running" only when tmux cannot be asked
+  for the list of sessions. When it can, but not whether the agent is running, the status becomes "Unknown", without a
+  time. When only the screen cannot be read, it becomes "Running" or "Unknown", without a time.
+- The session was stopped, recreated or renamed, its agent was started again, or tmux says that there is no such session.
+  The old status is not shown.
+
+**Remaining limits**:
+
+- The lists and an opened terminal can seem to disagree. While tmux is not answering, the terminal keeps the last screen
+  that was read. It stays there after the 60 seconds as well, when the lists go back to "not running".
+- A session that was stopped outside CommandMate, or that ended by itself, keeps its dot for up to 60 seconds after
+  the last confirmation while tmux is not answering. With the screen's refresh interval added, that can look like about
+  85 seconds.
+- What is shown is the status at the last confirmation. If you answer a question meanwhile, it stays "waiting" until
+  tmux answers.
+- A new wait may not show until tmux answers.
+- Right after the server starts nothing has been confirmed yet, so the display is the same as after the 60 seconds.
+- An agent that has ended can stay "running" for as long as its screen is cached, even while tmux is answering. That is up
+  to 5 seconds; when capturing the screen is slow, that time (up to 5 seconds) is added. On the screen, the refresh
+  interval is added to this. What `commandmate wait`, `commandmate send` and stopping go by is read on the spot, so they
+  are not late.
+- When the clock is set back by a lot, the time shown can be later than the real one.
+- The large dot at the left end of the header on a PC has neither the time nor the explanation.
+- The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what
+  the tab says to a screen reader.
+- The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
+  tells it apart. `commandmate peers` does not have it in `--json` either. "Unknown" is `ready` in both tables.
+  The reason column of `commandmate ls` has a reason marked `(no evidence)`, such as `default (no evidence)` (`-` with two
+  or more agents of the same tool); `commandmate peers` has no such column.
+- Review, the command palette and the repository tabs do not show the time.
+- In the Sessions list, an agent that is "Ready" is folded into "+N", so its time is not visible.
+- Right after a notice that an agent is waiting, the earlier time can stay until the next refresh (up to 20 seconds).
+- In an environment that is not UTF-8, a running session whose folder name has non-ASCII characters shows as not running.
+
+Sending, key operations and stopping do not go by this display. While tmux cannot be asked who owns the session, they
+are refused even if a time is shown.
+
 ## Detection Logic
 
 ### Thinking Indicator Detection

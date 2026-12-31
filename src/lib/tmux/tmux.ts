@@ -9,6 +9,8 @@ import { invalidateCache } from './tmux-capture-cache';
 import { hasHumanClientAttached } from './geometry-delegation';
 import { dropLegacyAliasByLegacyName } from './legacy-session-alias';
 import { notifyTmuxSessionCreated } from './session-created-signal';
+import { dropDisplayRecord } from './session-display-record';
+import { classifyTmuxAnswer, TmuxUnansweredError, type TmuxAnswer } from './tmux-answer';
 import { validateSessionName } from '@/lib/cli-tools/validation';
 import { TMUX_HISTORY_LIMIT, TUI_PANE_HEIGHT, TUI_PANE_WIDTH } from '@/config/tmux-pane-config';
 import { createLogger } from '@/lib/logger';
@@ -82,6 +84,20 @@ export interface TmuxSession {
    * apart from a same-named session another CommandMate server created.
    */
   path: string;
+  /**
+   * `#{session_id}`: `$` and digits. With {@link serverPid} it tells the session
+   * from one that had the same name before (Issue #5027). Both are absent when
+   * the list did not say.
+   */
+  sessionId?: string;
+  /** `#{pid}` of the tmux server; IDs start again with a new server. */
+  serverPid?: number;
+  /**
+   * `#{pane_height}` of the active pane: the rows a capture has besides the
+   * history (Issue #5027). Not the height of the window, which a split pane has
+   * only a part of. Absent when the list did not say.
+   */
+  paneHeight?: number;
 }
 
 /**
@@ -231,11 +247,41 @@ export interface CapturePaneOptions {
   endLine?: number;    // -E オプション（デフォルト: -）
 }
 
+/** What a read got back. `stdout` is `''` unless the command was `answered`. */
+interface TmuxReading {
+  answer: TmuxAnswer;
+  stdout: string;
+  /** What the command failed with; absent when it exited 0. */
+  error?: unknown;
+}
+
+/**
+ * Run a command that only asks tmux something, and say whether it was answered
+ * (Issue #5027). The promise is kept before it is awaited because `child` hangs
+ * on the promise, not on the result, and `child.killed` is the only trace of a
+ * timeout that exited 0.
+ */
+async function askTmux(args: string[], options: { maxBuffer?: number } = {}): Promise<TmuxReading> {
+  try {
+    const running = execFileAsync('tmux', args, { timeout: DEFAULT_TIMEOUT, ...options });
+    const result = (await running) as { stdout: string } | undefined;
+    // Both optional: a test's stand-in for `execFile` may leave out `child`, or the result.
+    const child = running.child as { killed?: boolean } | undefined;
+    const answer = classifyTmuxAnswer({ ok: true, killed: child?.killed === true });
+    // Output that broke off half way reads as a different, shorter answer.
+    return { answer, stdout: answer === 'answered' ? (result?.stdout ?? '') : '' };
+  } catch (error: unknown) {
+    return { answer: classifyTmuxAnswer({ ok: false, error }), stdout: '', error };
+  }
+}
+
 /**
  * Check if a tmux session exists
  *
  * @param sessionName - Name of the tmux session
- * @returns True if session exists, false otherwise
+ * @returns True if session exists, false otherwise. "Otherwise" includes a tmux
+ *   that failed to answer, and a timeout can read as true; a caller that has to
+ *   tell those apart uses {@link probeSession} or {@link readSessionIdentity}
  *
  * @example
  * ```typescript
@@ -246,16 +292,12 @@ export interface CapturePaneOptions {
  * ```
  */
 export async function hasSession(sessionName: string): Promise<boolean> {
-  try {
-    await execFileAsync('tmux', ['has-session', '-t', exactTarget(sessionName)], { timeout: DEFAULT_TIMEOUT });
-    return true;
-  } catch {
-    // tmux has-session returns non-zero exit code if session doesn't exist
-    // Issue #2866: an adopted legacy session that is gone no longer serves its
-    // new-format name, so the next start uses the new-format name.
-    dropLegacyAliasByLegacyName(sessionName);
-    return false;
-  }
+  const { answer, error } = await askTmux(['has-session', '-t', exactTarget(sessionName)]);
+  // Issue #2866: an adopted legacy session that is gone no longer serves its
+  // new-format name, so the next start uses the new-format name. Only when tmux
+  // said it is gone (Issue #5027): one that is still there would be lost.
+  if (answer === 'absent') dropLegacyAliasByLegacyName(sessionName);
+  return error === undefined;
 }
 
 /** What `tmux has-session` could say about a session (Issue #3329). */
@@ -270,25 +312,77 @@ export type SessionPresence = 'present' | 'absent' | 'unknown';
  *
  * `has-session` exits 1 for a missing session, and also when no tmux server is
  * running (measured on tmux 3.5a: `error connecting to ...`, exit 1) — no
- * server means no session, so both are `absent`. A timeout (the child killed),
- * a spawn failure (`ENOENT`: code is a string) or any other exit is `unknown`.
+ * server means no session, so both are `absent`. The exit code alone does not
+ * say so: a refused connection exits 1 too, and a timeout can exit 0, so the
+ * answer is read by {@link classifyTmuxAnswer} (Issue #5027). Everything that is
+ * neither "there" nor "absent" is `unknown`.
  *
  * @param sessionName - Name of the tmux session
  * @returns `present`, `absent`, or `unknown` when tmux gave no answer
  */
 export async function probeSession(sessionName: string): Promise<SessionPresence> {
-  try {
-    await execFileAsync('tmux', ['has-session', '-t', exactTarget(sessionName)], { timeout: DEFAULT_TIMEOUT });
-    return 'present';
-  } catch (error: unknown) {
-    const { code, killed } = (error ?? {}) as { code?: unknown; killed?: boolean };
-    if (code === 1 && !killed) {
-      // Same side effect as hasSession's false (Issue #2866).
-      dropLegacyAliasByLegacyName(sessionName);
-      return 'absent';
+  const { answer } = await askTmux(['has-session', '-t', exactTarget(sessionName)]);
+  if (answer === 'answered') return 'present';
+  if (answer !== 'absent') return 'unknown';
+  // Same side effect as in hasSession (Issue #2866).
+  dropLegacyAliasByLegacyName(sessionName);
+  return 'absent';
+}
+
+/** What tmux said about which session a name stands for (Issue #5027). */
+export type SessionIdentity =
+  | {
+      readonly state: 'present';
+      /** `#{session_id}`: `$` and digits. */
+      readonly sessionId: string;
+      /** `#{pid}` of the tmux server. */
+      readonly serverPid: number;
+      /** `#{session_path}`, or null when tmux reports none. */
+      readonly path: string | null;
     }
-    return 'unknown';
+  | { readonly state: 'absent' }
+  /** No answer, or one that cannot be read. The session may well be there. */
+  | { readonly state: 'unreadable' };
+
+/**
+ * Ask in one command whether a session exists and which directory it was created
+ * in (Issue #5027). Two commands (`has-session`, then the path) can get one
+ * answer and one timeout, and a timeout that exits 0 reads as "there, no path".
+ *
+ * For an unknown target `display-message -p` does not fail: it exits 0 with the
+ * session's columns empty (measured on tmux 3.5a). The server's pid is asked for
+ * so that this answer can be told from no output at all.
+ *
+ * Separated by `:`, not by a tab: where the locale is not UTF-8, tmux prints `_`
+ * for every tab (measured on tmux 3.5a). An ID and a pid never hold a `:`.
+ */
+export async function readSessionIdentity(sessionName: string): Promise<SessionIdentity> {
+  const { answer, stdout } = await askTmux([
+    'display-message',
+    '-p',
+    '-t',
+    exactTarget(sessionName),
+    '#{session_id}:#{pid}:#{session_path}',
+  ]);
+  // No tmux means no session, but nothing said that this one is gone, so its
+  // legacy alias stays.
+  if (answer === 'not-installed') return { state: 'absent' };
+  if (answer === 'unanswered') return { state: 'unreadable' };
+
+  if (answer === 'answered') {
+    // Not trimmed: the path is the last column and may hold `:` and end in a space.
+    const [sessionId, pid, ...rest] = stdout.replace(/\n$/, '').split(':');
+    if (rest.length === 0 || !/^\d+$/.test(pid)) return { state: 'unreadable' };
+    const path = rest.join(':');
+    if (/^\$\d+$/.test(sessionId)) {
+      return { state: 'present', sessionId, serverPid: Number(pid), path: path === '' ? null : path };
+    }
+    if (sessionId !== '' || path !== '') return { state: 'unreadable' };
   }
+
+  // Same side effect as in hasSession (Issue #2866).
+  dropLegacyAliasByLegacyName(sessionName);
+  return { state: 'absent' };
 }
 
 /**
@@ -400,9 +494,52 @@ export async function readPaneForeground(sessionName: string): Promise<PaneForeg
 }
 
 /**
+ * What {@link listSessions} asks for. `:` and not a tab, for the reason
+ * {@link readSessionIdentity} gives. Only the path may hold a `:` (tmux allows
+ * none in a session name), so it is the last column (Issue #2865, #5027).
+ */
+const SESSION_LIST_FORMAT =
+  '#{session_id}:#{pid}:#{session_windows}:#{session_attached}:#{pane_height}:#{session_name}:#{session_path}';
+
+/**
+ * A line of {@link SESSION_LIST_FORMAT}. No session name begins like one. The
+ * height may be empty, or not there at all; a session may be named by a number,
+ * so digits are the height only when another column follows the next one.
+ */
+const SESSION_LIST_LINE = /^(\$\d+):(\d+):(\d+):(\d+):(?:(\d*):(?=[^:]*:))?([^:]*):?([\s\S]*)$/;
+
+function parseSessionLine(line: string): TmuxSession {
+  const match = SESSION_LIST_LINE.exec(line);
+  if (match !== null) {
+    const [, sessionId, pid, windows, attached, height, name, path] = match;
+    return {
+      name,
+      windows: parseInt(windows, 10) || 0,
+      attached: attached === '1',
+      path,
+      sessionId,
+      serverPid: Number(pid),
+      ...(height ? { paneHeight: Number(height) } : {}),
+    };
+  }
+  // Four tab-separated columns with the path last: what stands in for tmux may
+  // answer in these whatever it is asked for.
+  const [name, windows, attached, ...rest] = line.split('\t');
+  return {
+    name,
+    windows: parseInt(windows, 10) || 0,
+    attached: attached === '1',
+    path: rest.join('\t'),
+  };
+}
+
+/**
  * List all tmux sessions
  *
- * @returns Array of tmux session information
+ * @returns Array of tmux session information; empty when there is no session, no
+ *   server or no tmux
+ * @throws {TmuxUnansweredError} When tmux gave no answer (Issue #5027). An empty
+ *   array would say that every session has ended
  *
  * @example
  * ```typescript
@@ -411,36 +548,17 @@ export async function readPaneForeground(sessionName: string): Promise<PaneForeg
  * ```
  */
 export async function listSessions(): Promise<TmuxSession[]> {
-  try {
-    // Issue #2865: `#{session_path}` is the LAST column and tab-separated, so a
-    // path containing `|` or spaces survives intact (everything after the third
-    // tab is the path).
-    const { stdout } = await execFileAsync(
-      'tmux',
-      ['list-sessions', '-F', '#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_path}'],
-      { timeout: DEFAULT_TIMEOUT }
-    );
+  const { answer, stdout } = await askTmux(['list-sessions', '-F', SESSION_LIST_FORMAT]);
+  if (answer === 'unanswered') throw new TmuxUnansweredError('list-sessions');
 
-    if (!stdout || stdout.trim() === '') {
-      return [];
-    }
-
-    return stdout
-      .split('\n')
-      .filter(line => line.trim() !== '')
-      .map(line => {
-        const [name, windows, attached, ...rest] = line.split('\t');
-        return {
-          name,
-          windows: parseInt(windows, 10) || 0,
-          attached: attached === '1',
-          path: rest.join('\t'),
-        };
-      });
-  } catch {
-    // No sessions exist or tmux not running
+  if (!stdout || stdout.trim() === '') {
     return [];
   }
+
+  return stdout
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .map(parseSessionLine);
 }
 
 /**
@@ -545,6 +663,8 @@ export async function createSession(
   // `new-session`, then finished, so a refusal never leaves a placeholder-only
   // session behind (a later send would type its launch line into `sleep`).
   let batch: FenceBatch | undefined;
+  // Issue #5027: see killSession.
+  dropDisplayRecord(sessionName);
   try {
     // Create session with explicit window size to avoid 80x24 default
     // This is critical for TUI tools (Copilot, OpenCode) that use alternate screen
@@ -649,6 +769,7 @@ export async function createSession(
     const errorMessage = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to create tmux session: ${errorMessage}`);
   } finally {
+    dropDisplayRecord(sessionName);
     fenceBatchEnd(batch);
   }
   // Issue #3796: an Auto-Yes poller waiting for this session ticks now rather
@@ -975,7 +1096,9 @@ export async function capturePane(
  *
  * @param sessionName - Target session name
  * @param linesOrOptions - Number of lines or options object
- * @returns Captured output as string
+ * @returns Captured output as string; `''` when the capture was cut off by the
+ *   timeout, whose partial text could end in what looks like a shell prompt
+ *   (Issue #5027). A pane that was read is never `''`: tmux prints its blank rows
  *
  * @example
  * ```typescript
@@ -1011,20 +1134,15 @@ export async function capturePane(
     endLine = '-';
   }
 
-  try {
-    const { stdout } = await execFileAsync(
-      'tmux',
-      ['capture-pane', '-t', exactTarget(sessionName), '-p', '-e', '-S', String(startLine), '-E', String(endLine)],
-      {
-        timeout: DEFAULT_TIMEOUT,
-        maxBuffer: 10 * 1024 * 1024  // 10MB buffer for large Claude outputs
-      }
-    );
-    return stdout;
-  } catch (error: unknown) {
+  const { stdout, error } = await askTmux(
+    ['capture-pane', '-t', exactTarget(sessionName), '-p', '-e', '-S', String(startLine), '-E', String(endLine)],
+    { maxBuffer: 10 * 1024 * 1024 }  // 10MB buffer for large Claude outputs
+  );
+  if (error !== undefined) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to capture pane: ${errorMessage}`);
   }
+  return stdout;
 }
 
 /**
@@ -1043,6 +1161,10 @@ export async function capturePane(
  */
 export async function killSession(sessionName: string): Promise<boolean> {
   fenceGate('kill');
+  // Issue #5027: the status last confirmed must not be shown again, however this
+  // ends. Dropped here for the reads that have begun, and once more at the end
+  // for those that begin, and see the session still there, while it is under way.
+  dropDisplayRecord(sessionName);
   try {
     await execFileAsync('tmux', ['kill-session', '-t', exactTarget(sessionName)], {
       timeout: DEFAULT_TIMEOUT,
@@ -1061,6 +1183,8 @@ export async function killSession(sessionName: string): Promise<boolean> {
     }
     // Re-throw unexpected errors
     throw new Error(`Failed to kill tmux session: ${errorMessage}`);
+  } finally {
+    dropDisplayRecord(sessionName);
   }
 }
 
@@ -1101,6 +1225,9 @@ export async function renameSession(oldName: string, newName: string): Promise<b
 
   if (oldName === newName) return false;
 
+  // Issue #5027: see killSession. Neither name stands for what it did before.
+  dropDisplayRecord(oldName);
+  dropDisplayRecord(newName);
   try {
     await execFileAsync('tmux', ['rename-session', '-t', exactTarget(oldName), newName], {
       timeout: DEFAULT_TIMEOUT,
@@ -1114,6 +1241,9 @@ export async function renameSession(oldName: string, newName: string): Promise<b
       return false;
     }
     throw new Error(`Failed to rename tmux session: ${errorMessage}`);
+  } finally {
+    dropDisplayRecord(oldName);
+    dropDisplayRecord(newName);
   }
 
   // Capture output is cached per session NAME (TTL 5s). Both keys are now lies:

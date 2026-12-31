@@ -57,6 +57,11 @@ export interface Base {
   /** The working row is the last thing above the box: a reply never sits under it. */
   minDistance?: number;
   /**
+   * Distances at which a quote inserted above the box sits below this capture's
+   * interrupted row (so the E3 reading turns to running). Read off the capture.
+   */
+  belowInterruptedDistances?: readonly number[];
+  /**
    * The target of a question under the box: drawn two columns in like `FORMS`,
    * the same with a quotation three rows above the box, and drawn at column 0.
    * It ends at the box's own `❯` / `›` / `>` where there is one (a `>` may be a
@@ -114,6 +119,7 @@ export const BASES: readonly Base[] = [
   { tool: 'codex', state: 'working', name: 'codex 0.157 working (no rules)', file: F('codex-dialogs-0157/running.txt'), boxRows: 4, boxTop: /^›/, inputRow: 0, minDistance: 5,
     asks: { alone: ['GPT-6-Sol low'], underQuote: ['GPT-6-Sol low'], flushLeft: ['GPT-6-Sol low'] } },
   { tool: 'codex', state: 'idle', name: 'codex 0.179 idle, four rows below', file: F('codex-composer-footer-4839/27-w24-idle-after-interrupt.ansi'), boxRows: 7, boxTop: RULE, inputRow: 1,
+    belowInterruptedDistances: [1, 5],
     asks: { alone: ['GPT-6.3-Astra high'], underQuote: ['GPT-6.3-Astra high'], flushLeft: ['GPT-6.3-Astra high'] } },
   { tool: 'codex', state: 'working', name: 'codex 0.179 working, queue above', file: F('codex-composer-footer-4839/22-w40-working-queue3.ansi'), boxRows: 6, boxTop: RULE, inputRow: 1,
     asks: { alone: ['GPT-6.3-Astra high'], underQuote: ['GPT-6.3-Astra high'], flushLeft: ['GPT-6.3-Astra high'] } },

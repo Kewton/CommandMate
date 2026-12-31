@@ -383,6 +383,11 @@ CMATE.mdの内容はCommandMateが自動的にバリデーションします。
 - **CMATE.mdの配置場所**: worktreeのルートディレクトリに配置されているか確認してください
 - **CommandMateの起動状態**: サーバーが起動中であることを確認してください
 
+### CMATE.mdが読めないとき
+
+- 権限の誤りなどで読めない間は、最後に読めたスケジュールが動き続けます（サーバーのログに毎分 `schedule:sync-failed` が出ます）
+- 止めるには、読めるように戻してから Enabled を `false` にするか、CMATE.md を削除してください
+
 ### Permissionの確認メッセージが表示される
 
 - Permission列を明示的に設定してください

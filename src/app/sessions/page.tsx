@@ -87,6 +87,7 @@ import {
 import { buildSessionRowHref, compareByTimestamp } from '@/lib/sidebar-utils';
 import { formatRelativeTimeShort } from '@/lib/date-utils';
 import { STAGGER_ENTER_CLASS, staggerDelay } from '@/lib/utils/stagger';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { sanitizePreview } from '@/config/message-preview-config';
 import type { SortKey, SortDirection } from '@/lib/sidebar-utils';
 import type { Worktree } from '@/types/models';
@@ -148,16 +149,23 @@ function CliDot({
   status,
   label,
   unclassified,
+  heldSince,
 }: {
   status: BranchStatus;
   label: string;
   /** `status` is a `ready` nothing actually read (`isUnclassifiedCliStatus`). */
   unclassified?: boolean;
+  /** Issue #5027: when `status` was last confirmed (epoch ms), while tmux does not answer. */
+  heldSince?: number;
 }) {
   const tCommon = useTranslations('common');
   // `resolveUnclassifiedDot` re-checks `ready`, so no working dot is redrawn.
   const showUnclassified = resolveUnclassifiedDot(status, unclassified);
-  const title = `${label}: ${tCommon(showUnclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${status}`)}`;
+  const statusTitle = `${label}: ${tCommon(showUnclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : `status.${status}`)}`;
+  const title =
+    heldSince === undefined
+      ? statusTitle
+      : `${statusTitle} (${tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) })}) · ${tCommon('heldStatus.long')}`;
   return (
     <StatusDot
       status={status}
@@ -722,6 +730,7 @@ export default function SessionsPage() {
                           label: instance ? getInstanceLabel(instance) : id,
                           status: deriveCliStatus(entry),
                           unclassified: isUnclassifiedCliStatus(entry),
+                          heldSince: entry?.heldSince,
                         };
                       })
                     : agents.map((agent) => {
@@ -731,6 +740,7 @@ export default function SessionsPage() {
                           label: getCliToolDisplayName(agent),
                           status: deriveCliStatus(entry),
                           unclassified: isUnclassifiedCliStatus(entry),
+                          heldSince: entry?.heldSince,
                         };
                       });
                   const workingAgents = agentStatuses.filter(
@@ -782,17 +792,41 @@ export default function SessionsPage() {
                         </div>
 
                         {/* [Issue #1078] Working agents as labelled chips; idle group collapsed */}
-                        <div className="flex items-center gap-2 ml-4 flex-shrink-0" data-testid={`session-agents-${wt.id}`}>
-                          {workingAgents.map(({ agent, label, status, unclassified }) => (
-                            <div key={agent} className="flex items-center gap-1" data-testid={`session-agent-${agent}`}>
+                        {/* Issue #5027: with confirmation times the chips wrap
+                            instead of squeezing the names out on a phone. */}
+                        <div
+                          className={`flex items-center gap-2 ml-4 ${
+                            workingAgents.some((a) => a.heldSince !== undefined)
+                              ? 'min-w-0 max-w-[60%] flex-wrap justify-end'
+                              : 'flex-shrink-0'
+                          }`}
+                          data-testid={`session-agents-${wt.id}`}
+                        >
+                          {workingAgents.map(({ agent, label, status, unclassified, heldSince }) => (
+                            <div
+                              key={agent}
+                              className={`flex items-center gap-1${heldSince === undefined ? '' : ' min-w-0 max-w-full'}`}
+                              data-testid={`session-agent-${agent}`}
+                            >
                               <CliDot
                                 status={status}
                                 label={label}
                                 unclassified={unclassified}
+                                heldSince={heldSince}
                               />
-                              <span className="text-xs text-muted-foreground">
+                              <span
+                                className={`text-xs text-muted-foreground${heldSince === undefined ? '' : ' min-w-0 truncate'}`}
+                              >
                                 {label}
                               </span>
+                              {heldSince !== undefined && (
+                                <span
+                                  aria-hidden="true"
+                                  className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
+                                >
+                                  {tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) })}
+                                </span>
+                              )}
                             </div>
                           ))}
                           {idleCount > 0 && (

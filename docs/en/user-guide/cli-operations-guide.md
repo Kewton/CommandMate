@@ -136,20 +136,21 @@ commandmate-main       main                  idle     -                         
 ### REASON Column (Issue #1926)
 
 The **evidence** behind the STATUS beside it. The same `ready` can mean "the agent came back to its
-composer" (`input_prompt`) or "the frame could not be read and the output stopped" (`no_recent_output`,
-which is shown with `running`) — two different things the table could not tell apart before.
+composer" (`input_prompt`) or "the frame could not be classified and the output stopped"
+(`no_recent_output (no evidence)`) — two different things that STATUS alone cannot tell apart.
 
 | Value | Meaning |
 |---|---|
 | `input_prompt` | A composer (input prompt) was detected |
 | `thinking_indicator` | A thinking indicator was detected |
 | `prompt_detected` | A confirmation prompt was parsed |
-| `<reason> (no evidence)` | **No positive evidence** (`statusEvidence: 'none'`). The STATUS beside it is a fallback rather than a reading. This covers a frame the detection layer could not classify (`running` with reason `no_recent_output` / `unknown_frame` / `default`) and also a classified frame with no positive proof (for example an idle composer no tool-specific rule vouches for, `input_prompt`) |
-| `-` | The server gives no reason: it predates #1926, the session is not running, or the tool has two or more instances and the aggregate dropped the reason |
+| `<reason> (no evidence)` | **No positive evidence** (`statusEvidence: 'none'`). The STATUS beside it is a fallback rather than a reading. There are three cases. (1) The frame could not be classified (reason `no_recent_output` / `unknown_frame` / `default`; STATUS is normally `ready`, and `running` while codex's hooks say its turn is still open). (2) tmux did not answer, so the screen could not be read (reason and STATUS as in (1); Issue #5027). (3) The frame was classified, with no positive proof (for example an idle composer no tool-specific rule vouches for, `input_prompt`) |
+| `-` | The server gives no reason: it predates #1926, the session is not running, its screen could not be captured, or the tool has two or more instances and the aggregate dropped the reason |
 
-> A `(no evidence)` row does not mean "finished". Check the raw pane with
-> `commandmate capture <id> --pane`. When the same state holds for 60 seconds,
-> `commandmate wait` returns exit 10 (`type: 'unclassified'`).
+> A `(no evidence)` row does not prove "finished". Check the raw pane with
+> `commandmate capture <id> --pane`. `commandmate wait` returns exit 10 (`type: 'unclassified'`) when (1)
+> holds for 60 seconds, and exit 99 when (2) stays unreadable past 60 seconds. (3) is a classified frame, so it
+> leads to neither.
 
 `--json` passes **the server's row through verbatim**: the reason and the evidence live under
 `sessionStatusByCli.<tool>` and are not lifted to the top level, so the payload matches
@@ -162,9 +163,10 @@ commandmate ls --json \
 
 | Field | Meaning |
 |---|---|
-| `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including a frame that could not be read) |
+| `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including when the screen could not be read) |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | The scraper's reason code. Whether the pane is working (`isProcessing`) also folds in the agent's own hooks (`Stop` and the rest) by the rules `capture --json` applies, so right after a `Stop` it can read `isProcessing: false` while the working row is still on screen and this reason still says `thinking_indicator` (Issue #3377) |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | The last **positively confirmed** status and when. Held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
+| `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. The `ls` table has no mark for it (Issue #5027) |
 
 ### AUTO_YES Column (Issue #2575)
 
@@ -316,12 +318,34 @@ commandmate send "$WT" "Quick check" --agent codex --instance codex-3 --register
 |--------|-------------|---------|
 | `--instance <id>` | **Recommended way to name the target.** Instance id: `<agent>` or `<agent>-<n>` (e.g. `codex`, `claude-2`). Starts the session if it is not running | The agent's primary instance |
 | `--agent <id>` | Ad-hoc CLI tool for an instance the roster does not know (claude, codex, gemini, vibe-local, opencode, copilot, antigravity, command-code, opencode-v2) | The roster value / worktree default |
+| `--allow-extra-session` | Skip the refusal (exit 36) when starting a stopped session other than an open contract task's session ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)) | - |
 | `--register` | Register the `--instance` session into the roster | - |
 | `--model <model>` | Model to use (copilot / antigravity / claude / opencode-v2 only). **copilot** switches inside the session. **antigravity, claude and opencode-v2 take it as a launch flag**: it applies only when this send starts the session, and a running session answers 400 (stop the session and resend to switch). For claude the value is an alias (`sonnet` / `opus` / `opus[1m]`) or a full id (`claude-sonnet-5`). For opencode-v2 it is `<providerID>/<modelID>#<variant>` (e.g. `opencode-go/deepseek-v4.1-flash#max`; the variant is required — [see the note](#opencode-v2s---model)). The target must be named (`--instance` or `--agent`) | The tool's default |
 | `--auto-yes` | Enable auto-yes before sending. Applied after the message (a tool `--model` defers it for, or a grant already on with a role or pin), a failure is a warning and exit 0, because the message has gone out. Do not send it again: the warning's command enables it. A failure before the message is an error with nothing sent (Issue #4159) | - |
 | `--duration <d>` | Auto-yes duration (`1h`-`24h`, whole hours; e.g. `1h` / `3h` / `8h`). Out of range exits 2 with or without `--auto-yes` | 1h |
 | `--note "<text>"` | With `--reply-to`: what you wait for, kept in the sender's mem (your own session, `whoami`) as a `waiting` item (`close_when=relay:<id>`, `evidence=[relay:<id>]`; it closes when the relay ends). Only the note and the relay id are stored — not the other session, the time or the message. **The message is not changed.** Without `--reply-to` or a session identity: exit 2. When mem refuses it (mode not `on` 50, a check 2, the open limit 56, ...) **nothing is sent**: the contract's task is failed, the Auto-Yes grant this send armed and the relay are withdrawn, and send exits with mem's code. With `--auto-yes`, an Auto-Yes state that cannot be read first stops the send before arming (exit 99), and `--instance` is required (with `--agent` alone there is no instance to read the state for: exit 2, nothing done). A send known not to have gone in closes the item (Issue #4226) | - |
 | `--stop-pattern <p>` | Auto-yes stop condition (regex) | - |
+
+### Do not start a session other than a contract task session (Issue #4863)
+
+When a worktree has an open contract task (status `running` / `waiting_input` / `verifying` / `failed` / `not_started`) with an env-clean baseline, `send` / `ask` refuses before starting a stopped session whose name is not that task's session. The server answers 409 `EXTRA_SESSION_REFUSED` (`sendOutcome: not_sent`) without starting or typing anything, and the CLI exits 36 (`ask --json` prints `{ worktreeId, instanceId, cliToolId, sent: false, refusal }` on stdout). Sends with `--contract`, `ask --headless`, sends with `--allow-extra-session`, and sends in a worktree with no open tasks work as before.
+
+The first refusal line is `Error [EXTRA_SESSION_REFUSED]: <reason>`. The reason names the task id, status, start time, its session, the alternative target (`--agent <tool> --instance <id>`) and `--allow-extra-session`. To send to that task's session, resend with the `--agent <tool> --instance <id>` named in the reason. Pass `--allow-extra-session` only when you really need to start a different stopped session (it is ignored with `ask --headless`). Lines from stages that already completed (such as `Relay registered:`) appear before the refusal line. The relay is withdrawn and the `--note` item is closed. Auto-Yes is turned off only when this send is known to have turned it on; otherwise (for example a send with only `--auto-yes`) it stays on and stderr gives the command that turns it off.
+
+A session started with `--allow-extra-session` that did not exist when the baseline was taken counts as an added session in an open task's env-clean, so that task's verification may fail.
+
+Limits:
+
+- A task left `running` after its work ends keeps refusing sends; the way out is `--allow-extra-session`
+- A previous worker's session is also allowed while that task is open
+- A task whose name cannot be made (unknown tool) or whose baseline file is missing (does not use env-clean, or was deleted after 30 days) is not a reason to refuse
+- Before the start is registered, or for a claude pane that failed its health check, the session may be read as not running and refused; nothing is typed
+- A different session that existed when the baseline was taken is refused when restarted after it stopped (env-clean does not count it as an addition); the way out is `--allow-extra-session`
+- While a task is `pending` (until its contract body has been sent), starting is not refused; later verification may fail
+- If a task is created during the start after the decision, the send cannot be refused; later verification may fail
+- Sending to the session of an earlier open task or a `pending` task is allowed, but verification of the current task may fail (env-clean ignores only the session of the task it verifies)
+- Starting from the web UI, an older CLI without the mark, or a script calling the API directly is not refused
+- Scripts such as `/multi-stage-issue-review`, `/multi-stage-design-review` and `/cause-analysis` can exit 36 in a worktree with an open contract task (fixing the scripts is a separate Issue)
 
 ### Guard on sends to Antigravity (Issue #4437)
 
@@ -422,7 +446,7 @@ If, during one `send` or `ask`, the target changes (the worktree's row, the inst
 - `sendOutcome: not_sent` (stopped with no body input started and no dispatch with an unknown result outstanding: before any dispatch, or after the first POST was refused with a 4xx): **exit 34**. Read the roster again, then send it again
 - `sendOutcome: unknown` (stopped after body input started, or while a dispatch with an unknown result was outstanding): exit 99 as before. It may have arrived: check with `commandmate capture <worktree-id> --pane` first. A bound relay is not withdrawn
 - Nothing is added to stdout. stderr gets one `Error: <the server's sentence>` line after the existing resend note
-- `lastSend.reason` is `target-changed`, and a timer's failure reason starts with `[target_changed]`. A stop during the launch sends no start-failure notice
+- `lastSend.reason` is `target-changed`, and a timer's failure reason starts with `[target_changed]` (when it is not known whether the message arrived, `[delivery_unknown]` comes before it). A stop during the launch sends no start-failure notice
 - A lost relay reservation (500, no `code`), `PROMPT_WAITING`, `roster_changed` (exit 31) and `TOOL_POLICY_DENIED` (exit 33) answer as before
 
 ### Finding Worktree IDs
@@ -581,6 +605,24 @@ completion is `ready`/`input_prompt` (the agent is back at the composer), which 
 flag and therefore still exits 0 on the first poll. A session that disappeared entirely still exits 0
 as before.
 
+#### While the session's state cannot be read, `wait` keeps asking for up to 60 seconds (Issue #5027)
+
+When tmux does not answer in time, the server cannot tell whether the session is running. It does not say "not running" then:
+it answers 503 with the `code` `session_state_unreadable`. The session was not stopped. `wait` keeps waiting on this 503 only.
+
+- It asks again every 5 seconds for up to **60 seconds** from the first 503. It prints one line on stderr,
+  `Note: the state of the session on <id> cannot be read right now ...`, and nothing on stdout. Meanwhile it reports no completion and
+  starts no `--verify` run
+- One read that works puts it back to its usual judgement. If the state becomes unreadable again later, the 60 seconds start over
+  (with another line)
+- Past 60 seconds it exits **99**. Look with `capture` or at the screen, then `wait` again
+- A `--timeout` / `--stall-timeout` that comes first wins (exit **124**)
+- The 60 seconds are fixed; there is no flag. A 503 with another `code`, and any other error, still ends the wait at once
+- `ask` waits for its reply the same way (it uses the same wait). When the send of the `ask` itself is refused with a 503, it exits 99
+  without waiting
+- When `ask`'s **wait for the reply** runs past the 60 seconds and exits 99, **the request was delivered**. Do not ask again (it would
+  arrive twice); follow it with `wait` or `capture`
+
 #### A turn that stops with background work left is held (Issues #2614 / #3430 / #3451)
 
 An agent can close its turn while background work is still running (a `schedule` timer, a command
@@ -593,7 +635,16 @@ finished, `wait` does not report completion then: it **holds that `stop` for up 
 
 - While held, stderr shows `ended its turn with background work still running` and the wait continues
   (the final output carries `heldForSelfResume=<seconds>`)
-- The hold ends when the agent resumes, opens a new turn and the next `stop` arrives; that `stop` completes the wait
+- A permission prompt in between does not end the hold (Issue #4879). The hold ends when the agent resumes and
+  opens a new turn (the `stop` of that turn completes the wait), when the next `stop` arrives, when the session or
+  the agent's process ends, or at the 30-minute limit below
+- In these two cases `wait` can still report completion while the background work is running:
+  - A `wait` started after the permission prompt came up, one started again after an exit 10 or 124 included. It may not
+    know of the background work. When a `wait` started again could not know, both exit 10 and exit 124 print one line on
+    stderr, `Note: ... background work was still running ...` (not once 30 minutes have passed since the `stop`; the JSON
+    on stdout does not change). To avoid this, wait with `--on-prompt human` from the start and answer the prompt from
+    another terminal or screen. A `--timeout` that is too short still leads to the same thing
+  - After you answer a question from the agent (`AskUserQuestion`). The answer opens a new turn, which ends the hold
 - The 30 minutes are counted from the `stop` (from this `wait`'s first sight of it only when clock skew makes the `stop` look like it is in the future).
   If the agent has not resumed by then, `wait` prints `Note: ... completing on that stop` and completes on that `stop`
 - Applies to **Antigravity** (Issue #2614) and **Claude** (Issue #3430: an unfinished `run_in_background`
@@ -836,7 +887,8 @@ before). Why it is stopped is now readable, as what the **last delivery attempt*
 - **The field**: every relay in `GET /api/relays` (`owed`, `awaiting`, `open`, `held`) and `GET /api/relays/:id`
   carries `lastDeliveryBlock` (`{ reason, kind, payloadId, observedAt }`). `reason` is `prompt_waiting` (A's
   confirmation dialog), `generating` (A is mid-turn), `session_stopped` (A's session is not running) or
-  `foreign_session` (a session of that name belongs to another server). It is not a current state but what the
+  `foreign_session` (a session of that name belongs to another server; the value is the same when tmux does not
+  answer and which server it belongs to cannot be confirmed, Issue #5027). It is not a current state but what the
   attempt at `observedAt` saw. Once the dialog is closed, the next delivery pass (about every 15 s) delivers
   and it goes away; the screens follow with their 20-second re-read
 - **The payload it is for**: only an observation of the current payload (`kind`, `payloadId`) is shown. It is
@@ -993,6 +1045,7 @@ commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --he
 | `--async` | Do not wait: register a relay, print its ID and exit 0. The reply is delivered into `--reply-to`'s composer when the other turn ends |
 | `--reply-to <target>` | Where an `--async` reply goes: `<worktree-id>[@<instance-id\|alias>]`, or `self` (the session running the command; the default) |
 | `--allow-relay-chain` | Permit a relay opened while answering a relayed message (refused by default; chains stop at 3 hops). The next request after the reply to a relay you opened is not counted as a chain. But once the requesting session has received 10 replies to its own relays within the last 30 minutes, its next relay is refused with `RELAY_HOPS_EXCEEDED` (neither this flag nor a line typed by a person lifts it; it opens again once fewer than 10 replies remain within the last 30 minutes — later than 30 minutes after the oldest one if more than 10 are in the window. If it is urgent, ask with `send` without `--reply-to`) |
+| `--allow-extra-session` | Skip the refusal (exit 36) when sending to a stopped session other than an open contract task's session. Ignored with `--headless` ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)) |
 | `--token <token>` | Auth token |
 | `--headless` | antigravity only. Nothing is typed into a session: the CLI starts `agy -p` once in the worktree's directory (see "Headless ask" below) |
 | `--mode <mode>` | With `--headless` only. agy's `--mode` (`plan` / `accept-edits`; `auto` is not usable on this account: exit 2) |
@@ -1103,7 +1156,7 @@ The chat History does not show the id line.
 
 ### Exit codes
 
-`wait`'s exit codes, plus 11, 32, 33, 34 and 35 that `ask` adds.
+`wait`'s exit codes, plus 11, 32, 33, 34, 35 and 36 that `ask` adds.
 
 | Code | Meaning | Next action |
 |:----:|---------|-------------|
@@ -1117,6 +1170,7 @@ The chat History does not show the id line.
 | 33 | **TOOL POLICY DENIED**: the guard refused a send or an `--async` relay to antigravity; nothing was typed ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). `--json` has `sent: false` and `refusal`. A `--headless` 33 is not about the declaration (the headless exit codes above) | Do not resend; ask a person whether a declaration is needed (a `--headless` 33 is not lifted by a declaration: ask from a terminal or an AI session). `auto-yes --enable` refusals are also 33 |
 | 34 | **SEND TARGET CHANGED**: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (`sendOutcome: not_sent`; [When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) | Read the roster again, then ask again. `sendOutcome: unknown` is 99 (check the pane first) |
 | 35 | **HEADLESS BUSY** (`--headless` only). See the headless exit codes in [Headless ask](#headless-ask---headless-issue-4698) above | Follow the headless exit codes above |
+| 36 | **EXTRA_SESSION_REFUSED**: refused because the destination is a stopped session other than an open contract task's session (409 `EXTRA_SESSION_REFUSED`, `sendOutcome: not_sent`). Nothing was started or typed ([Do not start a session other than a contract task session](#do-not-start-a-session-other-than-a-contract-task-session-issue-4863)). `ask --json` carries `sent: false` and `refusal` | Send again to that task's session with the `--agent <tool> --instance <id>` in the reason, or pass `--allow-extra-session` (`--headless` is not covered). A 409 without `sendOutcome: not_sent` is 99 |
 | 99 | Unexpected error | — |
 | 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so). With `--headless`, see the headless exit codes above (stderr tells before start from while running) | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** (`--headless` shows nothing in `capture`: follow the headless exit codes above) |
 
@@ -1237,7 +1291,7 @@ To answer a screen only while it is still the one observed, pass its kind and to
 
 **When opencode's HTTP delivery cannot say whether it arrived (Issue #4535).** When the post to the opencode server (`prompt_async`) gets no answer, a 5xx, a 3xx or a 2xx other than 204 and the shell's `200 text/html`, or the read-back finds other text under the same id or never settles, the body may already be there, so CommandMate neither switches to keyboard input nor makes a second HTTP send (the path text sent when an image could not be attached). The send fails: `lastSend` is `indeterminate` (`reason` `dispatch-unknown`) and the send API answers 500 with `sendOutcome: "unknown"` (the CLI exits 99). Check with `commandmate capture <worktree-id> --pane` before resending. It switches to keyboard input only when opencode refused the post (a 4xx, or the web UI's shell `200 text/html`; any other HTML 2xx, such as a 201 or 202, counts as "cannot say") or all four read-backs (the waits between them add up to 350 ms, and each read is bounded at 5 s) answered "no message with that id" (404). A target that changed during the send is still 409 `SEND_TARGET_CHANGED`: the answer's `reason` is why the fence refused (`target-gone` and the like) and `lastSend.reason` is `target-changed`. `sendOutcome` is `"not_sent"` when no body input has started and no dispatch with an unknown result is outstanding (a refusal before any dispatch, or the first POST refused with a 4xx and the fence stopping the send before the body is typed), and `"unknown"` once body input has started or while a dispatch with an unknown result is outstanding (a POST that got no answer, for one).
 
-**Whatever `lastSend` says, CommandMate never resends.** The sender — you or the supervising agent — does. Resend a `not-sent` message yourself once the input prompt is back. **Do not resend an `indeterminate` one** before checking the pane with `commandmate capture <worktree-id> --pane` (is the body still in the composer, or was it already submitted?); resending blind can deliver it twice. A `send` that fails with `prompt not ready` and the like carries the same state in its error (`[send state: not-sent (prompt-not-ready): …]`). The send API's failure answer carries `sendOutcome` even when the send is not tied to a relay, whenever the failure was recorded as its `lastSend` (`not_sent` for `not-sent`, `unknown` otherwise; another server's session (409), a session still starting (503 `SESSION_STARTING`) and a failed start are `not_sent`; a refusal that records nothing carries one by the rule below since Issue #4535), and the CLI prints one stderr line saying either that it is safe to send again or to check with `commandmate capture <worktree-id> --pane` first (Issue #4011). **Refusals that record nothing, and a settle that failed (Issue #4535).** An answer the route gives before entering the send service (404 for a missing worktree, 400 for the body's reading and checks, 409 `ASK_ID_CONFLICT`, 400 `RELAY_BIND_INVALID` / 500 `RELAY_BIND_FAILED`, 400 `model_refused`, 400 `INVALID_PATH`, an unexpected 500 in the route, …; no attempt is recorded, so `lastSend` does not change) carries `sendOutcome: "not_sent"` from one rule, not one per refusal (status, `code` and message unchanged). 409 `RELAY_BIND_CONFLICT` (another attempt holds the bound relay) is `"unknown"` — that copy may have arrived, so the relay, the note and Auto-Yes are left alone until checked. The brief choice 409 carries `code: "brief_choice"` and `sendOutcome: "not_sent"` (`error` keeps its value). When the bound relay's ledger could not be written (the settle failed), `sendOutcome` stays the send's fact and the answer adds `relaySettled: false` (absent when it was written). The ledger says `failed` only for an attempt that can say nothing was typed; a relay whose attempt was recorded `indeterminate`, even before the body's input started, stays `unknown`. A `/api/*` request that fails authentication gets 401 `{ error: "Unauthorized", code: "AUTH_REQUIRED" }`, and one the IP restriction refuses gets 403 `{ error: "Forbidden", code: "IP_DENIED" }` (neither reached a route, so nothing was sent; screen paths outside `/api/*` are unchanged).
+**Whatever `lastSend` says, CommandMate never resends.** The sender — you or the supervising agent — does. Resend a `not-sent` message yourself once the input prompt is back. **Do not resend an `indeterminate` one** before checking the pane with `commandmate capture <worktree-id> --pane` (is the body still in the composer, or was it already submitted?); resending blind can deliver it twice. A `send` that fails with `prompt not ready` and the like carries the same state in its error (`[send state: not-sent (prompt-not-ready): …]`). The send API's failure answer carries `sendOutcome` even when the send is not tied to a relay, whenever the failure was recorded as its `lastSend` (`not_sent` for `not-sent`, `unknown` otherwise; another server's session (409), a session still starting (503 `SESSION_STARTING`) and a failed start are `not_sent`; a refusal that records nothing carries one by the rule below since Issue #4535), and the CLI prints one stderr line saying either that it is safe to send again or to check with `commandmate capture <worktree-id> --pane` first (Issue #4011). **Refusals that record nothing, and a settle that failed (Issue #4535).** An answer the route gives before entering the send service (404 for a missing worktree, 400 for the body's reading and checks, 409 `ASK_ID_CONFLICT`, 400 `RELAY_BIND_INVALID` / 500 `RELAY_BIND_FAILED`, 400 `model_refused`, 400 `INVALID_PATH`, an unexpected 500 in the route, …; no attempt is recorded, so `lastSend` does not change) carries `sendOutcome: "not_sent"` from one rule, not one per refusal (status, `code` and message unchanged). 409 `RELAY_BIND_CONFLICT` (another attempt holds the bound relay) is `"unknown"` — that copy may have arrived, so the relay, the note and Auto-Yes are left alone until checked. The brief choice 409 carries `code: "brief_choice"` and `sendOutcome: "not_sent"` (`error` keeps its value). When the bound relay's ledger could not be written (the settle failed), `sendOutcome` stays the send's fact and the answer adds `relaySettled: false` (absent when it was written). When that write failed for a send that was not sent (`not_sent`), it is tried again, together with that send's brief and ask records, when the next `send`, `ask` or send from the screen to the same destination (worktree and instance) comes in — not on a relay reply's delivery or a Timer's send, and not after a server restart. At most 8 per destination wait for this; past that the oldest are given up and end as they did before there was a retry (Issue #4961). The ledger says `failed` only for an attempt that can say nothing was typed; a relay whose attempt was recorded `indeterminate`, even before the body's input started, stays `unknown`. A `/api/*` request that fails authentication gets 401 `{ error: "Unauthorized", code: "AUTH_REQUIRED" }`, and one the IP restriction refuses gets 403 `{ error: "Forbidden", code: "IP_DENIED" }` (neither reached a route, so nothing was sent; screen paths outside `/api/*` are unchanged).
 
 **A missing record (`pollerRecord: null`) does not mean Auto-Yes can answer.** A poller that never reached the screen records nothing either (Issue #3746).
 `policy-permits` says only that the contract would not stop it; the poller's other gates (the tool-specific dialog reader, …) are not part of it.
@@ -1369,7 +1423,7 @@ the same appearance (`screen.token` of [`commandmate prompt`](#commandmate-promp
 | 33 | The guard refused an answer to antigravity (plain and strict alike; checked before strict mode's 40 and 41). **Nothing was typed**. Strict mode's `--json` has `sent: false` and `refusal` ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result (`auto-yes --enable` refusals also exit 33) |
 | 40 | Strict mode: the screen did not match or could not be checked. **Nothing was sent** (kind, token, folder or label mismatch, capture failure, an older server, …). Observe again with `commandmate prompt` |
 | 41 | Strict mode: keys were sent (or may have been) and the result is not confirmed. **Do not send again**; look at the pane. Even at 41, when `reason` is `operation_in_progress` / `operation_id_conflict` nothing was sent (`keysSent` is 0; `delivery` reads `indeterminate` but nothing was sent); fetch the result again under a different ID |
-| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) |
+| 99 | Prompt already dismissed (`prompt_no_longer_active`) / the answer was not sent (`answer_not_delivered`) or stopped part-way (`answer_input_lost`, see below) / the session's state could not be read (`session_state_unreadable`, Issue #5027; the answer was not sent) |
 
 #### An answer not delivered, and one stopped part-way (Issue #3975)
 
@@ -2256,6 +2310,33 @@ When `send` / `capture` / `respond` and the other commands get the same 409, the
 saying the session is another CommandMate server's and nothing was sent to it, read from it or stopped
 (the exit code is the one a 409 always had, 99).
 
+When tmux does not answer and the session's state is simply not known, the answer is a different one (Issue #5027): a 503 with
+the `code` `session_state_unreadable`. The session was not stopped. When a command that sends or answers is refused with this 503,
+nothing was sent (the wait for a reply in `ask` comes after its send, so there the request was delivered).
+
+- `capture` (without `--pane`), `prompt` and `instances` do not wait: they print `Server error: tmux did not answer, ...` and exit 99.
+  Run them again a little later. Only `wait`, and the wait for a reply in `ask`, keep asking for up to 60 seconds
+  ([While the session's state cannot be read](#while-the-sessions-state-cannot-be-read-wait-keeps-asking-for-up-to-60-seconds-issue-5027))
+- One session whose state cannot be read ends the whole `instances` listing with exit 99 (before, that session was listed as not running)
+- `send` is refused with this 503 when the screen of a running claude cannot be read. The message was not delivered
+  (`sendOutcome: not_sent`, exit 99)
+- `respond` exits 99 without waiting when the read it makes before answering gets this 503. The answer was not sent
+- `send --new-conversation` exits 99 without waiting too, when the read that checks the session is stopped gets this 503. Nothing was
+  sent (before, the session was taken for stopped and the send went ahead)
+- The strict `respond` (`--expect-screen`) ends with 40 or 41, not 99. When tmux does not answer before a key, it exits 40
+  (`capture_failed`; not one key was typed). When it still does not answer by the deadline after the Enter, it exits 41 (whether the
+  answer arrived is not known; look at the screen before typing it again). When it still does not answer by the deadline after an
+  arrow key, it exits 41 without typing the Enter (`highlight_not_reached`; the answer was not confirmed, and only the highlight may
+  have moved)
+- A terminal pane just opened in the browser stays on its connecting display until a read works (it does not say "not running")
+- When tmux does not answer the **ownership check** made before a send and the like, the refusal is not a 503 but the same 409 as
+  above (with the same `code`, `session_owned_by_other_server`). Its body then carries `unreadable: true`, and `send`,
+  `capture --pane`, a stop and the like do not say "another CommandMate server": they say that there was no answer from tmux and it
+  could not be confirmed which server the session belongs to (still exit 99). What the refused request asked for was
+  not done. Run the command again a little later. `attach` gives the same reason, and does what it does
+  above when ownership is not confirmed: the attach is made read-only, and `--live` and the switch from inside tmux are refused.
+  When either the CLI or the server is older than this version, the message is still "another CommandMate server"
+
 ### Finding the session name
 
 ```bash
@@ -2977,6 +3058,7 @@ Failures included, on stdout (the same sentence goes to stderr). A failure with 
 | 2 | Bad arguments, a body that cannot be stored, an unknown or ambiguous role or repository, an instance not on the roster, a tool outside the feature |
 | 31 | A conflict; nothing changed or sent: `name_conflict`, `name_changed` (another rename landed during `edit --name`), `version_conflict` (`--if-version`), `role_in_use` (`rm` without `--force`), `instance_exists`, `roster_changed` (also from `instances add` / `remove` / `alias` without a role, when the roster keeps changing and cannot be saved). The exception: `remove --kill` stops the session and then saves, so the session may have been stopped even though the roster did not change |
 | 32 | The body was not typed: the role condition does not hold (`ROLE_CONDITION_UNMET`), or the start was refused because of its role (`ROLE_LAUNCH_REFUSED`, `SESSION_LAUNCH_ROLE_MISMATCH`). `send` / `ask` |
+| 36 | The body was not typed: `send` / `ask` tried to start a stopped session other than an open contract task's session (`EXTRA_SESSION_REFUSED`, `sendOutcome: not_sent`). Send to that task's session with `--agent <tool> --instance <id>`, or pass `--allow-extra-session` |
 | 99 | Anything else |
 
 ---
@@ -3500,7 +3582,7 @@ Each of these prints a message and exits 0 without changing anything.
 | 0 | SUCCESS | Updated, skipped, cancelled, or `--check` (including a degraded readiness check) |
 | 2 | CONFIG_ERROR | No TTY and `--yes` was not passed |
 | 3 | START_FAILED | Update succeeded but the restarted server could not be verified (no rollback needed) |
-| 4 | STOP_FAILED | The server could not be stopped; aborted **without changing anything** |
+| 4 | STOP_FAILED | The server could not be stopped; aborted / a `remote` session is left open and it cannot go on; aborted before stopping the server. In both cases **the new version was not installed** (the session may already be closed) |
 | 5 | UPDATE_FAILED | Registry query, `npm install -g`, or version verification failed |
 | 99 | UNEXPECTED_ERROR | Unexpected error |
 
@@ -3509,8 +3591,15 @@ Each of these prints a message and exits 0 without changing anything.
 - **Startup options are not restored**: after the restart the server uses only the settings in `.env`. If you used `--auth`, `--auth-expire`, `--cert`, `--key`, `--allow-http`, `--allowed-ips`, `--trust-proxy`, `--port` or `--dev`, start it again manually (`--auth` generates a new token on every start).
 - **Worktree servers (`--issue`) are out of scope**: they are neither stopped nor restarted. `npm install -g` replaces the package directory (`dist/`, `.next/`), so a running worktree server may crash. Run `commandmate stop --issue <number>` **before** updating and `commandmate start --issue <number>` afterwards. The command warns when it detects running worktree servers.
 - **If the main server was not running**: it is updated but not started.
+- **If a `remote` session is left open (Issue #5021)**: if the restarted server would have no authentication and the session points at the same port, the session is closed before the server is stopped.
+  - If it cannot go on, it does not stop the server, installs nothing and exits 4. With `Update aborted (nothing was changed).` the session was not touched either. With `Update aborted (the server was not stopped and nothing was installed).` it had already tried to close the session. For the reason line and what to do next, see [commandmate remote](#commandmate-remote).
+  - If the server cannot be stopped after the session was closed, it prints `Failed to stop the server. Update aborted (the remote session is already closed).` and exits 4.
+  - If the restart is refused after the new version was installed, it prints the reason after `Update failed:` and exits 99. The server is stopped and the new version is installed. Clean up the session, then start the server.
+  - If the update fails after the session was closed, the session does not come back.
+  - The first time you update from a version before this check was added, the CLI of that earlier version runs the update, so there is no check before the server is stopped. If you have ever used `commandmate remote`, even if the session has expired, do not use `commandmate update`; follow the steps in "Caveats" under [Upgrading](./cli-setup-guide.md#upgrading) in the CLI setup guide.
 - **With auth, IP restrictions, or a self-signed certificate**: the readiness check degrades to "the server responds" and exits 0 with a warning. Set `CM_AUTH_TOKEN` for the strict check.
 - **EACCES**: do not re-run with `sudo`. Fix the npm global directory permissions as described in the [CLI setup guide](./cli-setup-guide.md#permission-error-eacces).
+- **The first update from v0.65.0 or earlier to v0.66.0 or later**: a session left open is not checked for, and it may exit 3 with the same message both when the server ended with a reason and when the database migration is still running. For what to do before upgrading and how to tell them apart, see "Caveats" under [Upgrading](./cli-setup-guide.md#upgrading) in the CLI setup guide.
 - **Rollback**: on failure the command prints `npm install -g commandmate@<previous-version>`.
 
 ---
@@ -3536,6 +3625,80 @@ commandmate remote --auth remote-only           # authenticate the provider rout
 commandmate remote status --json                # machine-readable output
 ```
 
+Between starting the server and publishing it, `up` works like this:
+
+- **When it publishes**: it waits up to 5 minutes for the server to start listening. It publishes only once the server is listening, is alive, and has been verified to be the one it started
+- **When the server does not open**: if the server exits before listening, it prints the reason from the log and exits 3. If the server is still not listening after 5 minutes, it stops the server and exits 3. Nothing is published in either case
+- **Ctrl+C before publishing starts**: nothing is published, the server it started is stopped, and it exits 3. The cleanup takes up to about 16 seconds; pressing Ctrl+C again meanwhile does not interrupt it
+- **Ctrl+C after publishing starts**: if you press it after the outward door (the Cloudflare tunnel or the Tailscale Serve entry) has begun to open and before publishing is complete, `Cancelling: closing the remote session.` is printed. It tries to close the outward door first, then stops the server it started, and exits 3. The last line tells you what to do next
+  - If it says `The remote session was closed.`: it has confirmed that the door is closed. There is nothing to do
+  - If a line starts with `Could not confirm that the <provider> session is closed; it may still be reachable.`: it is not confirmed to be closed. If the line goes on with `Run "commandmate remote stop" before starting a server without authentication.`, close it with `commandmate remote stop` before you run `commandmate start` without authentication. If it goes on with `It is not recorded, so "commandmate remote stop" cannot close it.`, note the clue after `Check` on the same line and go to "What is not cleaned up" below. This line also appears when publishing failed rather than being cancelled. The reason it could not be closed may be shown in the lines before it
+  - SIGTERM and closing the terminal are cleaned up in the same way as Ctrl+C, both before and after publishing starts (if you closed the terminal you cannot see these lines, so check with step 1 of "What is not cleaned up")
+  - The outward door adds to the 16 seconds or so for the server. The wait for a tunnel is limited to about 10 seconds before the public URL is known, and to about 35 seconds after that (from the `URL:` line until the QR code is shown). With Tailscale, the limits of the individual commands can add up to more than a minute. Both figures are counted from the limits; they are not measured times
+  - Once the QR code (or the link, on a narrow terminal) is shown, publishing is complete. Ctrl+C after that does not close it; use `commandmate remote stop`
+- **When there is an earlier session**: if you run `commandmate remote` again while an earlier session is still recorded, it prints `Closing the earlier <provider> session before opening a new one.`, closes the earlier session, and then publishes a new one. If a server with authentication is still running (including one an earlier `remote` started), it stops with exit 2 before that and does not touch the earlier session. Run `commandmate stop` first
+  - If it says `Waiting for the <provider> session to close. This can take about half a minute.`: it is waiting for the earlier tunnel to end. Just wait. The wait is limited to about 35 seconds (this is the limit, not a measured time)
+  - If it says `The earlier <provider> session is no longer open.`: it goes on to publish the new session. With Cloudflare the earlier URL stops working and you get a new one. With Tailscale the URL keeps the same name, but a phone you paired earlier has to be paired again
+  - If a line starts with `Could not confirm that the earlier <provider> session is closed; it may still be reachable. Nothing new was published.`: the earlier session is not confirmed to be closed, so it published nothing and exited 3. If the line goes on with `Run "commandmate remote stop"`, try `commandmate remote stop`, and if that cannot close it go to "What is not cleaned up" below. If it goes on with `It is no longer recorded`, note the clue after `Check` on the same line and go to "What is not cleaned up"
+  - If a line starts with `Another "commandmate remote" recorded a session while the earlier one was being closed`: a session from another terminal was recorded, so it published nothing and exited 3. Check it with `commandmate remote status`
+  - If a line contains `its record could not be removed, so nothing new was published.`: the earlier session is no longer open, but its record could not be removed, so it exited 3. Delete the file named after `Delete` on the same line and run the command again
+  - If it also says `The CommandMate server that was running was stopped and has not been started again.`: the server that was running without authentication is still stopped. If you need it, start it again after you have confirmed that the earlier session is closed
+  - If publishing the new session fails after the earlier one was closed, the earlier one does not come back. Even when it could not close the earlier session, a QR code from that session that has not been used yet stops working
+  - Ctrl+C while the earlier session is being closed ends the command at once, without any cleanup. Until the session is confirmed to be closed its record is kept, so you can close it with `commandmate remote stop`
+- **When you start a server without authentication while a session is left open (Issue #5021)**: before it starts the server, `commandmate start` (with or without `--daemon`, and `commandmate` with no arguments) checks whether a session left open points at the same port. If one does, it closes the session and then starts the server. If the session cannot be confirmed as closed, it does not start the server and exits 3. An expired session and one that was still being opened are treated the same way. With `--auth` the server can start, but the session left open is not closed. The line that refuses starts with `Refusing to start without authentication:` (with `--daemon` or no arguments, `Failed to start daemon:` comes before it), and the rest of it tells you what to do next. When this line is shown, the server was not started
+  - If it says `The earlier <provider> session is no longer open.` and goes on to start: the session was closed before the server was started. There is nothing to do
+  - If it says `the earlier <provider> session on port <port> could not be confirmed closed; it may still be reachable.`: it is not confirmed to be closed. If it goes on with `It is no longer recorded`, note the clue after `Check` on the same line and go to "What is not cleaned up" below. Otherwise try `commandmate remote stop`, and if that cannot close it go to "What is not cleaned up"
+  - If it says `another "commandmate remote" recorded a session on port <port> while the earlier one was being closed.`: a session from another terminal was recorded. Check it with `commandmate remote status`
+  - If it says `the earlier <provider> session is no longer open, but its record could not be removed.`: the session is no longer open. Delete the file named after `Delete` on the next line and start again
+  - If it says `port <port> may still be published by <provider> (recorded in <path of the record>).`: the session was opened by a CLI installed in another way (the global one, or one in a checkout). It is not closed from here. The place is in the parentheses after `from the installation that opened it` on the next line. If it is `~/.commandmate`, run `commandmate remote stop` with the globally installed CLI; if it is anywhere else, use the CLI of that checkout: run `node bin/commandmate.js remote stop` in that directory (typing `commandmate` runs the globally installed CLI). If there is no `bin/commandmate.js` in that directory, stay in it and give the absolute path of the checkout's `bin/commandmate.js` (in any other directory the record may not be found, and the command can end normally with the session still open). If you have already removed that CLI, then only after you have confirmed with step 3 of "What is not cleaned up" below that no door is left open, delete the record file shown after `recorded in`
+  - If it says `port <port> may still be published by <provider>, and something is already listening on 127.0.0.1:<port>, so the session was not closed.`: something is running where the session leads, so the session was not touched. Stop the server on that port first, or start on another port
+  - If it says `the remote session record cannot be read (<path>).` or `a marker of a remote session record cannot be read (<path>).`: the record cannot be read, so it is not known whether a session is left open. See "If the record cannot be read because of its permissions" or "If the contents of the record are broken or of an unknown version" under "What is not cleaned up" below. The file to delete is the one in the parentheses
+  - If it says `the list of remote session records cannot be read (<path>).`: fix the permissions of the directory in the parentheses
+  - The server that `commandmate remote --auth remote-only` starts is checked in the same way, because the port you use on this machine has no authentication. When it refuses, only the `Refusing to start without authentication:` part is replaced, by `Refusing to start: port <port> would accept requests without authentication, and`. `Failed to start daemon:` still comes before it, as with `--daemon`. Nothing is published, and it exits 3. After cleaning up, run `commandmate remote` again as the screen says
+  - When the server is started without the CLI (`npm start`, PM2, systemd), the server checks for itself. It does not close the session. If a session left open points at the same port, or a record cannot be read, it ends with exit code 78 without opening its port. Read the lines as above. If the session was recorded by the CLI of the same installation, it also prints `If that keeps failing, see "remote" in the CLI operations guide.` Because this stays in the log, it does not print the clue for finding the door (the process number, or where Serve points). For the clue, look at the screen when `commandmate remote stop` could not close the session (see "What is not cleaned up" below). If the check itself fails, it prints `The startup stopped before opening the port: could not check for an open remote session:` and also ends with 78
+- **When you stop the server while a session is left open (Issue #5021)**: `commandmate stop` closes the session first and then stops the server. It goes on to stop the server even if the session cannot be confirmed as closed, and exits 4 in that case. It also closes a session left open when the server was not running. `commandmate stop --issue <number>` closes the session only when the session points at the port of that worktree server and the main server is not running on that port
+  - If it says `The server was stopped, but the <provider> session could not be confirmed closed; it may still be reachable.` (`The <provider> session could not be confirmed closed; it may still be reachable.` when no server was stopped): clean up the session before you start a server without authentication. If it goes on with `It is no longer recorded`, note the clue after `Check` on the same line and go to "What is not cleaned up" below. Otherwise try `commandmate remote stop`, and if that cannot close it go to "What is not cleaned up"
+  - If it says `Another "commandmate remote" recorded a session while the server was being stopped; it was not closed.`: a session from another terminal was recorded. Check it with `commandmate remote status`
+  - If it says `The <provider> session is no longer open, but its record could not be removed.`: the session is no longer open. Delete the file named after `Delete` on the next line
+  - If it says `The remote session record cannot be read (<path>), so it could not be confirmed that no session is open.`: the record cannot be read, so it is not known whether a session is left open. See "If the record cannot be read because of its permissions" or "If the contents of the record are broken or of an unknown version" under "What is not cleaned up" below. With `--issue` it is only a notice that ends with `so no session was closed.`, and the exit code does not change
+  - It takes longer by the time needed to close the session. If a page is still open on your phone, the tunnel waits for its requests to end, so it may take about 30 seconds (counted from the limits of the waits, not measured; for the limit see "remote stop does not guess" below). If you press Ctrl+C meanwhile, the server is not stopped and the record is kept. Run `commandmate stop` again
+- **When you run `commandmate update` in a terminal while a session is left open (Issue #5021)**: if the restarted server would have no authentication and the session points at the same port, it closes the session before it stops the server. If it cannot go on, it does not stop the server, installs nothing and exits 4. The line starts with `Cannot update: the restarted server would accept requests without authentication on port <port>, and`, and the rest reads as for `commandmate start`. The difference is what it tells you to do next: to run `commandmate update` again, not to start with `--auth` (when something is running where the session leads, what to do next is the same). If you started CommandMate with `npx`, update again from the screen in your browser, not with `commandmate update` in a terminal. A session of `commandmate remote --auth remote-only` points at a separate free port, not at the server's port, so this check does not apply to it and `update` does not close it. Run `commandmate remote stop` first
+- **When this check does not reach a session, or keeps refusing (Issue #5021)**
+  - **Sessions it cannot find**: the following are not found, so on the same port the server starts without authentication. Close them yourself first
+    - One published from a checkout by a CLI from before this check was added (the globally installed CLI cannot see it)
+    - One whose checkout directory was deleted while it was still published
+    - One published by a user with a different HOME (a start with `sudo`, or from the PM2 or systemd of another user, cannot see it; the same goes for a start with HOME set to an empty value)
+    - One that has no record left (step 3 of "What is not cleaned up" below)
+  - **When it keeps refusing**: if the server is started by a user who cannot read `.commandmate` under HOME, a start without authentication is refused even if nothing was ever published. A session published with Tailscale cannot be confirmed as closed while Tailscale is disconnected, or while the name differs from the one you published under, so it keeps refusing even after the session has expired (to fix it, see the items below that start with "If a Tailscale warning says")
+  - Publishing from a checkout leaves one small file in `~/.commandmate/remote-records/`. It lets a CLI installed in another way find where the record is. You do not need to delete it
+- **If it stopped a server running without authentication in order to restart it**: cancelling or failing after that does not bring the earlier server back (you end up with nothing running). Start it again if you need it
+- **What is not cleaned up**: if a line starting with `Could not confirm that` was printed, if `remote` was ended by `kill -9` or a power failure, or if an earlier version of the CLI was stopped while publishing, then besides the server it started, **the outward door (the Cloudflare tunnel or the Tailscale Serve entry) may also be left open**. If `Cancelling: nothing will be published.` was printed, you cancelled before publishing and `remote` does the cleanup. **Do not run `commandmate start` without authentication while the outward door is still open** (the current CLI and server close a session they find, or refuse to start. With an earlier version of the CLI, or with the "Sessions it cannot find" above, a server without authentication on the same port is reachable from outside). Clean up in this order
+  1. Run `commandmate remote status` to see whether a session is recorded. If it says `This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".`, the record is of a session that was still being opened. If no `commandmate remote` is running in another terminal, close it with step 2. A record file that exists but cannot be read looks the same as no record
+  2. If one is recorded, close it with `commandmate remote stop`. The record may be from an earlier run, so still check for leftovers with step 3. If it exits 4, go to "If `remote stop` keeps exiting 4" below step 4
+  3. If none is recorded, `commandmate remote stop` cleans up nothing. Check the provider you used
+     - **Cloudflare**: look up the number in `~/.commandmate/cloudflared.pid` with `ps -ww -p <number> -o command=`. Only if it is still `cloudflared` and its `--pidfile` points at this file, stop that one process and nothing else. If it is a different process, the number is stale: do not stop it. The tunnel can still be open when the file is missing or the number is stale, so check with `ps -axww -o pid=,command=` whether a `cloudflared` with the same `--pidfile` is running
+     - **Tailscale**: look while Tailscale is connected under the same name as when you published (while it is disconnected or on another account, an open door may not be shown in the configuration). First check with `tailscale serve status` whether the path `/` on port 443 points at your own server (`http://127.0.0.1:<port>`). `<port>` is normally the server's port. With `--auth remote-only` it is a separate free port, the number shown on screen as `Remote listener: 127.0.0.1:<port>`. If you cannot tell the number, for example because the screen is gone, do not remove the entry on a guess. Stopping the server in step 4 also stops what listens on that port. Only if it matches, run exactly this: `tailscale serve --https=443 --set-path / --yes off`. If it points anywhere else it is not yours, so do not remove it. Leaving out `--set-path /` removes every other entry on the same port as well
+  4. Check the server with `commandmate status` and stop it with `commandmate stop`. If `~/.commandmate/remote-pairing.json` is still there, you may delete it after stopping the server (the next `commandmate remote` also deletes it)
+
+  If the steps above do not clean it up, do the following for your case.
+
+  - **If `remote stop` keeps exiting 4**: the screen shows why it could not be closed (warning lines, or `Failed to close the <provider> session: <reason>`) and what to do next. The last line decides
+    - If it says `If that keeps failing, check <clue> yourself. Only after you know that the session is closed, delete <path of the record>.`: the line before it says `The state file was kept so "commandmate remote stop" can be retried.`, and the record is still there. If a Tailscale warning contains `could not confirm that it is closed:` or `Make sure Tailscale is running and connected, then try once more`, first see the two items below that start with "If a Tailscale warning says". Otherwise run `commandmate remote stop` again. If it still exits 4, use the clue after `check` (`process <number>`, or `<key> -> <where it points>` for Serve) to check for yourself, in the way step 3 describes, whether the door is still open. If it is open and it is yours, close it as in step 3 and run `commandmate remote stop` again. If it still exits 4, then **only after you know that the door is closed**, delete the file shown after `delete` (for example `~/.commandmate/remote.json`; the location depends on how CommandMate was installed)
+    - If a line starts with `It is no longer recorded, so "commandmate remote stop" cannot close it.`: the record was replaced or removed while the session was being closed. The record there now may be of a session from another terminal, so **do not delete the record file, and do not run `commandmate remote stop` again**. Go to "If the screen says `It is not recorded` or `It is no longer recorded`" below
+  - **If a Tailscale warning says `could not confirm that it is closed:`**: it could not confirm that this machine is connected to Tailscale under the name it had when you published. While Tailscale is disconnected or on another account, an open door may not be shown in the configuration, so the session is not reported as closed and its record is kept. `remote stop` exits 4 and `remote` exits 3 (`remote status` closing an expired session still exits 0). The rest of the warning decides
+    - If it says `Connect Tailscale as <hostname> again, then try once more`: Tailscale is not connected, its status cannot be read, or this machine has no MagicDNS name. If the warning contains `this node has no MagicDNS name`, see "If you turned MagicDNS off" below. Otherwise connect it again under the name `<hostname>` and run `commandmate remote stop` again
+    - If it says `this node is now <current name>, not <hostname>. Switch Tailscale back to the account that has <hostname>, then try once more. If you renamed this node, check it yourself with "tailscale serve status"`: Tailscale is on another account, or this machine was renamed. Reconnecting does not help. Switch back to the original account and run `commandmate remote stop` again. If you renamed the machine, check for yourself with `tailscale serve status` that no door is left open. In that case **do not run the `off` command from step 3**: it acts on the `/` of the current name, not of the original one. Change the machine back to its original name and run `commandmate remote stop` again
+    - If you turned MagicDNS off: the original name is gone, so it cannot confirm that the session is closed. Turning MagicDNS back on should fix this. Do that first and run `commandmate remote stop` again
+    - If you cannot go back to the original name (you left the tailnet, removed Tailscale, cannot undo a rename, cannot turn MagicDNS back on, and so on): it will not report the session as closed however often you run it. Only after you have confirmed for yourself that the door is closed, delete the file that `remote stop` shows after `delete` on screen
+  - **If a Tailscale warning says `Make sure Tailscale is running and connected, then try once more`**: the Serve configuration could not be read, so the session is not confirmed to be closed. Check that the Tailscale app is running and connected, then run `commandmate remote stop` again. The record is still there (unless the last line says `It is not recorded` or `It is no longer recorded`; in that case see the next item). If you cannot fix it, for example because you removed Tailscale, do the same as in "If you cannot go back to the original name" above. The first half of the warning tells you how far it got
+    - `the serve configuration could not be read, so it was left alone (<reason>).`: it could not be read before closing. The configuration was not touched, so the door may still be open
+    - `could not check that it was removed: <reason>.`: it could not be read after the command that removes the entry was run. Whether the door is closed is not known. If that command failed as well, its reason follows `<reason>` as `(<reason>)`
+  - **If the screen says `It is not recorded` or `It is no longer recorded`**: `remote stop` cannot close it. The only clue is after `Check` on the same line (`process <number>`, or `<key> -> <where it points>` for Serve). Note it down, and close the door only after you have confirmed, in the way step 3 describes, that it is yours
+  - **If the record cannot be read because of its permissions**: `commandmate remote` publishes nothing, prints the reason and the path of the record after `Failed to record the remote session:`, and exits 3 (with `--auth remote-only` it refuses before that, with a line that contains `the remote session record cannot be read`). `commandmate start` without authentication does not start the server and exits 3, `commandmate stop` stops the server and exits 4, and a `commandmate update` that would restart without authentication exits 4 without stopping the server. Fix the permissions of that file and start again from step 1, or confirm with step 3 that the door is closed and then delete that file
+  - **If the contents of the record are broken or of an unknown version**: `commandmate remote` (with the default `--auth all`) does not count it as an earlier session and goes on to publish a new one. The record is overwritten and the clue to the earlier door is lost, so check with step 3 first that no door is left open. With `--auth remote-only` it publishes nothing and refuses with exit 3. `commandmate start` without authentication does not start the server and exits 3, and a `commandmate update` that would restart without authentication exits 4 without stopping the server. `commandmate stop` stops the server and exits 4. `commandmate remote stop` cleans up nothing for a record it cannot read and exits 0, so it does not fix this. **Only after you have confirmed with step 3 that no door is left open**, delete the file shown on screen. Until you delete it, the result stays the same
+
+- **If you restarted the server from another terminal**: the cleanup tries not to stop a server started from another terminal during the wait (in rare cases, such as right after you restarted it, it may still be stopped)
+
 #### Options
 
 | Option | Description | Default |
@@ -3556,9 +3719,9 @@ commandmate remote status --json                # machine-readable output
 |:----:|------|---------|
 | 0 | SUCCESS | Published, reported, or stopped successfully (including a `stop` that found nothing recorded to clean up) |
 | 1 | DEPENDENCY_ERROR | No provider is usable / the provider named by `--provider` is unusable on this machine |
-| 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved |
-| 3 | START_FAILED | The server or the provider failed to start (anything already opened is rolled back) |
-| 4 | STOP_FAILED | The provider session could not be closed (the state file is kept, so you can retry) |
+| 2 | CONFIG_ERROR | No TTY and no `--yes` for a public tunnel / an invalid `--expires`, `--pairing-expires`, `--provider` or `--auth` value / `--auth remote-only` with a non-loopback `CM_BIND` / a server with authentication is already running / restarting the running server was not approved / `pair` has no pairing to show (including when the only record is of a session that was still being opened) |
+| 3 | START_FAILED | The server or the provider failed to start / cancelled after it began starting the server and before publishing was complete (Ctrl+C, SIGTERM, or closing the terminal) / nothing was published because an earlier session could not be closed or be confirmed as closed / with `--auth remote-only`, an earlier record could not be read, or a session of a CLI installed in another way points at the same port / the session could not be recorded. It tries to close anything already opened, and says so on screen when it cannot confirm that it is closed |
+| 4 | STOP_FAILED | The provider session could not be closed, or could not be confirmed as closed (unless another record replaced it meanwhile, the state file is kept, so you can retry) |
 | 99 | UNEXPECTED_ERROR | Unexpected error |
 
 `remote` adds no new exit codes. The values mean the same as in [Exit Codes](#exit-codes).
@@ -3568,11 +3731,9 @@ commandmate remote status --json                # machine-readable output
 | Provider ID | `--provider` value | State |
 |-------------|--------------------|-------|
 | `tailscale-serve` | `tailscale` | **Implemented** (Issue #1937 R3). Ready when `tailscale` is installed, the node is logged in, and Serve/HTTPS is available. Publishes to your tailnet only, so it needs no public-tunnel approval |
-| `cloudflare-quick` | `cloudflare` | **Implemented.** Ready whenever `cloudflared` is installed (measured: `available: true` / `version: 2025.4.0` / `ready: true`). Publishes to the public internet. **See the known issue below** |
+| `cloudflare-quick` | `cloudflare` | **Implemented.** Ready whenever `cloudflared` is installed (measured: `available: true` / `version: 2025.4.0` / `ready: true`). Publishes to the public internet, so it needs approval |
 
 Auto-selection walks the preference order (tailscale, then cloudflare) and takes the first provider that reports ready. If no provider is ready it stops with `DEPENDENCY_ERROR` (exit 1).
-
-> **Known issue (measured 2026-08-29): the Cloudflare Quick Tunnel does not outlive the command.** `cloudflared` exits at the moment `commandmate remote` returns, and the URL it just printed starts answering HTTP 530 within seconds — before there is time to scan the QR code. The cause is the provider's spawn shape (the child's stderr stays attached to a pipe that the exiting parent closes), so it is a defect rather than something to configure around. Until it is fixed, prefer `--provider tailscale`, whose provider holds configuration rather than a process and is unaffected. The measured record is in [`docs/qa/1937-remote-uat-record.md`](../../qa/1937-remote-uat-record.md) (defect D-1).
 
 #### A public tunnel needs explicit approval
 
@@ -3614,7 +3775,7 @@ Under `remote-only` the server opens **a second listener on a separate `127.0.0.
 
 #### Pairing code
 
-- **Single-use**, and expires after 10 minutes by default (`--pairing-expires`)
+- **Single-use**, and expires after 10 minutes by default (`--pairing-expires`). The time is counted from just before publishing, so waiting for the server to start does not use it up
 - 26 Crockford Base32 characters (128 bits). **The plaintext is never stored anywhere**
 - The QR code is shown **once**, during `up`. Only when the terminal is too narrow to draw a scannable QR code is the URL printed as text instead (that URL contains the code, so it stays in your scrollback)
 - The handoff file `~/.commandmate/remote-pairing.json` is mode 0600. **"Already used" is the file's absence**, not a flag inside it — it is deleted the instant pairing succeeds
@@ -3645,22 +3806,43 @@ Provider:        (none - no remote session recorded)
 Server:          stopped
 ```
 
+For a session that was still being opened when it was recorded, the `URL:` line and the closing hint line (shown while the session has not expired) look like this. To close it, see "What is not cleaned up" above.
+
+```
+URL:             (not published yet)
+This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".
+```
+
+Only then does `.remote` in `--json` also carry `opening: true`. `.remote.url` is `null` if the URL is not known yet (with Tailscale it is known before publishing, so even this record has the URL). A session that was published gets no extra field.
+
 **Neither the pairing code nor the session token ever appears in this output.** The URL does, because it is not a secret.
 
-> `status` reports what was recorded, not what is still alive: it does not probe the provider. If the URL stops answering while `status` still shows the session as valid, see the known issue above.
+> Before the session expires, `status` reports what was recorded, not what is still alive: it does not probe the provider. If the URL stops answering while `status` still shows the session as valid, close it with `commandmate remote stop`. If that cannot close it, see "What is not cleaned up" above.
 
 #### Expiry closes the outward door only
 
-Running `commandmate remote status` after `--expires` (`8h` by default) has elapsed closes the provider session there and then. **The CommandMate server is not stopped** — stopping it would take your local use of the machine down with it. `up` starts the server as a daemon and returns, so no long-running process is left behind and the expiry is evaluated when `status` runs.
+Running `commandmate remote status` after `--expires` (`8h` by default) has elapsed tries to close the provider session there and then. **The CommandMate server is not stopped** — stopping it would take your local use of the machine down with it. `up` starts the server as a daemon and returns, so no long-running process is left behind and the expiry is evaluated when `status` runs.
+
+If it could not be closed, a warning that starts with `The remote session expired but could not be closed:` is shown, followed by the lines that give the reason, if there are any. **The outward door may still be open.** The exit code is still 0, so look at the last line.
+
+- If it says `Run "commandmate remote stop" to try closing it again.`: the record is still there. Close it again with `commandmate remote stop`. If that cannot close it, see "What is not cleaned up" above
+- If a line starts with `It is no longer recorded, so "commandmate remote stop" cannot close it.`: the record was replaced or removed while the session was being closed. Do not run `commandmate remote stop`. Note the clue after `Check` on the same line and go to "If the screen says `It is not recorded` or `It is no longer recorded`" under "What is not cleaned up" above
+
+With `--json` these lines are not shown. If `.remote.closed` is `false`, the session was not closed.
+
+The authentication expiry is counted from when the server starts, while the expiry shown on screen and by `remote status` is counted from after publishing. If the server is slow to start, authentication ends up to about 5 minutes before the expiry shown.
 
 #### remote stop does not guess
 
-- If the state file (`~/.commandmate/remote.json`, mode 0600) cannot be read, `remote stop` **does not guess which provider to tear down**. It says it does not know what to clean up and exits 0. Some providers — Tailscale Serve above all — hold configuration of yours that cannot be restored once deleted
+- If the state file (`~/.commandmate/remote.json`, mode 0600) cannot be read, `remote stop` **does not guess which provider to tear down**. As when there is no record, it prints `No remote session is recorded, so there is nothing to clean up.` and exits 0. Some providers — Tailscale Serve above all — hold configuration of yours that cannot be restored once deleted
 - CommandMate reverts **only what it created**. Anything the provider reports as having existed before this session is listed under `Left alone (existed before this session):` and is **reported, not removed**
-- If it cannot finish closing, it exits 4 (STOP_FAILED) and keeps the state file, so `commandmate remote stop` can be retried
-- On success the **CommandMate server is still running**
+- Before closing, it checks that the session is **still its own**. For a tunnel it checks that the process with the recorded number carries its own `--pidfile`; for Serve it checks that the entry points where the record says, and that this machine is connected to Tailscale under the name it had when you published. It closes only what matches. Even when the Serve configuration has no `/` of its own, it does not report the session as closed until it has confirmed that name; without that it exits 4. If it is something else by now, it leaves it alone, treats the session as already closed and exits 0. If it cannot tell, it leaves it alone and exits 4. A `/` that you pointed at the same port (`http://127.0.0.1:<port>`) yourself cannot be told apart from the recorded one, so it may be removed
+- For a tunnel, it waits for the process to end after sending SIGTERM. The wait is limited to about 35 seconds. That limit allows for the 30 seconds that `cloudflared` is documented to wait by default for requests still open; it is not a measured time. If the process has not ended after 3 seconds, `Waiting for the cloudflare-quick session to close. This can take about half a minute.` is shown, so just wait (it is not shown with `stop --json` or `status --json`). The same applies when `status` closes an expired session
+- If another `commandmate remote` replaced the record while it was closing, it does not delete that record
+- If it cannot finish closing, or cannot confirm that the session is closed, it exits 4 (STOP_FAILED). If it cannot get the list of components that handle the providers, it prints `Failed to close the <provider> session: <reason>` and treats it the same way (the record is kept, and it exits 4, not 99). Unless another record replaced it meanwhile, the state file is kept, so `commandmate remote stop` can be retried. If it keeps exiting 4, see "What is not cleaned up" above
+- On success, too, it **does not stop the CommandMate server**. When it closes a session that was still being opened, a server may or may not be left, so the screen says only `Closed the <provider> session.` Check the server with `commandmate status`
 
-> **With Tailscale, tear down through `commandmate remote stop`.** After a successful `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve` with only the port and the word "off" and no path. That untargeted form removes **every** handler on that port — including your own — with exit status 0 and no warning. `remote stop` always passes the specific path it created.
+> **With Tailscale, tear down through `commandmate remote stop`.** After a successful `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve` with only the port and the word "off" and no path. That untargeted form removes **every** handler on that port — including your own — with exit status 0 and no warning. `remote stop` always passes the specific path it created. When nothing is recorded and `remote stop` does nothing, remove the entry with the steps under "What is not cleaned up" above.
 
 #### When the server is already running
 
@@ -3845,9 +4027,9 @@ commandmate ls --token your-token
 | 0 | SUCCESS | Completed successfully |
 | 1 | DEPENDENCY_ERROR | Server not running / no usable remote provider (`remote`) / `ask --headless`: agy failed, the lock could not be read, or agy's group could not be stopped ([Headless ask](#headless-ask---headless-issue-4698)) |
 | 2 | CONFIG_ERROR | Validation error (invalid agent, duration, etc.) |
-| 3 | START_FAILED | Failed to start or verify the server (`start` / `update` / `remote`) |
+| 3 | START_FAILED | Failed to start or verify the server (`start` / `update` / `remote`) / a server without authentication was not started, because a `remote` session is left open or its record cannot be read (`start` / `remote --auth remote-only`) / cancelled before publishing was complete, an earlier session could not be closed, or the session could not be recorded (`remote`) |
 | 3 | NOT_IN_SESSION | Run from outside an agent session (`whoami` / `peers`); unrelated to START_FAILED |
-| 4 | STOP_FAILED | Failed to stop the server (`stop` / `update`) / the provider session could not be closed (`remote stop`) |
+| 4 | STOP_FAILED | Failed to stop the server (`stop` / `update`) / the provider session could not be closed, or could not be confirmed as closed (`remote stop`) / a `remote` session could not be confirmed as closed, or its record could not be read or removed (`stop` still goes on to stop the server and exits 4; `update` aborts without stopping it) |
 | 5 | UPDATE_FAILED | Update failed (`update`: registry query / `npm install -g` / version verification) |
 | 10 | PROMPT_DETECTED | Prompt detected during wait |
 | 11 | UPSTREAM_FAULT | An upstream API fault was on the screen when the turn ended (`wait --fail-on-upstream-fault`; `ask` always). stderr / `--json` carry `id=...`; `id=context-limit` means the conversation is over the model's context limit — kill the instance (`commandmate instances <wt> kill <instance>`) and send again in a fresh session; `id=model-capacity` means the selected model is at capacity and will not answer — send to another instance or model (#3936) |
@@ -3859,6 +4041,7 @@ commandmate ls --token your-token
 | 33 | TOOL POLICY DENIED | Refused by the tool usage policy; nothing was typed (`send` / `ask` / `respond` and relay creation: `TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`, see [Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result. A `send` refused this way (with `--auto-yes` too) writes no `--register` instance, no `--role` setting and no `--contract` task either (the write itself is refused, Issue #4449), except that with `--reply-to`, if the target changes mid-send, the task (or the role setting or roster entry) may be written and then the relay refused (the task is marked `failed`; nothing typed; a known limitation, to be fixed in Issue #4466). A refused `auto-yes --enable` (Auto-Yes is not enabled; [`commandmate auto-yes`](#commandmate-auto-yes)) is also 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask`: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (409 `SEND_TARGET_CHANGED` with `sendOutcome: not_sent` only; `unknown` is 99). Read the roster again, then send it again ([When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) |
 | 35 | HEADLESS BUSY | `ask --headless` only. For its meaning and the next step, see the headless exit codes in [Headless ask](#headless-ask---headless-issue-4698) |
+| 36 | EXTRA_SESSION_REFUSED | `send` / `ask` tried to start a stopped session other than an open contract task's session; nothing was started or typed (`sendOutcome: not_sent`). Send to that task's session with `--agent <tool> --instance <id>`, or pass `--allow-extra-session` (`ask --headless` is not covered) |
 | 50–57 | MEM | Refusals of `mem` (50 disabled / 51 version_conflict / 52 target not found / 53 ambiguous / 54 duplicate_key / 55 not_owner, state_forbids / 56 limit_exceeded), and a prompt from `mem check --suggest` (57); see the exit codes of [commandmate mem](#commandmate-mem). `send --note` refused by mem ends in 50–56 too |
 | 99 | UNEXPECTED_ERROR | Unexpected error / resource not found |
 | 124 | TIMEOUT | Wait timeout exceeded (`ask --headless`: before agy was started or while it ran, [Headless ask](#headless-ask---headless-issue-4698)) |

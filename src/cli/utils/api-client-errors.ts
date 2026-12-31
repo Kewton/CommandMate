@@ -3,7 +3,7 @@
  * api-client.ts re-exports every exported name here; import from there.
  */
 
-import { ExitCode, RoleExitCode, SendTargetExitCode } from '../types';
+import { ExitCode, ExtraSessionExitCode, RoleExitCode, SendTargetExitCode } from '../types';
 
 /**
  * Error result from API operations
@@ -72,8 +72,22 @@ export const FOREIGN_SESSION_ERROR_CODE = 'session_owned_by_other_server';
  * Issue #3334: what the operator reads for that 409. It has to say three
  * things the status alone does not: the session is another CommandMate
  * server's, this command therefore did nothing to it, and where to go instead.
+ *
+ * Issue #5027: the same 409 with `unreadable: true` only means that the server
+ * could not ask who owns the session, so it names no other server and sends
+ * nobody there. It says only that what was asked for was not done: the same send
+ * may have stopped the session and started it again before it was refused.
  */
 export function foreignSessionMessage(payload?: ApiErrorPayload): string {
+  if (payload?.unreadable === true) {
+    const session = typeof payload.sessionName === 'string' && payload.sessionName !== ''
+      ? `the session "${payload.sessionName}"`
+      : 'the session';
+    return (
+      `There was no answer from tmux, so it could not be confirmed which CommandMate server ${session} belongs to. ` +
+      'This request was refused, so what it asked for was not done. Try again in a moment.'
+    );
+  }
   const name = typeof payload?.sessionName === 'string' && payload.sessionName !== ''
     ? `"${payload.sessionName}" `
     : '';
@@ -88,6 +102,13 @@ export function foreignSessionMessage(payload?: ApiErrorPayload): string {
 }
 
 /**
+ * The `code` of the 503 for a session the server could not ask tmux about
+ * (Issue #5027). Spelled out like {@link FOREIGN_SESSION_ERROR_CODE}; the
+ * server's constant is in `src/lib/session/session-state-unreadable.ts`.
+ */
+export const SESSION_STATE_UNREADABLE_ERROR_CODE = 'session_state_unreadable';
+
+/**
  * The `code` of the 409 for a roster that moved since it was read (Issue #4132).
  * Spelled out for the reason {@link FOREIGN_SESSION_ERROR_CODE} is: it comes from a route.
  */
@@ -99,6 +120,12 @@ export const ROSTER_CHANGED_ERROR_CODE = 'ROSTER_CHANGED';
  * constant lives beside the fence (`src/lib/session/terminal-fence.ts`).
  */
 export const SEND_TARGET_CHANGED_ERROR_CODE = 'SEND_TARGET_CHANGED';
+
+/**
+ * Issue #4863: the `code` of the send route's 409 for a stopped session that is
+ * not one of the worktree's open/pending task sessions.
+ */
+export const EXTRA_SESSION_REFUSED_ERROR_CODE = 'EXTRA_SESSION_REFUSED';
 
 /**
  * Issue #4490: the `code` of the 410 the server answers for a record of a
@@ -116,6 +143,18 @@ function sendTargetChangedResult(payload: ApiErrorPayload): ApiErrorResult {
   return {
     message: serverErrorDetail(payload) ?? 'The send was stopped because its target changed or could not be confirmed.',
     exitCode: payload.sendOutcome === 'not_sent' ? SendTargetExitCode.CHANGED : ExitCode.UNEXPECTED_ERROR,
+  };
+}
+
+/**
+ * Issue #4863: exit 36 only when the server says `sendOutcome: not_sent`; any
+ * other outcome is no proof and stays the unexpected error (same shape as
+ * {@link sendTargetChangedResult}).
+ */
+function extraSessionRefusedResult(payload: ApiErrorPayload): ApiErrorResult {
+  return {
+    message: serverErrorDetail(payload) ?? 'The send was refused because another session owns this worktree.',
+    exitCode: payload.sendOutcome === 'not_sent' ? ExtraSessionExitCode.REFUSED : ExitCode.UNEXPECTED_ERROR,
   };
 }
 
@@ -189,6 +228,8 @@ export function handleApiError(
         }
         // Issue #4534: the send's fence stopped it (exit 34 only for not_sent).
         if (payload?.code === SEND_TARGET_CHANGED_ERROR_CODE) return sendTargetChangedResult(payload);
+        // Issue #4863: the extra-session refusal (exit 36 only for not_sent).
+        if (payload?.code === EXTRA_SESSION_REFUSED_ERROR_CODE) return extraSessionRefusedResult(payload);
         // Issue #4149: exit 31, what the `instances` help gives for `roster_changed`.
         if (payload?.code === ROSTER_CHANGED_ERROR_CODE) {
           return {
@@ -288,6 +329,8 @@ export interface ApiErrorPayload {
   /** Issue #2865: sent with the foreign-session 409 (`session_owned_by_other_server`). */
   sessionName?: string;
   sessionPath?: string | null;
+  /** Issue #5027: sent as `true` with that 409 when the owner could not be read. Absent from older servers. */
+  unreadable?: boolean;
   /**
    * Issue #3957/#3992: sent with the send route's errors after a bound relay
    * was reserved — `not_sent`: nothing reached the session, it may be sent
@@ -322,6 +365,11 @@ export interface ApiErrorPayload {
   roleSettings?: { saved?: boolean; stored?: unknown };
   /** Issue #4115: why a launch was refused because of its role. */
   roleRefusal?: string;
+  /** Issue #4863: the bound relay of a refused send, and whether its withdrawal took. */
+  relayId?: string;
+  relayWithdrawn?: boolean;
+  /** Issue #4863: the task/session details of an extra-session refusal. */
+  refusal?: Record<string, unknown>;
 }
 
 /**
@@ -342,6 +390,8 @@ export interface WireAnswer {
 export interface PostInit {
   /** Told a 2xx as it came off the wire (status, `content-type`, body text), before it is parsed. */
   onAnswer?: (answer: WireAnswer) => void;
+  /** Issue #4863: extra headers for this request only (merged over the client's own). */
+  headers?: Record<string, string>;
 }
 
 /** The response's `content-type`, or null without one (or without headers at all). */

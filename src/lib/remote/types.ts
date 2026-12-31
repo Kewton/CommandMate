@@ -105,10 +105,55 @@ export interface RemoteProvider {
   readonly id: RemoteProviderId;
   /** Probe availability and readiness. Must have no side effects. */
   detect(): Promise<ProviderDetection>;
-  /** Expose 127.0.0.1:port. Must fill in `preexisting` before returning. */
-  start(opts: { port: number; signal: AbortSignal }): Promise<RemoteHandle>;
+  /**
+   * Expose 127.0.0.1:port. Must fill in `preexisting` before returning.
+   *
+   * `onOwned` is called at most once, synchronously, with what is needed to
+   * close the session, before that session can outlive the caller unrecorded
+   * (Issue #5020). `url` may still be empty at that point. A failure before the
+   * call is an ordinary error: nothing was opened. A failure after it is a
+   * `ProviderStartError`, thrown once the Provider has tried to close.
+   */
+  start(opts: {
+    port: number;
+    signal: AbortSignal;
+    onOwned?: (handle: RemoteHandle) => void;
+  }): Promise<RemoteHandle>;
   /** Undo only `handle.owned`. Never touches anything in `handle.preexisting`. */
   stop(handle: RemoteHandle): Promise<StopOutcome>;
+}
+
+/**
+ * A start that failed after `onOwned` was called.
+ *
+ * The message is the original failure's. `closed` is a separate answer because
+ * the caller may drop its record of the session only when it is true: false
+ * means the session may still be reachable, not that closing it failed.
+ */
+export class ProviderStartError extends Error {
+  /** The Provider saw for itself that nothing it opened is left. */
+  readonly closed: boolean;
+
+  constructor(message: string, closed: boolean) {
+    super(message);
+    this.name = 'ProviderStartError';
+    this.closed = closed;
+  }
+}
+
+/**
+ * Lets a signal that arrived during synchronous work reach its listener.
+ *
+ * While `spawnSync` holds the event loop no listener runs, so an `AbortSignal`
+ * read right after it is stale. One turn is not enough: the turn already under
+ * way can end before the signal is delivered.
+ */
+export async function letPendingSignalsLand(): Promise<void> {
+  for (let turn = 0; turn < 2; turn += 1) {
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+  }
 }
 
 /** Narrows `RemoteHandle.preexisting` to the shape the shared skip rule reads. */

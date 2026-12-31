@@ -29,8 +29,9 @@ export const HEALTH_CHECK_TIMEOUT_MS = 30_000;
  * - `ready`: migrations are proven complete (200 + JSON + `success === true`)
  * - `degraded`: the server answers but readiness cannot be proven (auth / IP / TLS)
  * - `timeout`: no conclusive answer within the timeout
+ * - `exited`: the spawned process ended while waiting (only when isRunning is given)
  */
-export type ReadinessResult = 'ready' | 'degraded' | 'timeout';
+export type ReadinessResult = 'ready' | 'degraded' | 'timeout' | 'exited';
 
 /**
  * Options for {@link waitForReady}
@@ -42,10 +43,22 @@ export interface WaitForReadyOptions {
   intervalMs?: number;
   /** Overall timeout in ms (default: {@link HEALTH_CHECK_TIMEOUT_MS}) */
   timeoutMs?: number;
+  /** Optional liveness check for the spawned process; enables `exited` */
+  isRunning?: () => boolean | Promise<boolean>;
 }
 
+/** How long to wait for a first HTTP answer when isRunning is given */
+const NO_ANSWER_TIMEOUT_MS = 5 * 60 * 1000;
+/** At most one liveness check per this interval while polling */
+const MIN_LIVENESS_CHECK_INTERVAL_MS = 1000;
+
 /** Result of a single probe */
-type ProbeOutcome = ReadinessResult | 'retry';
+type ProbeOutcome = 'ready' | 'degraded' | 'retry';
+
+interface ProbeResult {
+  outcome: ProbeOutcome;
+  gotResponse: boolean;
+}
 
 /**
  * TLS verification failures. The server is listening over HTTPS but we cannot
@@ -81,7 +94,6 @@ export async function waitForReady(
   options: WaitForReadyOptions = {}
 ): Promise<ReadinessResult> {
   const intervalMs = options.intervalMs ?? HEALTH_CHECK_INTERVAL_MS;
-  const timeoutMs = options.timeoutMs ?? HEALTH_CHECK_TIMEOUT_MS;
 
   const url = `${baseUrl.replace(/\/+$/, '')}/api/repositories`;
   const headers: Record<string, string> = {};
@@ -89,14 +101,72 @@ export async function waitForReady(
     headers.Authorization = `Bearer ${options.token}`;
   }
 
+  if (options.isRunning === undefined) {
+    return waitWithTimeout(url, headers, intervalMs, options.timeoutMs);
+  }
+  return waitWatchingProcess(url, headers, intervalMs, options.isRunning);
+}
+
+async function waitWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+  intervalMs: number,
+  requestedTimeoutMs: number | undefined
+): Promise<ReadinessResult> {
+  const timeoutMs = requestedTimeoutMs ?? HEALTH_CHECK_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
 
   // Always probe at least once, then poll until the deadline.
   for (;;) {
-    const outcome = await probe(url, headers);
+    const { outcome } = await probe(url, headers);
     if (outcome !== 'retry') {
       return outcome;
     }
+    if (Date.now() >= deadline) {
+      return 'timeout';
+    }
+    await sleep(intervalMs);
+  }
+}
+
+async function waitWatchingProcess(
+  url: string,
+  headers: Record<string, string>,
+  intervalMs: number,
+  isRunning: () => boolean | Promise<boolean>
+): Promise<ReadinessResult> {
+  const startedAt = Date.now();
+  let firstAnswerAt: number | null = null;
+  let lastLivenessCheckAt: number | null = null;
+
+  for (;;) {
+    const { outcome, gotResponse } = await probe(url, headers);
+    const nowAfterProbe = Date.now();
+    const shouldCheckLiveness =
+      outcome !== 'retry' ||
+      lastLivenessCheckAt === null ||
+      nowAfterProbe - lastLivenessCheckAt >= MIN_LIVENESS_CHECK_INTERVAL_MS;
+
+    if (shouldCheckLiveness) {
+      lastLivenessCheckAt = nowAfterProbe;
+      const running = await isRunning();
+      if (!running) {
+        return 'exited';
+      }
+    }
+
+    if (outcome !== 'retry') {
+      return outcome;
+    }
+
+    if (gotResponse && firstAnswerAt === null) {
+      firstAnswerAt = Date.now();
+    }
+
+    const deadline =
+      firstAnswerAt !== null
+        ? firstAnswerAt + HEALTH_CHECK_TIMEOUT_MS
+        : startedAt + NO_ANSWER_TIMEOUT_MS;
     if (Date.now() >= deadline) {
       return 'timeout';
     }
@@ -113,7 +183,7 @@ export async function waitForReady(
  * | 3xx / 401 / 403 / TLS     | degraded              |
  * | ECONNREFUSED              | retry (not listening) |
  */
-async function probe(url: string, headers: Record<string, string>): Promise<ProbeOutcome> {
+async function probe(url: string, headers: Record<string, string>): Promise<ProbeResult> {
   let response: Response;
 
   try {
@@ -121,31 +191,31 @@ async function probe(url: string, headers: Record<string, string>): Promise<Prob
     // yield a 200 HTML page that proves nothing about migration completion.
     response = await fetch(url, { redirect: 'manual', headers });
   } catch (error) {
-    return isTlsError(error) ? 'degraded' : 'retry';
+    return { outcome: isTlsError(error) ? 'degraded' : 'retry', gotResponse: false };
   }
 
   // Auth enabled without a (valid) token, or IP restricted: the server responds
   // but readiness cannot be proven via any auth-excluded route (they never touch
   // the DB), so degrade rather than declare a false READY.
   if (isRedirect(response) || response.status === 401 || response.status === 403) {
-    return 'degraded';
+    return { outcome: 'degraded', gotResponse: true };
   }
 
   if (response.status !== 200) {
     // 5xx and anything else: the server is up but not answering correctly yet.
-    return 'retry';
+    return { outcome: 'retry', gotResponse: true };
   }
 
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) {
-    return 'retry';
+    return { outcome: 'retry', gotResponse: true };
   }
 
   try {
     const body: unknown = await response.json();
-    return isSuccessBody(body) ? 'ready' : 'retry';
+    return { outcome: isSuccessBody(body) ? 'ready' : 'retry', gotResponse: true };
   } catch {
-    return 'retry';
+    return { outcome: 'retry', gotResponse: true };
   }
 }
 

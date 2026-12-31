@@ -33,6 +33,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   // Issue #2070: the relaunch asks the PANE where it is, not the database.
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/tmp/wt'),
+  // Issue #5027: the ownership check's one read, answered by those two fakes.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
 }));
 
 vi.mock('@/lib/session/agent-session-lifecycle', () => ({
@@ -56,7 +61,7 @@ vi.mock('util', async (importOriginal) => {
 });
 
 import { CodexTool } from '@/lib/cli-tools/codex';
-import { hasSession, createSession, sendKeys, capturePane } from '@/lib/tmux/tmux';
+import { hasSession, getSessionWorkingDirectory, createSession, sendKeys, capturePane } from '@/lib/tmux/tmux';
 import { sendMessageWithSubmitVerification } from '@/lib/cli-tools/submit-verified-sender';
 import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
 import { LIVENESS_CONFIRM_DELAY_MS } from '@/config/cli-tool-timing-config';

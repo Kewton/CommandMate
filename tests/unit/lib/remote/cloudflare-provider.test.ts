@@ -80,6 +80,11 @@ import {
   type QuickTunnelProcess,
 } from '@/lib/remote/cloudflare';
 import type { RemoteHandle } from '@/lib/remote/types';
+import { afterEach } from 'vitest';
+import { EventEmitter } from 'events';
+import type { ChildProcess } from 'child_process';
+import { existsSync } from 'fs';
+import * as cloudflareModule from '@/lib/remote/cloudflare';
 
 // ---------------------------------------------------------------------------
 // Fixtures captured from the live U-3 run (cloudflared 2025.4.0, 2026-08-29)
@@ -136,15 +141,18 @@ interface FakeCloudflared {
   writeStderr: (text: string) => void;
 }
 
+type ExitListener = (code: number | null, signal: NodeJS.Signals | null) => void;
+
 function fakeCloudflared(options: { pid?: number | undefined } = {}): FakeCloudflared {
-  const exitListeners: ((code: number | null, signal: NodeJS.Signals | null) => void)[] = [];
+  const exitListeners: ExitListener[] = [];
   const killed: NodeJS.Signals[] = [];
   let unrefs = 0;
 
   const child: QuickTunnelProcess = {
     pid: 'pid' in options ? options.pid : 4242,
-    once(_event: 'exit', listener) {
-      exitListeners.push(listener);
+    once(event: 'exit' | 'error', listener: ExitListener | ((error: Error) => void)) {
+      // This fake never errors, so only the `exit` listeners are kept.
+      if (event === 'exit') exitListeners.push(listener as ExitListener);
       return child;
     },
     kill(signal: NodeJS.Signals = 'SIGTERM') {
@@ -206,8 +214,20 @@ afterAll(() => {
   rmSync(TEST_STATE_DIR, { recursive: true, force: true });
 });
 
+/**
+ * Never the shipped inspector: the made-up PIDs in this file would otherwise be
+ * looked up among this machine's real processes. The first look finds our own
+ * tunnel, and every later one finds it gone.
+ */
 function testDeps(overrides: Partial<CloudflareProviderDeps> = {}): Partial<CloudflareProviderDeps> {
+  let looks = 0;
   return {
+    inspectTunnel: () => {
+      looks += 1;
+      return looks === 1 ? 'ours' : 'gone';
+    },
+    // Short, because most fakes here never report an exit.
+    exitWait: { limitMs: 20, pollMs: 1 },
     findFreePort: async () => 45678,
     fetchHostname: async () => null,
     resolveStateDir: () => TEST_STATE_DIR,
@@ -989,9 +1009,10 @@ describe('stop() (design §6.3, §6.4)', () => {
   });
 
   it('really does signal a real process, detached, in its own group', async () => {
-    // Everything above goes through the `kill` seam. This one uses the shipped
-    // Provider and a live child, so "the default is wired to process.kill" is
-    // measured rather than assumed.
+    // Everything above goes through the `kill` seam. This one leaves `kill` at
+    // its default and uses a live child, so "the default is wired to
+    // process.kill" is measured rather than assumed. Only the look at the PID is
+    // replaced, because this child is not started with our pidfile.
     //
     // Spawned `detached` because Issue #2146 made the real child detached, and
     // detaching moves a process into its own group. `stop()` signals a POSITIVE
@@ -1002,13 +1023,20 @@ describe('stop() (design §6.3, §6.4)', () => {
       stdio: 'ignore',
     });
     child.unref();
+    let exited = false;
     const exitSignal = new Promise<NodeJS.Signals | null>((resolve) => {
-      child.once('exit', (_code, signal) => resolve(signal));
+      child.once('exit', (_code, signal) => {
+        exited = true;
+        resolve(signal);
+      });
     });
     await new Promise<void>((resolve) => child.once('spawn', resolve));
     expect(child.pid).toBeGreaterThan(0);
 
-    const outcome = await cloudflareProvider.stop({
+    const provider = createCloudflareProvider({
+      inspectTunnel: () => (exited ? 'gone' : 'ours'),
+    });
+    const outcome = await provider.stop({
       provider: 'cloudflare-quick',
       url: `https://${MEASURED_HOSTNAME}`,
       owned: { pid: child.pid ?? -1, revert: null },
@@ -1036,4 +1064,708 @@ describe('findFreeLoopbackPort', () => {
     const second = await findFreeLoopbackPort();
     expect(Number.isInteger(second)).toBe(true);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Closing what was opened, and only that
+// ---------------------------------------------------------------------------
+
+describe('Tunnel の手がかり・後始末・本人確かめ（Issue #5020）', () => {
+  type Verdict = 'ours' | 'other' | 'gone' | 'unknown';
+
+  /** Parts the Provider takes from Issue #5020 on; carried here until its type has them. */
+  interface CloseDeps {
+    inspectTunnel: (pid: number, pidfile: string) => Verdict;
+    exitWait: ExitWait;
+  }
+
+  interface ExitWait {
+    limitMs: number;
+    pollMs: number;
+    /** The limit for `stop()`, which may have to wait for open connections to drain. */
+    stopLimitMs?: number;
+  }
+
+  const FAKE_PID = 45020;
+  const OWN_PIDFILE = join(TEST_STATE_DIR, 'cloudflared.pid');
+  const HOSTNAME = 'fake-words-for-tests.trycloudflare.com';
+  const CAP_MS = 3_000;
+  const NO_MARK = '印なし';
+
+  const deps5020 = (
+    overrides: Partial<CloudflareProviderDeps> & Partial<CloseDeps>,
+  ): Partial<CloudflareProviderDeps> => ({
+    ...testDeps({ timing: { urlWaitMs: 1_500, metricsPreferenceMs: 60_000, pollIntervalMs: 1 } }),
+    ...overrides,
+  });
+
+  const turns = async (count: number): Promise<void> => {
+    for (let turn = 0; turn < count; turn += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+
+  type Outcome<T> = { value: T } | { message: string; closed: unknown };
+
+  /** What a call came to: its value, its error, or that it did not end. */
+  async function settle<T>(run: Promise<T>): Promise<Outcome<T>> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<{ message: string; closed: unknown }>((resolve) => {
+      timer = setTimeout(() => resolve({ message: '終わらなかった', closed: NO_MARK }), CAP_MS);
+    });
+    const ended = run.then(
+      (value) => ({ value }),
+      (error: unknown) => ({
+        message: error instanceof Error ? error.message : String(error),
+        closed: (error as { closed?: unknown }).closed ?? NO_MARK,
+      }),
+    );
+    try {
+      return await Promise.race([ended, cap]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  interface TunnelScene {
+    /** What happened, in order, up to the moment `start()` answered. */
+    events: string[];
+    owned: Array<{ handle: RemoteHandle; queriesBefore: number }>;
+    queries: () => number;
+    run: (options?: { ownedThrows?: string }) => Promise<Outcome<RemoteHandle>>;
+  }
+
+  /** One `start()` over a child that ends on SIGTERM, or never. */
+  function scene(options: {
+    exits: boolean;
+    abortAt?: 'free-port' | 'first-query';
+    urlFromQuery?: number;
+    urlWaitMs?: number;
+    stopLimitMs?: number;
+  }): TunnelScene {
+    const exitWait: ExitWait = { limitMs: options.exits ? 1_000 : 40, pollMs: 1 };
+    if (options.stopLimitMs !== undefined) exitWait.stopLimitMs = options.stopLimitMs;
+    const controller = new AbortController();
+    const events: string[] = [];
+    const owned: TunnelScene['owned'] = [];
+    let queries = 0;
+    const emitter = new EventEmitter();
+    const onSignal = (signal: string): void => {
+      events.push(signal);
+      if (!options.exits) return;
+      setTimeout(() => {
+        events.push('子の終わり');
+        emitter.emit('exit', null, signal);
+      }, 20);
+    };
+    const child = Object.assign(emitter, {
+      pid: FAKE_PID,
+      kill: (signal: string = 'SIGTERM'): boolean => {
+        onSignal(signal);
+        return true;
+      },
+      unref: (): void => undefined,
+    }) as unknown as QuickTunnelProcess;
+
+    const provider = createCloudflareProvider(
+      deps5020({
+        spawn: () => {
+          events.push('起こす');
+          return child;
+        },
+        kill: (_pid, signal) => onSignal(signal),
+        findFreePort: async () => {
+          if (options.abortAt === 'free-port') controller.abort();
+          return 45678;
+        },
+        fetchHostname: async () => {
+          queries += 1;
+          if (options.abortAt === 'first-query' && queries === 1) controller.abort();
+          return options.urlFromQuery !== undefined && queries >= options.urlFromQuery
+            ? HOSTNAME
+            : null;
+        },
+        timing: {
+          urlWaitMs: options.urlWaitMs ?? 1_500,
+          metricsPreferenceMs: 60_000,
+          pollIntervalMs: 1,
+        },
+        inspectTunnel: () => 'ours',
+        exitWait,
+      }),
+    );
+
+    return {
+      events,
+      owned,
+      queries: () => queries,
+      run: async (runOptions = {}) => {
+        const startOptions = {
+          port: 39480,
+          signal: controller.signal,
+          onOwned: (handle: RemoteHandle): void => {
+            owned.push({ handle, queriesBefore: queries });
+            if (runOptions.ownedThrows !== undefined) throw new Error(runOptions.ownedThrows);
+          },
+        };
+        const outcome = await settle(provider.start(startOptions));
+        // Freeze the list here: what happens after the answer is too late to count.
+        const atAnswer = [...events];
+        await new Promise<void>((resolve) => setTimeout(resolve, 40));
+        events.splice(0, events.length, ...atAnswer);
+        return outcome;
+      },
+    };
+  }
+
+  const ownedHandle = (pid: number, url: string): RemoteHandle => ({
+    provider: 'cloudflare-quick',
+    url,
+    owned: { pid, revert: null },
+    preexisting: null,
+  });
+
+  // --- start() ---------------------------------------------------------------
+
+  it('番号を得たら、URL を問い合わせる前に、空の URL の手がかりを 1 回だけ渡す', async () => {
+    const tunnel = scene({ exits: true, urlFromQuery: 3 });
+    const outcome = await tunnel.run();
+    expect({ outcome, owned: tunnel.owned }).toStrictEqual({
+      outcome: { value: ownedHandle(FAKE_PID, `https://${HOSTNAME}`) },
+      owned: [{ handle: ownedHandle(FAKE_PID, ''), queriesBefore: 0 }],
+    });
+  });
+
+  it('URL を待つ間の中断は、SIGTERM を 1 回送り、子の終わりを見てから投げる', async () => {
+    const tunnel = scene({ exits: true, abortAt: 'first-query', urlFromQuery: 50 });
+    const outcome = await tunnel.run();
+    expect({ outcome, events: tunnel.events }).toStrictEqual({
+      outcome: {
+        message: 'cloudflare-quick: aborted while waiting for the public URL',
+        closed: true,
+      },
+      events: ['起こす', 'SIGTERM', '子の終わり'],
+    });
+  });
+
+  it('URL が出ないまま時間が過ぎた時も、子の終わりを見てから、元の文で投げる', async () => {
+    const tunnel = scene({ exits: true, urlWaitMs: 20 });
+    const outcome = await tunnel.run();
+    expect({ outcome, events: tunnel.events }).toStrictEqual({
+      outcome: { message: 'cloudflare-quick: no public URL after 20ms', closed: true },
+      events: ['起こす', 'SIGTERM', '子の終わり'],
+    });
+  });
+
+  it('SIGTERM の後も子が終わらない時は、もう 1 回送らず、閉じていないと言って投げる', async () => {
+    const tunnel = scene({ exits: false, abortAt: 'first-query', urlFromQuery: 50 });
+    const outcome = await tunnel.run();
+    expect({ outcome, events: tunnel.events }).toStrictEqual({
+      outcome: {
+        message: 'cloudflare-quick: aborted while waiting for the public URL',
+        closed: false,
+      },
+      events: ['起こす', 'SIGTERM'],
+    });
+  });
+
+  it('空き口を探す間に中断された時は、起こさず、ふつうの誤りで投げる', async () => {
+    const tunnel = scene({ exits: true, abortAt: 'free-port', urlFromQuery: 1 });
+    const outcome = await tunnel.run();
+    expect({
+      threw: 'message' in outcome,
+      closed: 'closed' in outcome ? outcome.closed : NO_MARK,
+      events: tunnel.events,
+      owned: tunnel.owned.length,
+    }).toStrictEqual({ threw: true, closed: NO_MARK, events: [], owned: 0 });
+  });
+
+  for (const row of [
+    { exits: true, label: '子を閉じてから', events: ['起こす', 'SIGTERM', '子の終わり'] },
+    { exits: false, label: '子が終わらなければ閉じていないと言って', events: ['起こす', 'SIGTERM'] },
+  ]) {
+    it(`手がかりを受ける側が投げた時は、URL を問い合わせず、${row.label}、その文で投げる`, async () => {
+      const tunnel = scene({ exits: row.exits, urlFromQuery: 1 });
+      const outcome = await tunnel.run({ ownedThrows: 'fake record failure' });
+      expect({ outcome, events: tunnel.events, queries: tunnel.queries() }).toStrictEqual({
+        outcome: { message: 'fake record failure', closed: row.exits },
+        events: row.events,
+        queries: 0,
+      });
+    });
+  }
+
+  // --- the child's `error` event ---------------------------------------------
+
+  /** A child that reports an error a moment after it was spawned. */
+  function erringChild(pid: number | undefined): { child: QuickTunnelProcess; heard: string[] } {
+    const heard: string[] = [];
+    const emitter = new EventEmitter();
+    const child = Object.assign(emitter, {
+      pid,
+      kill: (): boolean => true,
+      unref: (): void => undefined,
+    }) as unknown as QuickTunnelProcess;
+    setImmediate(() => {
+      // Without a listener `emit` throws, which is the uncaught exception of a real child.
+      if (emitter.listenerCount('error') === 0) {
+        heard.push('聞き手なし');
+        return;
+      }
+      emitter.emit('error', Object.assign(new Error('spawn cloudflared ENOENT'), { code: 'ENOENT' }));
+      heard.push('聞いた');
+    });
+    return { child, heard };
+  }
+
+  it('起こせなかった子が後から error を出しても、今の文で投げ、捕まらない例外にならない', async () => {
+    let erring: ReturnType<typeof erringChild> | undefined;
+    const provider = createCloudflareProvider(
+      deps5020({
+        spawn: () => {
+          erring = erringChild(undefined);
+          return erring.child;
+        },
+      }),
+    );
+    const outcome = await settle(provider.start({ port: 39480, signal: liveSignal() }));
+    await turns(3);
+    expect({ outcome, heard: erring?.heard }).toStrictEqual({
+      outcome: {
+        message: 'cloudflare-quick: cloudflared could not be started (no pid)',
+        closed: NO_MARK,
+      },
+      heard: ['聞いた'],
+    });
+  });
+
+  it('起こせた子が公開の後に error を出しても、捕まらない例外にならない', async () => {
+    let erring: ReturnType<typeof erringChild> | undefined;
+    const provider = createCloudflareProvider(
+      deps5020({
+        spawn: () => {
+          erring = erringChild(FAKE_PID);
+          return erring.child;
+        },
+        fetchHostname: async () => HOSTNAME,
+      }),
+    );
+    const outcome = await settle(provider.start({ port: 39480, signal: liveSignal() }));
+    await turns(3);
+    expect({ outcome, heard: erring?.heard }).toStrictEqual({
+      outcome: { value: ownedHandle(FAKE_PID, `https://${HOSTNAME}`) },
+      heard: ['聞いた'],
+    });
+  });
+
+  // --- stop() ------------------------------------------------------------------
+
+  /** Run `stop()` with a scripted inspector; its last answer repeats. */
+  async function stopWith(
+    verdicts: readonly Verdict[],
+    kill: () => void = () => undefined,
+  ): Promise<Record<string, unknown>> {
+    const signals: Array<[number, string]> = [];
+    const inspected: Array<[number, string]> = [];
+    const provider = createCloudflareProvider(
+      deps5020({
+        kill: (pid, signal) => {
+          signals.push([pid, signal]);
+          kill();
+        },
+        inspectTunnel: (pid, pidfile) => {
+          inspected.push([pid, pidfile]);
+          return verdicts[Math.min(inspected.length, verdicts.length) - 1];
+        },
+        exitWait: { limitMs: 40, pollMs: 1 },
+      }),
+    );
+    const outcome = await settle(provider.stop(ownedHandle(FAKE_PID, `https://${HOSTNAME}`)));
+    return {
+      signals,
+      reverted: 'value' in outcome ? outcome.value.reverted : outcome.message,
+      warnings: 'value' in outcome ? outcome.value.warnings.length : outcome.message,
+      warnedPid:
+        'value' in outcome && outcome.value.warnings.some((line) => line.includes(String(FAKE_PID))),
+      inspections: inspected.length,
+      asked: inspected[0] ?? '見ていない',
+    };
+  }
+
+  const ASKED = [FAKE_PID, OWN_PIDFILE];
+
+  for (const [verdict, label] of [
+    ['other', '別のプロセス'],
+    ['gone', 'もう居ない番号'],
+  ] as const) {
+    it(`stop: ${label}には信号を送らず、済みとして何も言わない`, async () => {
+      expect(await stopWith([verdict])).toStrictEqual({
+        signals: [],
+        reverted: true,
+        warnings: 0,
+        warnedPid: false,
+        inspections: 1,
+        asked: ASKED,
+      });
+    });
+  }
+
+  it('stop: 見分けられない番号には信号を送らず、番号を入れた警告 1 つで済みにしない', async () => {
+    const { inspections: _inspections, ...seen } = await stopWith(['unknown']);
+    expect(seen).toStrictEqual({
+      signals: [],
+      reverted: false,
+      warnings: 1,
+      warnedPid: true,
+      asked: ASKED,
+    });
+  });
+
+  it('stop: 自分の子には SIGTERM を 1 回送り、居なくなるまで待つ', async () => {
+    expect(await stopWith(['ours', 'ours', 'unknown', 'gone'])).toStrictEqual({
+      signals: [[FAKE_PID, 'SIGTERM']],
+      reverted: true,
+      warnings: 0,
+      warnedPid: false,
+      inspections: 4,
+      asked: ASKED,
+    });
+  });
+
+  for (const after of ['ours', 'unknown'] as const) {
+    it(`stop: 信号の後も ${after} のままなら、上限で済みにしない`, async () => {
+      const seen = await stopWith(['ours', after]);
+      expect({
+        signals: seen.signals,
+        reverted: seen.reverted,
+        keptLooking: Number(seen.inspections) > 2,
+      }).toStrictEqual({ signals: [[FAKE_PID, 'SIGTERM']], reverted: false, keptLooking: true });
+    });
+  }
+
+  it('stop: 信号を送れない時は、待たずに警告 1 つで済みにしない', async () => {
+    const seen = await stopWith(['ours'], () => {
+      throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+    });
+    expect(seen).toStrictEqual({
+      signals: [[FAKE_PID, 'SIGTERM']],
+      reverted: false,
+      warnings: 1,
+      warnedPid: true,
+      inspections: 1,
+      asked: ASKED,
+    });
+  });
+
+  // --- how long each of the two waits -------------------------------------------
+
+  it('既定の待ちの上限は、公開の途中の片付けが 10 秒、stop が 35 秒', () => {
+    const shipped: ExitWait = cloudflareModule.defaultCloudflareDeps.exitWait;
+    expect({
+      limitMs: shipped.limitMs,
+      stopLimitMs: shipped.stopLimitMs ?? '無い',
+    }).toStrictEqual({ limitMs: 10_000, stopLimitMs: 35_000 });
+  });
+
+  it('stop: 途中の片付けの上限を過ぎても、stop の上限の前に終われば済みとする', async () => {
+    let goneAt = Number.POSITIVE_INFINITY;
+    const signals: Array<[number, string]> = [];
+    const provider = createCloudflareProvider(
+      deps5020({
+        kill: (pid, signal) => {
+          signals.push([pid, signal]);
+          goneAt = Date.now() + 300;
+        },
+        inspectTunnel: () => (Date.now() >= goneAt ? 'gone' : 'ours'),
+        exitWait: { limitMs: 20, stopLimitMs: 2_500, pollMs: 1 },
+      }),
+    );
+    const outcome = await settle(provider.stop(ownedHandle(FAKE_PID, `https://${HOSTNAME}`)));
+    expect({ outcome, signals }).toStrictEqual({
+      outcome: { value: { reverted: true, skipped: [], warnings: [] } },
+      signals: [[FAKE_PID, 'SIGTERM']],
+    });
+  });
+
+  it('[対照] start の片付けは、子が終わらなくても、stop の上限までは待たない', async () => {
+    const tunnel = scene({
+      exits: false,
+      abortAt: 'first-query',
+      urlFromQuery: 50,
+      stopLimitMs: 30_000,
+    });
+    const outcome = await tunnel.run();
+    expect({ outcome, events: tunnel.events }).toStrictEqual({
+      outcome: {
+        message: 'cloudflare-quick: aborted while waiting for the public URL',
+        closed: false,
+      },
+      events: ['起こす', 'SIGTERM'],
+    });
+  });
+
+  // --- the shipped inspector, against children this file started ----------------
+
+  const children: ChildProcess[] = [];
+
+  /** Sleeps up to 60 seconds. On SIGTERM it takes a moment, leaves a note, and ends. */
+  const SLEEPER = [
+    "const { writeFileSync } = require('fs');",
+    "process.on('SIGTERM', () => setTimeout(() => {",
+    "  writeFileSync(process.env.NOTE_DIR + '/ended', '');",
+    '  process.exit(0);',
+    '}, 150));',
+    'setTimeout(() => process.exit(0), 60000);',
+    "writeFileSync(process.env.NOTE_DIR + '/ready', '');",
+  ].join('\n');
+
+  async function startSleeper(
+    scriptName: string,
+    args: readonly string[],
+  ): Promise<{ child: ChildProcess; pid: number; ended: () => boolean }> {
+    const noteDir = mkdtempSync(join(TEST_STATE_DIR, 'child-'));
+    const script = join(noteDir, scriptName);
+    writeFileSync(script, SLEEPER);
+    const child = realSpawn(process.execPath, [script, ...args], {
+      stdio: 'ignore',
+      env: { ...process.env, NOTE_DIR: noteDir },
+    });
+    children.push(child);
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(join(noteDir, 'ready')) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    return { child, pid: child.pid ?? -1, ended: () => existsSync(join(noteDir, 'ended')) };
+  }
+
+  async function endChild(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    child.kill('SIGKILL');
+    await exited;
+  }
+
+  afterEach(async () => {
+    for (const child of children.splice(0)) await endChild(child);
+  });
+
+  /** The shipped inspector's answer, or that there is none yet. */
+  function shippedInspect(pid: number): unknown {
+    const inspect = (cloudflareModule as unknown as Record<string, unknown>)
+      .inspectCloudflareTunnel;
+    if (typeof inspect !== 'function') return `関数が無い (${typeof inspect})`;
+    return (inspect as (pid: number, pidfile: string) => unknown)(pid, OWN_PIDFILE);
+  }
+
+  const REAL_ROW_TIMEOUT_MS = 60_000;
+
+  it(
+    '既定の見方: 自分の子の引数だけで見分け、命令の名は問わない',
+    async () => {
+      const elsewhere = join(TEST_STATE_DIR, 'elsewhere', 'cloudflared.pid');
+      const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
+      const otherPath = await startSleeper('cloudflared.cjs', ['--pidfile', elsewhere]);
+      const nameOnly = await startSleeper('cloudflared.cjs', []);
+      const flagOnly = await startSleeper('sleeper.cjs', ['--pidfile', join(TEST_STATE_DIR, 'x.pid')]);
+      const unrelated = await startSleeper('sleeper.cjs', []);
+      const finished = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
+      await endChild(finished.child);
+
+      expect({
+        '包みの script に自分の道': shippedInspect(wrapped.pid),
+        '名は cloudflared で、道が違う': shippedInspect(otherPath.pid),
+        '名が cloudflared なだけ': shippedInspect(nameOnly.pid),
+        '--pidfile だけ在り、道が違う': shippedInspect(flagOnly.pid),
+        'どちらの字も無い': shippedInspect(unrelated.pid),
+        '終わって回収された': shippedInspect(finished.pid),
+        '番号 1': shippedInspect(1),
+        '整数でない番号': shippedInspect(1.5),
+      }).toStrictEqual({
+        '包みの script に自分の道': 'ours',
+        '名は cloudflared で、道が違う': 'unknown',
+        '名が cloudflared なだけ': 'unknown',
+        '--pidfile だけ在り、道が違う': 'unknown',
+        'どちらの字も無い': 'other',
+        '終わって回収された': 'gone',
+        '番号 1': 'unknown',
+        '整数でない番号': 'unknown',
+      });
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
+
+  it.skipIf(process.platform === 'linux')(
+    '既定の見方: ps が見つからない PATH では、居ないとも自分の物とも言わない',
+    async () => {
+      const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
+      const emptyDir = mkdtempSync(join(TEST_STATE_DIR, 'no-ps-'));
+      const savedPath = process.env.PATH;
+      let answer: unknown;
+      try {
+        process.env.PATH = emptyDir;
+        answer = shippedInspect(wrapped.pid);
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH;
+        else process.env.PATH = savedPath;
+      }
+      expect(answer).toBe('unknown');
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
+
+  const quoteForSh = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
+
+  /**
+   * The shipped inspector's answer with a fake `ps` as the only command on PATH.
+   * `trouble` runs before the fake answers `text`; `$seen` is a file it may leave.
+   */
+  function inspectWithFakePs(
+    pid: number,
+    text: string,
+    trouble = ':',
+  ): { answer: unknown; calls: number; locales: string[] } {
+    const dir = mkdtempSync(join(TEST_STATE_DIR, 'fake-ps-'));
+    const callLog = join(dir, 'calls');
+    writeFileSync(callLog, '');
+    writeFileSync(
+      join(dir, 'ps'),
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$LC_ALL" >> ${quoteForSh(callLog)}`,
+        `seen=${quoteForSh(join(dir, 'seen'))}`,
+        trouble,
+        `printf '%s\\n' ${quoteForSh(text)}`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const savedPath = process.env.PATH;
+    let answer: unknown;
+    try {
+      process.env.PATH = dir;
+      answer = shippedInspect(pid);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
+    const locales = readFileSync(callLog, 'utf-8').split('\n').slice(0, -1);
+    return { answer, calls: locales.length, locales };
+  }
+
+  const OWN_COMMAND = `cloudflared tunnel --pidfile ${OWN_PIDFILE}`;
+
+  // The second Ctrl+C reaches `ps` as well. Here it signals only itself (`$$`).
+  for (const row of [
+    {
+      title: '既定の見方: ps が 1 回目だけ信号で終わった時は、見直して自分の物と言う',
+      trouble: 'if [ ! -e "$seen" ]; then : > "$seen"; kill -TERM $$; fi',
+      expected: { answer: 'ours', calls: 2 },
+    },
+    {
+      title: '既定の見方: ps がずっと信号で終わる時は、3 回で止めて、分からないと言う',
+      trouble: 'kill -TERM $$',
+      expected: { answer: 'unknown', calls: 3 },
+    },
+    {
+      title: '[対照] 既定の見方: ps が番号 1 で失敗した時は、見直さずに、分からないと言う',
+      trouble: 'exit 1',
+      expected: { answer: 'unknown', calls: 1 },
+    },
+  ]) {
+    it.skipIf(process.platform === 'linux')(
+      row.title,
+      async () => {
+        const sleeper = await startSleeper('sleeper.cjs', []);
+        const { answer, calls } = inspectWithFakePs(sleeper.pid, OWN_COMMAND, row.trouble);
+        expect({ answer, calls }).toStrictEqual(row.expected);
+      },
+      REAL_ROW_TIMEOUT_MS,
+    );
+  }
+
+  it.skipIf(process.platform === 'linux')(
+    '[対照] 既定の見方: ps の字では、道が終わったと分かる時だけ自分の物と言い、ps を UTF-8 で呼ぶ',
+    async () => {
+      const { pid } = await startSleeper('sleeper.cjs', []);
+      const longerPath = inspectWithFakePs(pid, `${OWN_COMMAND}.old`);
+      const flagAfter = inspectWithFakePs(pid, `${OWN_COMMAND} --loglevel info`);
+      const wordAfter = inspectWithFakePs(pid, `${OWN_COMMAND} extra`);
+      expect({
+        '自分の道で始まる長い道': longerPath.answer,
+        '道の後ろに別の引数': flagAfter.answer,
+        '道の後ろに引数でない字': wordAfter.answer,
+        locales: [...longerPath.locales, ...flagAfter.locales, ...wordAfter.locales],
+      }).toStrictEqual({
+        '自分の道で始まる長い道': 'unknown',
+        '道の後ろに別の引数': 'ours',
+        '道の後ろに引数でない字': 'unknown',
+        locales: ['C.UTF-8', 'C.UTF-8', 'C.UTF-8'],
+      });
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
+
+  it('Linux の状態の字: Z と X だけを終わったと読み、名の中の字に惑わされない', () => {
+    const read = (cloudflareModule as unknown as Record<string, unknown>).isExitedProcState;
+    const verdictOf = (stat: string): unknown =>
+      typeof read === 'function'
+        ? (read as (stat: string) => unknown)(stat)
+        : `関数が無い (${typeof read})`;
+    expect({
+      Z: verdictOf('45020 (cloudflared) Z 1 45020 45020 0 -1 4194304 0 0'),
+      X: verdictOf('45020 (cloudflared) X 1 45020 45020 0 -1 4194304 0 0'),
+      S: verdictOf('45020 (cloudflared) S 1 45020 45020 0 -1 4194304 0 0'),
+      R: verdictOf('45020 (cloudflared) R 1 45020 45020 0 -1 4194304 0 0'),
+      '名に ) Z が在る S': verdictOf('45020 (odd) Z name) S 1 45020 45020 0 -1 4194304 0 0'),
+    }).toStrictEqual({ Z: true, X: true, S: false, R: false, '名に ) Z が在る S': false });
+  });
+
+  /** `stop()` with the shipped inspector. Signals reach only the pid given as `own`. */
+  async function stopShipped(pid: number, own: number | null): Promise<Record<string, unknown>> {
+    const signals: Array<[number, string]> = [];
+    const provider = createCloudflareProvider(
+      deps5020({
+        kill: (target, signal) => {
+          signals.push([target, signal]);
+          if (own !== null && target === own) process.kill(own, signal);
+        },
+        inspectTunnel: cloudflareModule.inspectCloudflareTunnel,
+        exitWait: { limitMs: 10_000, pollMs: 10 },
+      }),
+    );
+    const outcome = await provider.stop(ownedHandle(pid, `https://${HOSTNAME}`));
+    return { signals, reverted: outcome.reverted, warnings: outcome.warnings.length };
+  }
+
+  it(
+    'stop: 番号 1 と、道の違う cloudflared には信号を送らず、済みにしない',
+    async () => {
+      const otherPath = await startSleeper('cloudflared.cjs', [
+        '--pidfile',
+        join(TEST_STATE_DIR, 'elsewhere', 'cloudflared.pid'),
+      ]);
+      const refused = { signals: [], reverted: false, warnings: 1 };
+      expect({
+        '番号 1': await stopShipped(1, null),
+        '道の違う cloudflared': await stopShipped(otherPath.pid, null),
+      }).toStrictEqual({ '番号 1': refused, '道の違う cloudflared': refused });
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
+
+  it(
+    'stop: script の包みで動く自分の子へ SIGTERM を 1 回送り、終わってから返る',
+    async () => {
+      const wrapped = await startSleeper('wrapper.cjs', ['--pidfile', OWN_PIDFILE]);
+      const seen = await stopShipped(wrapped.pid, wrapped.pid);
+      expect({ ...seen, endedWhenAnswered: wrapped.ended() }).toStrictEqual({
+        signals: [[wrapped.pid, 'SIGTERM']],
+        reverted: true,
+        warnings: 0,
+        endedWhenAnswered: true,
+      });
+    },
+    REAL_ROW_TIMEOUT_MS,
+  );
 });

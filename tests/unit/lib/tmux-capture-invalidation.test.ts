@@ -12,6 +12,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // Module mocks (must be before imports)
 // =========================================================================
 
+/** Issue #4759: what `paste-buffer` does to the mocked pane, while a test sets it. */
+const pane = vi.hoisted(() => ({ onPaste: null as (() => void) | null }));
+
 // Mock tmux module
 // capturePane returns a Claude prompt pattern so sendMessageToClaude doesn't wait
 vi.mock('@/lib/tmux/tmux', () => ({
@@ -29,6 +32,8 @@ vi.mock('@/lib/tmux/tmux', () => ({
   clearComposerLine: vi.fn().mockResolvedValue(undefined),
   killSession: vi.fn().mockResolvedValue(true),
   listSessions: vi.fn().mockResolvedValue([]),
+  // Issue #4759: the sender names the pane of a `paste-buffer` with it.
+  exactTarget: (name: string) => `=${name}:`,
 }));
 
 // Issue #1977: every wait in `src/config/cli-tool-timing-config.ts` is a real
@@ -83,10 +88,11 @@ vi.mock('child_process', () => ({
     }
     return {};
   }),
-  execFile: vi.fn((_cmd: string, _args: string[], _opts: unknown, cb?: unknown) => {
+  execFile: vi.fn((_cmd: string, args: string[], _opts: unknown, cb?: unknown) => {
     if (typeof _opts === 'function') {
       cb = _opts;
     }
+    if (args[0] === 'paste-buffer') pane.onPaste?.();
     const callback = cb as (err: Error | null, result: { stdout: string; stderr: string }) => void;
     callback(null, { stdout: '', stderr: '' });
     return {};
@@ -196,6 +202,10 @@ describe('tmux capture cache invalidation (Issue #405)', () => {
       vi.mocked(sendKeys).mockImplementation(async () => {
         typed = true;
       });
+      // Issue #4759: a pasted body is drawn there too.
+      pane.onPaste = () => {
+        typed = true;
+      };
       vi.mocked(sendSpecialKeys).mockImplementation(async () => {
         typed = false;
       });
@@ -207,6 +217,7 @@ describe('tmux capture cache invalidation (Issue #405)', () => {
         await codex.sendMessage('test-wt', 'hello');
         expect(invalidateCacheSpy).toHaveBeenCalledWith('mcbd-codex-test-wt');
       } finally {
+        pane.onPaste = null;
         vi.mocked(sendKeys).mockResolvedValue(undefined);
         vi.mocked(sendSpecialKeys).mockResolvedValue(undefined);
         vi.mocked(capturePane).mockResolvedValue('❯ \n› ');

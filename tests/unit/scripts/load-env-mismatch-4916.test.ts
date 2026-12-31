@@ -145,6 +145,7 @@ for _cm_a in "$@"; do
     -iTCP:*) _cm_port="\${_cm_a#-iTCP:}" ;;
   esac
 done
+_cm_printed=""
 if [ -n "\${FAKE_LSOF_MAP:-}" ]; then
   while IFS=: read -r _cm_mp _cm_mp_pid; do
     [ -n "$_cm_mp" ] || continue
@@ -153,6 +154,7 @@ if [ -n "\${FAKE_LSOF_MAP:-}" ]; then
       continue
     fi
     printf '%s\\n' "$_cm_mp_pid"
+    _cm_printed=1
   done <<EOF
 \${FAKE_LSOF_MAP}
 EOF
@@ -162,7 +164,19 @@ elif [ -n "\${FAKE_LSOF_PORT:-}" ] && [ "$_cm_port" = "$FAKE_LSOF_PORT" ] && [ -
       continue
     fi
     printf '%s\\n' "$_cm_p"
+    _cm_printed=1
   done
+fi
+if [ -z "$_cm_printed" ] && [ -n "\${FAKE_LSOF_PORT:-}" ] && [ "$_cm_port" = "$FAKE_LSOF_PORT" ] && [ -r logs/server.pid ]; then
+  _cm_started=$(head -1 logs/server.pid 2>/dev/null)
+  case "$_cm_started" in
+    ''|*[!0-9]*) ;;
+    *)
+      if ! { [ -f "$FAKE_STATE_DIR/killed" ] && grep -qx -- "$_cm_started" "$FAKE_STATE_DIR/killed"; }; then
+        printf '%s\\n' "$_cm_started"
+      fi
+      ;;
+  esac
 fi
 exit 0
 `;
@@ -834,7 +848,15 @@ function expectedStopCalls(pid: number, lsof: string): string[] {
 
 function expectedSuccessCalls(spec: ScriptSpec, sandbox: Sandbox, port: number, startedPid?: number): string[] {
   const lsof = lsofLine(port);
-  const tail = (pid: number): string[] => ['nohup npm start', 'npm start', 'sleep 1', 'sleep 3', `kill -0 ${pid}`];
+  const tail = (pid: number): string[] => [
+    'nohup npm start',
+    'npm start',
+    'sleep 1',
+    `kill -0 ${pid}`,
+    lsof,
+    'sleep 3',
+    `kill -0 ${pid}`,
+  ];
   switch (spec.id) {
     case 'stop.sh':
     case 'stop-server.sh':
@@ -2771,10 +2793,11 @@ describe('Issue #4916 r5: restart-nobuild uses the .env updated between stop and
         .filter((line) => line !== '');
       const oldLine = `lsof CM_DB_PATH=${base.CM_DB_PATH}|CM_ROOT_DIR=${base.CM_ROOT_DIR}`;
       const newLine = `lsof CM_DB_PATH=${updated.CM_DB_PATH}|CM_ROOT_DIR=${updated.CM_ROOT_DIR}`;
-      expect(lsofLines.slice(0, lsofLines.length - 1)).toEqual(
-        Array.from({ length: lsofLines.length - 1 }, () => oldLine),
+      expect(lsofLines).toHaveLength(4);
+      expect(lsofLines.slice(0, lsofLines.length - 2)).toEqual(
+        Array.from({ length: lsofLines.length - 2 }, () => oldLine),
       );
-      expect(lsofLines[lsofLines.length - 1]).toBe(newLine);
+      expect(lsofLines.slice(-2)).toEqual([newLine, newLine]);
     });
   }
 });

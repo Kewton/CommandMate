@@ -199,7 +199,7 @@ async function answerSpecialKeys(
   // Issue #2865: a same-named session another CommandMate server created is not ours.
   const ownership = await checkSessionOwnership(sessionName, worktree.path);
   if (ownership.verdict === 'foreign') {
-    return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+    return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath, ownership.unreadable), { status: 409 });
   }
   if (ownership.verdict === 'absent') {
     return NextResponse.json(

@@ -48,6 +48,17 @@
 export const AGENT_MARKDOWN_REQUEST_ID_PREFIX = 'oc-turn:';
 
 /**
+ * Prefix on `chat_messages.request_id` for an opencode turn that the next
+ * `user` message cut off while its last assistant message was still calling
+ * tools (Issue #4208).
+ *
+ * Deliberately contains no `-turn:`: the reply selectors match that shape, so
+ * this row is rendered as Markdown like `oc-turn:` (it is in the list below)
+ * but is never chosen as the answer to `ask` or `reply`.
+ */
+export const OPENCODE_PART_REQUEST_ID_PREFIX = 'oc-part:';
+
+/**
  * The same, for a turn read out of Claude Code's transcript JSONL (Issue #2121).
  *
  * A prefix of its own rather than a second use of `oc-turn:` because the marker
@@ -196,6 +207,7 @@ export const COMMAND_CODE_PROMPT_REQUEST_ID_PREFIX = 'command-code-prompt:';
  */
 export const AGENT_MARKDOWN_REQUEST_ID_PREFIXES: readonly string[] = [
   AGENT_MARKDOWN_REQUEST_ID_PREFIX,
+  OPENCODE_PART_REQUEST_ID_PREFIX,
   CLAUDE_MARKDOWN_REQUEST_ID_PREFIX,
   CODEX_MARKDOWN_REQUEST_ID_PREFIX,
   ANTIGRAVITY_MARKDOWN_REQUEST_ID_PREFIX,
@@ -234,6 +246,21 @@ export function isAgentAuthoredMarkdown(requestId: string | undefined | null): b
  */
 export function opencodeTurnRequestId(userMessageId: string): string {
   return `${AGENT_MARKDOWN_REQUEST_ID_PREFIX}${userMessageId}`;
+}
+
+/**
+ * The row id for an opencode turn that the next `user` message cut off while
+ * its last assistant message was still calling tools (Issue #4208).
+ *
+ * Named by the same user message id as {@link opencodeTurnRequestId}, with a
+ * prefix that does not contain `-turn:` so a relay or CLI reply reader does not
+ * take this partial turn as the answer. The row is otherwise rendered and
+ * ordered exactly like an `oc-turn:` row.
+ *
+ * @param userMessageId - `msg_…` of the turn's user message
+ */
+export function opencodePartRequestId(userMessageId: string): string {
+  return `${OPENCODE_PART_REQUEST_ID_PREFIX}${userMessageId}`;
 }
 
 /**

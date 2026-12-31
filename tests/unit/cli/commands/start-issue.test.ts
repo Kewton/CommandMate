@@ -73,6 +73,11 @@ vi.mock('../../../../src/cli/utils/security-logger', () => ({
   logSecurityEvent: vi.fn(),
 }));
 
+vi.mock('../../../../src/cli/utils/server-ready', () => ({
+  isPortInUse: vi.fn(async () => false),
+  waitForServer: vi.fn(async () => true),
+}));
+
 vi.mock('../../../../src/cli/utils/paths', () => ({
   getPackageRoot: vi.fn(() => '/mock/package/root'),
 }));
@@ -90,6 +95,13 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
   ),
 }));
 
+// Issue #5021: a start looks for sessions `commandmate remote` left open. None here: these paths
+// are the real `~/.commandmate`, and reading is not mocked.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
+
 import { runStart } from '../../../../src/cli/commands/start';
 import { ExitCode } from '../../../../src/cli/types';
 
@@ -99,9 +111,15 @@ const pidPath = (issueNo?: number) =>
     : path.join(homedir(), '.commandmate', '.commandmate.pid');
 
 describe('Start Command - Issue #136 Extensions', () => {
+  let isRunningCalls = 0;
+
   beforeEach(() => {
     vi.clearAllMocks();
-    daemon.isRunning.mockResolvedValue(false);
+    isRunningCalls = 0;
+    daemon.isRunning.mockImplementation(async () => {
+      isRunningCalls += 1;
+      return isRunningCalls > 1;
+    });
     daemon.getStatus.mockResolvedValue(null);
     daemon.start.mockResolvedValue(12345);
     resolvers.allocate.mockReturnValue(3135);

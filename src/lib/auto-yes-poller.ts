@@ -1051,6 +1051,16 @@ async function pollAutoYes(
       return;
     }
 
+    // Issue #5027: exactly `''` is a capture tmux did not answer, not a screen.
+    // Judged as one, it would read as "the question is gone" and let the same
+    // question be answered twice, restart the comparison the stop condition is
+    // made on so that old text counts as new, and end a run of errors that has
+    // not ended. So this tick decides nothing and leaves all three as they were.
+    if (rawOutput === '') {
+      scheduleNextPoll(generation);
+      return;
+    }
+
     if (pollerState!.waitingForSession) {
       pollerState!.waitingForSession = false;
       // Issue #3796: the session wait's tick ran here — read by the push gate.

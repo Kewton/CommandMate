@@ -149,20 +149,20 @@ commandmate-main       main                  idle     -                         
 ### REASON列の意味（Issue #1926）
 
 STATUS の**根拠**です。同じ `ready` でも「エージェントが composer に戻った」（`input_prompt`）と、
-画面が読めないまま出力が止まった状態（`no_recent_output`。こちらは `running` で表示されます）は
-別物で、これまで表からは区別できませんでした。
+画面を分類できないまま出力が止まった状態（`no_recent_output (no evidence)`）は別物で、
+STATUS だけでは区別できません。
 
 | 表示 | 意味 |
 |---|---|
 | `input_prompt` | composer（入力プロンプト）を検出した |
 | `thinking_indicator` | 思考インジケータを検出した |
 | `prompt_detected` | 確認プロンプトを解析できた |
-| `<reason> (no evidence)` | **肯定的証拠なし**（`statusEvidence: 'none'`）。STATUS はフォールバック値です。画面を分類できなかった場合（`running` で理由が `no_recent_output` / `unknown_frame` / `default`）のほか、分類はできたが肯定的な根拠が無い場合（例: どのツール別ルールも保証しない待機中の composer、`input_prompt`）にも付きます |
-| `-` | サーバーが理由を返さない。#1926 以前のサーバー／セッション未起動／そのツールに 2 つ以上のインスタンスがある（集約に単一の理由は無い）のいずれか |
+| `<reason> (no evidence)` | **肯定的証拠なし**（`statusEvidence: 'none'`）。STATUS はフォールバック値です。付くのは 3 つの場合です。①画面を分類できなかった（理由は `no_recent_output` / `unknown_frame` / `default`。STATUS はふつう `ready` で、codex の hook がターンの途中だと伝えている間は `running`）。②tmux が答えず、画面を読めなかった（理由と STATUS の出方は①と同じ。Issue #5027）。③分類はできたが肯定的な根拠が無い（例: どのツール別ルールも保証しない待機中の composer、`input_prompt`） |
+| `-` | サーバーが理由を返さない。#1926 以前のサーバー／セッション未起動／画面の取得に失敗した／そのツールに 2 つ以上のインスタンスがある（集約に単一の理由は無い）のいずれか |
 
-> `(no evidence)` の行は「完了した」ではありません。`commandmate capture <id> --pane` で
-> 生ペインを確認してください。同じ状態が 60 秒続くと `commandmate wait` は exit 10
-> （`type: 'unclassified'`）を返します。
+> `(no evidence)` の行は「完了した」とは言い切れません。`commandmate capture <id> --pane` で
+> 生ペインを確認してください。`commandmate wait` は、①が 60 秒続くと exit 10（`type: 'unclassified'`）、
+> ②のまま 60 秒を超えて読めなければ exit 99 で終わります。③は分類できた画面なので、どちらにもなりません。
 
 `--json` の値は**サーバーの行そのまま**で、理由と証拠は `sessionStatusByCli.<tool>` の下に入ります
 （トップレベルには足していません。`GET /api/worktrees` と一致させるためです）。
@@ -177,6 +177,7 @@ commandmate ls --json \
 | `sessionStatusByCli.<tool>.statusEvidence` | `'positive'`（何かが肯定的に確認した）／`'none'`（肯定的な裏付けが無い。読めなかった場合を含む） |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | スクレイパーの理由コード。作業中かどうか（`isProcessing`）にはエージェント自身の hook（`Stop` など）も `capture --json` と同じ規則で反映されるため、`Stop` の直後は作業中の行が画面に残っていても `isProcessing: false` になり、理由は `thinking_indicator` のままのことがあります（Issue #3377） |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | 最後に**肯定的に確認できた**状態とその時刻。サーバーのメモリ上に保持（TTL 30 分、再起動でクリア、セッション停止で破棄） |
+| `sessionStatusByCli.<tool>.heldSince` | tmux が答えない間に持ち越した状態の、確かめた時刻（epoch ms）。普段は付かない。`ls` の表には印が出ない（Issue #5027） |
 
 ### AUTO_YES列の意味（Issue #2575）
 
@@ -300,6 +301,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 |-----------|------|-----------|
 | `--instance <id>` | **送り先の推奨指定方法**。インスタンスID（`<agent>` または `<agent>-<n>`、例: `codex` / `claude-2`）。未起動なら自動起動 | エージェントのプライマリインスタンス |
 | `--agent <id>` | roster に無いインスタンスをアドホック起動するときの補助（claude, codex, gemini, vibe-local, opencode, copilot, antigravity, command-code, opencode-v2） | roster の値・worktree既定 |
+| `--allow-extra-session` | 開いている契約タスクのセッションと別の、止まっているセッションを起動しようとしたときの拒否（exit 36）を避ける（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)） | - |
 | `--register` | `--instance` で指定したセッションをroster（エージェントインスタンス一覧）に登録 | - |
 | `--model <model>` | 使うモデル（copilot / antigravity / claude / opencode-v2 のみ）。**copilot** はセッション内で切り替える。**antigravity・claude・opencode-v2 は起動フラグ**なので、この send がセッションを起動するときだけ効き、稼働中のセッションに渡すと 400 になる（切り替えるにはセッションを止めてから送り直す）。claude の値は別名（`sonnet` / `opus` / `opus[1m]`）か完全な ID（`claude-sonnet-5`）。opencode-v2 の値は `<providerID>/<modelID>#<variant>`（例 `opencode-go/deepseek-v4.1-flash#max`。variant は必須。[下の注](#opencode-v2-の---model)）。送り先（`--instance` か `--agent`）の指定が必須 | ツールの既定 |
 | `--auto-yes` | 送信前にAuto-Yesを有効化。送信の後に適用するとき（`--model` で後回しになるツール、ロールや固定つきで既に有効なとき）の失敗は、本文を送った後なので警告と exit 0 です。本文は送り直さず、警告のコマンドで有効化だけをやり直します。送信前の失敗はエラーで未送信です（Issue #4159） | - |
@@ -315,6 +317,27 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 > **待つ相手は worktree の既定エージェント**になり、Codex 用に切った worktree で黙って
 > Claude Code の完了を待つことになります。`--instance` は 5 コマンド全てが受け付けるため、
 > ワークフロー全体を同じフラグで書けます。
+
+### 契約タスクのセッションと別のセッションを起動しない（Issue #4863）
+
+作業木に env-clean の基準を持つ契約タスクが開いている（`running` / `waiting_input` / `verifying` / `failed` / `not_started`）とき、そのタスクのセッション以外の、動いていないセッションを `send` / `ask` で起こそうとすると、サーバーは起動も打鍵もせずに 409 `EXTRA_SESSION_REFUSED`（`sendOutcome: not_sent`）で断り、CLI は exit 36 で終わります（`ask --json` は `{ worktreeId, instanceId, cliToolId, sent: false, refusal }` を stdout に出します）。`--contract` 付きの送信、`ask --headless`、`--allow-extra-session` 付きの送信、開いているタスクが無い作業木への送信は今までどおり通ります。
+
+断りの最初の行は `Error [EXTRA_SESSION_REFUSED]: <理由>` です。理由はタスクの ID・状態・始めた日時・そのセッション名と、代わりの宛先（`--agent <道具> --instance <id>`）・`--allow-extra-session` を名指しします。そのタスクのセッションへ送るには、理由に書かれた `--agent <道具> --instance <id>` で送り直してください。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付けます（`ask --headless` では無視されます）。断りの前に済んだ段の行（`Relay registered:` など）は先に出ます。relay は取り下げ、`--note` の項目は閉じます。Auto-Yes は、この送信が入れたと確かめられた時だけ切り、確かめられない時（`--auto-yes` だけの送信など）は入ったままにして、切る命令を stderr に出します。
+
+`--allow-extra-session` を付けて起こしたセッションは、基準を取った時に無かった物なら、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得ます。
+
+限界:
+
+- 終わっても `running` のまま残ったタスクがあると断られ続けます。逃げ道は `--allow-extra-session` です
+- 前のワーカーのセッションも、そのタスクが開いている間は許す側に入ります
+- 名前を作れないタスク（知らない道具）と、基準のファイルが無いタスク（env-clean を使わない・30 日で消えた）は断る理由になりません
+- 起動の登録が済む前の短い間や、健康の確かめに落ちた claude の pane は「動いていない」と読まれ、断られ得ます（何も打っていません）
+- 基準を取った時に在った別のセッションでも、止まった後の起動し直しは断ります（env-clean は増えたと数えない）。逃げ道は `--allow-extra-session` です
+- タスクが `pending` の間（契約の本文を送り終えるまで）の起動は断りません。後の検証は落ち得ます
+- 判定の後、起動の途中でタスクが作られた時は断れません。後の検証は落ち得ます
+- 前の開いているタスクや `pending` のタスクのセッションへの送信は通りますが、今のタスクの検証は落ち得ます（env-clean が見逃すのは、検証するタスク 1 つのセッションだけ）
+- 画面・印の無い古い CLI・API を直に打つ script からの起動は断りません
+- `/multi-stage-issue-review`・`/multi-stage-design-review`・`/cause-analysis` などの台本は、契約のタスクが開いている作業木では exit 36 になり得ます（台本の直しは別の Issue）
 
 ### Antigravity への送信の柵（Issue #4437）
 
@@ -470,7 +493,7 @@ fail-open で、「人間が答えた」を示すイベントが届かない事�
 - `sendOutcome: not_sent`（本文の入力が始まっておらず、結果の分からない dispatch も残っていないときに止めた。dispatch の前か、最初の POST が 4xx で確実に断られた後）: **exit 34**。名簿を読み直してから送り直せます
 - `sendOutcome: unknown`（本文の入力が始まった後か、結果の分からない dispatch が残っているときに止めた）: exit 99 のまま。本文が届いているかもしれないので、先に `commandmate capture <worktree-id> --pane` で確かめます。結び付けた relay は取り下げません
 - stdout には何も足しません。stderr には今の再送の注意の行の後に `Error: <サーバーの文>` が 1 行出ます
-- `lastSend.reason` は `target-changed`。timer の失敗の理由は `[target_changed] …` で始まります。起動の途中で止めたときは、起動失敗の通知を出しません
+- `lastSend.reason` は `target-changed`。timer の失敗の理由は `[target_changed] …` で始まります（届いたか分からないときは、その前に `[delivery_unknown]` が付きます）。起動の途中で止めたときは、起動失敗の通知を出しません
 - relay の予約の喪失（500・`code` 無し）・`PROMPT_WAITING`・`roster_changed`（exit 31）・`TOOL_POLICY_DENIED`（exit 33）の答えは変わりません
 
 ### worktree ID の調べ方
@@ -718,6 +741,20 @@ sessionStatus=running && reason ∈ {no_recent_output, unknown_frame, default}
 立てないため従来どおり最初のポーリングで exit 0 になります。セッション自体が消えた場合も従来どおり
 exit 0 です。
 
+#### セッションの状態を読めない間は 60 秒まで待つ（Issue #5027）
+
+tmux が時間内に答えないと、サーバーはセッションが動いているかどうかを決められません。このとき「動いていない」とは答えず、
+503（`code` は `session_state_unreadable`）を返します。セッションは止めていません。`wait` はこの 503 に限って待ち続けます。
+
+- 最初の 503 から **60 秒**まで、5 秒おきに聞き直します。stderr に `Note: the state of the session on <id> cannot be read right now ...` を
+  1 行だけ出し、stdout には何も出しません。この間は完了と言わず、`--verify` の検証も始めません
+- 1 回でも読めたら、いつもの判定に戻ります。その後また読めなくなれば、60 秒を数え直します（知らせも 1 行出ます）
+- 60 秒を超えても読めなければ exit **99** で終わります。`capture` か画面で様子を見てから、もう一度 `wait` してください
+- `--timeout` / `--stall-timeout` が先に来れば、そちらが優先です（exit **124**）
+- 60 秒は固定で、変えるフラグはありません。別の `code` の 503 やほかのエラーは、これまでどおりすぐに終わります
+- `ask` の返答待ちも同じです（`ask` は `wait` と同じ待ち方を使います）。`ask` の送信そのものが 503 で断られたときは、待たずに exit 99 です
+- `ask` の**返答待ち**が 60 秒を超えて exit 99 で終わったときは、**依頼は届いています**。頼み直さず（2 回届きます）、`wait` か `capture` で続きを見てください
+
 #### バックグラウンド作業を残して止まったターンは保留される（Issue #2614 / #3430 / #3451）
 
 エージェントが「未完了のバックグラウンド作業（`schedule` のタイマー、バックグラウンドで走らせたコマンド、
@@ -729,7 +766,16 @@ exit 0 です。
 
 - 保留中は stderr に `ended its turn with background work still running` と出し、待機を続けます
   （完了後の出力には `heldForSelfResume=<秒>` が付きます）
-- 保留が解けるのは、エージェントが再開して新しいターンが始まり、次の `stop` が届いたとき。その `stop` で完了とします
+- 保留は、間に確認画面が挟まっても続きます（Issue #4879）。保留が解けるのは、エージェントが再開して新しいターンが
+  始まったとき（そのターンの `stop` で完了とします）、次の `stop` が届いたとき、セッションかエージェントのプロセスが
+  終わったとき、下の 30 分の上限に達したときです
+- 次の 2 つでは、バックグラウンド作業が続いていても完了と言うことがあります
+  - 確認画面が出た後に始めた `wait`（exit 10 や 124 の後にやり直した `wait` を含む）。バックグラウンド作業のことを
+    知らないことがあります。やり直した `wait` が知りえないときは、exit 10 と 124 のどちらでも、stderr に
+    `Note: ... background work was still running ...` の 1 行が出ます（`stop` から 30 分を過ぎたときは出ません。
+    stdout の JSON は変わりません）。避けたいときは、初めから `--on-prompt human` で待ち、確認画面には別の端末か画面で
+    答えます。ただし `--timeout` を短くしすぎると、同じことが起きます
+  - エージェントの質問（`AskUserQuestion`）に答えた後。答えると新しいターンが始まり、保留が解けます
 - 30 分は `stop` の時刻から数えます（サーバーとの時計のずれで `stop` が未来に見えるときだけ、この `wait` が最初に見た時刻から）。上限に達しても再開しなければ、
   `Note: ... completing on that stop` を出してその `stop` で完了とします
 - 対象のツールは **Antigravity**（Issue #2614）と **Claude**（Issue #3430。`run_in_background` の `Bash`・
@@ -936,7 +982,8 @@ API は `POST /api/relays/:id/resolve`（本文 `{ "payloadId", "attemptId", "ac
 - **欄**: `GET /api/relays`（`owed`・`awaiting`・`open`・`held`）と `GET /api/relays/:id` の各 relay に
   `lastDeliveryBlock`（`{ reason, kind, payloadId, observedAt }`）が付きます。`reason` は `prompt_waiting`
   （A の確認の案内）・`generating`（A が生成中）・`session_stopped`（A のセッションが止まっている）・
-  `foreign_session`（同じ名前のセッションが別のサーバーのもの）です。いまの状態ではなく、`observedAt` の時刻の
+  `foreign_session`（同じ名前のセッションが別のサーバーのもの。tmux が答えず、どのサーバーのものか確かめられない
+  ときも同じ値。Issue #5027）です。いまの状態ではなく、`observedAt` の時刻の
   試行で見たことです。案内を閉じると、次の配送の周回（約 15 秒ごと）で配送されて消え、画面は 20 秒ごとの読み直しで追従します
 - **対象の payload**: いまの payload（`kind`・`payloadId`）に対する観測だけを出します。payload が置き換わった・
   配送された・取り消された・期限切れになった・保留（`deliveryHold`）になったときは `null` です
@@ -1190,6 +1237,7 @@ commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> -
 | `--async` | 待たない。relay を登録して relay ID を出し、exit 0。返答は相手のターンが終わったとき `--reply-to` の入力欄へ届く |
 | `--reply-to <target>` | `--async` の返答の届け先: `<worktree-id>[@<instance-id\|alias>]`、または `self`（このコマンドを実行しているセッション。既定） |
 | `--allow-relay-chain` | relay された依頼に答える途中で開く relay を許可（既定は拒否。連鎖は 3 ホップで止まる）。自分が開いた relay の返事を受けた後の次の依頼は連鎖に数えない。ただし依頼元のセッションが直近 30 分に受け取った自分の relay の返事が 10 本に届くと、次の relay は `RELAY_HOPS_EXCEEDED` で断られる（この旗や人の 1 行では解けない。直近 30 分の返事が 10 本未満に減ると開ける（窓の中が 10 本を超えていれば、最も古い返事から 30 分よりさらに後）。急ぐときは `--reply-to` を付けない `send` で頼む） |
+| `--allow-extra-session` | 開いている契約タスクのセッションと別の、止まっているセッションへ送るときの拒否（exit 36）を避ける。`--headless` のときは無視する（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)） |
 | `--token <token>` | 認証トークン |
 | `--headless` | antigravity だけ。セッションへ打たず、CLI が worktree のディレクトリで `agy -p` を 1 回起こす（下の「headless の ask」） |
 | `--mode <mode>` | `--headless` と一緒にだけ。agy の `--mode`（`plan` / `accept-edits`。`auto` はこのアカウントで使えないため exit 2） |
@@ -1300,7 +1348,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 
 ### 終了コード
 
-`wait` の終了コードに、`ask` 固有の 11・32・33・34・35 が加わります。
+`wait` の終了コードに、`ask` 固有の 11・32・33・34・35・36 が加わります。
 
 | コード | 意味 | 次のアクション |
 |:------:|------|---------------|
@@ -1314,6 +1362,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う（`--headless` の 33 は申告では外れない。端末か AI のセッションから頼む）。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
 | 35 | **HEADLESS BUSY**（`--headless` だけ）。意味は上の [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード | 上の headless の終了コードに従う |
+| 36 | **EXTRA_SESSION_REFUSED**: 開いている契約タスクのセッションと別の、止まっているセッションへ送ろうとして断られた（409 `EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。何も起動せず、何も打っていない（[契約タスクのセッションと別のセッションを起動しない](#契約タスクのセッションと別のセッションを起動しないissue-4863)）。`ask --json` は `sent: false` と `refusal` | そのタスクのセッションへ理由の `--agent <道具> --instance <id>` で送り直すか、`--allow-extra-session` を付けて送り直す（`--headless` は対象外）。`sendOutcome` が `not_sent` でない 409 は 99 |
 | 99 | 予期しないエラー | — |
 | 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない**（`--headless` は `capture` で見えない。上の headless の終了コードに従う） |
 
@@ -1434,7 +1483,7 @@ kind は `promptData.type` や `sessionStatusReason`（`antigravity_selection_li
 
 **opencode の HTTP 配送が届いたか分からないとき（Issue #4535）。** opencode のサーバーへの送信（`prompt_async`）が応答なし・5xx・3xx・204 以外の 2xx（`200 text/html` を除く）で終わったとき、または読み戻しで同じ ID に別の本文があった・読み戻しが決まらなかったときは、本文は届いているかもしれないので、キー入力への切り替えも 2 回目の HTTP の送信（添付画像を送れなかったときのパスの文の送信）もしません。その送信は失敗し、`lastSend` は `indeterminate`（`reason` は `dispatch-unknown`）、送信 API は 500・`sendOutcome: "unknown"` を返します（CLI は exit 99）。送り直す前に `commandmate capture <worktree-id> --pane` で届いていないかを確かめてください。キー入力に切り替えるのは、opencode が受け付けなかった（4xx、Web UI の殻の `200 text/html`。201・202 などほかの HTML の 2xx は届いたか分からない扱い）か、4 回の読み戻し（間の待ちは合わせて 350 ms、各回の上限 5 s）がすべて「その ID の message は無い」（404）と答えたときだけです。送信の途中で宛先が替わったときは、今までどおり 409 `SEND_TARGET_CHANGED` です。答えの `reason` は柵が断った理由（`target-gone` など）、`lastSend.reason` は `target-changed` です。`sendOutcome` は、本文の入力がまだ始まっておらず、結果の分からない dispatch も残っていないとき（dispatch の前に断ったときや、最初の POST が 4xx で確実に断られ、本文を打つ前に柵が止めたとき）は `"not_sent"`、本文の入力が始まった後や、結果の分からない dispatch（応答の無い POST など）が残っているときは `"unknown"` です。
 
-**`lastSend` が何であっても、CommandMate は自動で再送しません。** 再送するのは利用者か監督のエージェントです。`not-sent` は自分で送り直してください（入力欄が戻ってから）。**`indeterminate` のときは再送しないでください。** 先に `commandmate capture <worktree-id> --pane` で画面を見て、本文が入力欄に残っていないか・既に送られていないかを確かめます（確かめずに送ると二重に届くことがあります）。`send` が `prompt not ready` などで失敗したときのエラーにも、同じ状態（`[send state: not-sent (prompt-not-ready): …]`）が書かれます。送信 API の失敗の応答には、relay と結び付かない送信でも、その送信の結末が `lastSend` に記録された失敗なら `sendOutcome`（`not-sent` なら `not_sent`、それ以外は `unknown`）が付き（別サーバーのセッションの 409、起動中の 503 `SESSION_STARTING`、起動の失敗も `not_sent`。記録の残らない拒否は Issue #4535 から下の規則で付きます）、CLI は標準エラーに「送り直してよい」か「先に `commandmate capture <worktree-id> --pane` で確かめる」かを 1 行出します（Issue #4011）。**記録の残らない拒否と後始末の失敗（Issue #4535）。** 送信の service に入る前に route が断った答え（worktree 無しの 404、本文の読み・検査の 400、409 `ASK_ID_CONFLICT`、400 `RELAY_BIND_INVALID`・500 `RELAY_BIND_FAILED`、400 `model_refused`、400 `INVALID_PATH`、route の中の予期しない 500 など。試行は記録しないので `lastSend` は変わりません）には、拒否ごとではなく 1 つの規則で `sendOutcome: "not_sent"` が付きます（status・`code`・文は今のまま）。409 `RELAY_BIND_CONFLICT`（結び付けた relay を別の試行が持っている）は `"unknown"` です（その写しが届いているかもしれないので、relay・note・Auto-Yes に触らず確かめる）。brief の選び直しの 409 は `code: "brief_choice"` と `sendOutcome: "not_sent"` が付きます（`error` の値は今のまま）。結び付けた relay の台帳を書けなかった（後始末の失敗）ときは、`sendOutcome` は送信の事実のまま変わらず、答えに `relaySettled: false` が付きます（書けたときは付きません）。台帳を `failed` にするのは何も打っていないと言える試行だけで、本文の入力の前でも `indeterminate` と記録された試行の relay は `unknown` で残ります。認証を通らなかった `/api/*` の 401 は `{ error: "Unauthorized", code: "AUTH_REQUIRED" }`、IP の制限の 403 は `{ error: "Forbidden", code: "IP_DENIED" }` です（どちらも route に届いていないので本文は送られていません。`/api/*` 以外の画面の道は今のまま）。
+**`lastSend` が何であっても、CommandMate は自動で再送しません。** 再送するのは利用者か監督のエージェントです。`not-sent` は自分で送り直してください（入力欄が戻ってから）。**`indeterminate` のときは再送しないでください。** 先に `commandmate capture <worktree-id> --pane` で画面を見て、本文が入力欄に残っていないか・既に送られていないかを確かめます（確かめずに送ると二重に届くことがあります）。`send` が `prompt not ready` などで失敗したときのエラーにも、同じ状態（`[send state: not-sent (prompt-not-ready): …]`）が書かれます。送信 API の失敗の応答には、relay と結び付かない送信でも、その送信の結末が `lastSend` に記録された失敗なら `sendOutcome`（`not-sent` なら `not_sent`、それ以外は `unknown`）が付き（別サーバーのセッションの 409、起動中の 503 `SESSION_STARTING`、起動の失敗も `not_sent`。記録の残らない拒否は Issue #4535 から下の規則で付きます）、CLI は標準エラーに「送り直してよい」か「先に `commandmate capture <worktree-id> --pane` で確かめる」かを 1 行出します（Issue #4011）。**記録の残らない拒否と後始末の失敗（Issue #4535）。** 送信の service に入る前に route が断った答え（worktree 無しの 404、本文の読み・検査の 400、409 `ASK_ID_CONFLICT`、400 `RELAY_BIND_INVALID`・500 `RELAY_BIND_FAILED`、400 `model_refused`、400 `INVALID_PATH`、route の中の予期しない 500 など。試行は記録しないので `lastSend` は変わりません）には、拒否ごとではなく 1 つの規則で `sendOutcome: "not_sent"` が付きます（status・`code`・文は今のまま）。409 `RELAY_BIND_CONFLICT`（結び付けた relay を別の試行が持っている）は `"unknown"` です（その写しが届いているかもしれないので、relay・note・Auto-Yes に触らず確かめる）。brief の選び直しの 409 は `code: "brief_choice"` と `sendOutcome: "not_sent"` が付きます（`error` の値は今のまま）。結び付けた relay の台帳を書けなかった（後始末の失敗）ときは、`sendOutcome` は送信の事実のまま変わらず、答えに `relaySettled: false` が付きます（書けたときは付きません）。送っていない（`not_sent`）送信で台帳の書き込みが失敗したときは、同じ宛先（worktree とインスタンス）への次の `send`・`ask`・画面からの送信の入口で、失敗した送信の要約と ask の記録と一緒に書き直しを試します（relay の返信の配達と Timer の送信では試しません。サーバーの再起動の後も試しません）。書き直しを待てるのは 1 つの宛先に 8 件までで、超えた分は古い物から諦め、書き直しが無かった頃と同じ終わり方になります（Issue #4961）。台帳を `failed` にするのは何も打っていないと言える試行だけで、本文の入力の前でも `indeterminate` と記録された試行の relay は `unknown` で残ります。認証を通らなかった `/api/*` の 401 は `{ error: "Unauthorized", code: "AUTH_REQUIRED" }`、IP の制限の 403 は `{ error: "Forbidden", code: "IP_DENIED" }` です（どちらも route に届いていないので本文は送られていません。`/api/*` 以外の画面の道は今のまま）。
 
 **記録が無いこと（`pollerRecord: null`）は「Auto-Yes が答えられる」という意味ではありません。** poller がその画面に届いていない場合も記録は残りません（Issue #3746）。
 `policy-permits` も「契約が止めない」だけで、poller の他の判定（ツール固有のダイアログ読み取り等）は含みません。
@@ -1511,7 +1560,8 @@ TUI にはハイライトされた選択肢がありますが、それがどれ�
 
 判定に使うのはツール名ではなく**サーバが申告した capability** です。そのため `respond` は送信前に
 `GET /api/worktrees/<id>/current-output` を 1 回だけ読みます。この読み取りが失敗した場合
-（古い daemon・サーバ停止など）は**従来経路にフォールバック**します。
+（古い daemon・サーバ停止など）は**従来経路にフォールバック**します。ただし、tmux が答えずセッションの状態が分からない
+503（`session_state_unreadable`、Issue #5027）のときだけは、フォールバックせず、何も送らずに exit 99 で終わります。
 
 ### 厳格モード: 観測した画面にだけ答える（`--expect-screen`、Issue #3756）
 
@@ -1604,7 +1654,7 @@ server.log（`strict-prompt-answered` / `strict-prompt-response-refused`）と�
 | 33 | antigravity への回答を柵が断った（通常・厳格モードのどちらも。厳格モードの 40・41 より先に判定）。**何も打っていない**。厳格モードの `--json` は `sent: false` と `refusal`（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`auto-yes --enable` の拒否も 33 |
 | 40 | 厳格モード: 照合不成立・照合不能。**何も送っていない**（kind・トークン・フォルダ・label の不一致、capture 失敗、古いサーバ 等）。`commandmate prompt` で観測し直す |
 | 41 | 厳格モード: 送信を始めた後の部分送信・結果不確定。**再送してはいけない**。pane を確かめる。ただし 41 でも `reason` が `operation_in_progress` / `operation_id_conflict` のときは何も送っていない（`keysSent` は 0。`delivery` は `indeterminate` と出るが送信はしていない）。結果の取り直しは別の ID で |
-| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）|
+| 99 | プロンプトが既に消えている（`prompt_no_longer_active`）/ yes・no を選択肢に解決できない（`unresolvable_answer`）/ 保持している decision が 0 件（`decision_not_found`）・2 件以上（`multiple_pending_decisions`、Issue #2040）/ 回答が届かなかった（`answer_not_delivered`）・途中で止まった（`answer_input_lost`、下記）/ セッションの状態を読めない（`session_state_unreadable`、Issue #5027。答えは送っていない）|
 
 #### 届かなかった回答と、途中で止まった回答（Issue #3975）
 
@@ -3059,6 +3109,29 @@ read-only で attach し、`--live` と tmux の中からの切り替えは断�
 `send` / `capture` / `respond` などほかのコマンドが同じ 409 を受けたときも、「別の CommandMate サーバの
 セッションなので、送る・読む・止めるのどれもしなかった」と分かる文で終了します（終了コードは従来の 409 と同じ 99）。
 
+tmux が答えず、セッションの状態が分からないだけのときは、別の答えになります（Issue #5027）。サーバーは 503
+（`code` は `session_state_unreadable`）を返します。セッションは止めていません。送る命令・答える命令がこの 503 で断られたときは、
+何も送っていません（送った後の `ask` の返答待ちは別で、依頼は届いています）。
+
+- `capture`（`--pane` なし）・`prompt`・`instances` は待たずに、`Server error: tmux did not answer, ...` と出して exit 99 で終わります。
+  少し待ってから打ち直してください。`wait` と `ask` の返答待ちだけは、60 秒まで聞き直します
+  （[セッションの状態を読めない間は 60 秒まで待つ](#セッションの状態を読めない間は-60-秒まで待つissue-5027)）
+- `instances` は、状態を読めないセッションが 1 つでもあると、一覧の全体が exit 99 で終わります（今までは、そのセッションが「動いていない」と出ました）
+- `send` は、動いている claude の画面を読めないときにこの 503 で断ります。本文は届いていません（`sendOutcome: not_sent`、exit 99）
+- `respond` は、答える前の読みがこの 503 なら、待たずに exit 99 で終わります。答えは送っていません
+- `send --new-conversation` も、止まっているかを確かめる読みがこの 503 なら、待たずに exit 99 で終わります。何も送っていません
+  （今までは「止まっている」と読んで送信へ進みました）
+- 厳格モードの `respond`（`--expect-screen`）は 99 ではなく 40・41 で終わります。打つ前に聞けなければ exit 40（`capture_failed`。1 キーも打っていません）、
+  Enter の後に聞けないまま期限が来れば exit 41 です（答えが届いたか分かりません。打ち直す前に画面を見てください）。
+  矢印キーの後に聞けないまま期限が来れば、Enter を打たずに exit 41 です（`highlight_not_reached`。答えは確定していません。選択の位置だけ動いていることがあります）
+- ブラウザで開いたばかりの端末の枠は、読めるまで接続中の表示のままです（「動いていない」とは出ません）
+- 送信の前などの**持ち主の確認**に tmux が答えないときは、503 ではなく、上と同じ 409（`code` も同じ `session_owned_by_other_server`）で
+  断ります。ただし本文に `unreadable: true` が付き、`send`・`capture --pane`・停止などは「別の CommandMate サーバのもの」ではなく、
+  「tmux が答えず、どのサーバーのセッションか確かめられなかった」という意味の英語を出します（exit 99 は同じ）。断られた要求が
+  頼んだ事は、していません。少し待ってから打ち直してください。`attach` も同じ理由を出し、
+  上の「持ち主を確かめられなかった」ときと同じく read-only で attach し、`--live` と tmux の中からの切り替えは断ります。
+  CLI とサーバーのどちらかがこの版より古いときは、今までどおり「別の CommandMate サーバのもの」と出ます
+
 ### セッション名を知る
 
 ```bash
@@ -3837,6 +3910,7 @@ commandmate roles default codex --repo . --role reviewer
 | 2 | 引数の誤り、保存できない本文、未知または曖昧なロール・リポジトリ、roster に無いインスタンス、対象外のツール |
 | 31 | 競合（何も変更・送信していない）: `name_conflict`、`name_changed`（`edit --name` の間に別の改名が入った）、`version_conflict`（`--if-version`）、`role_in_use`（`--force` なしの `rm`）、`instance_exists`、`roster_changed`（ロールを付けない `instances add` / `remove` / `alias` でも、名簿が変わり続けて保存できないと出ます）。例外: `remove --kill` は停止の後に保存するので、名簿は変わっていなくてもセッションは停止済みのことがあります |
 | 32 | 本文を入力していない: ロールの条件を満たさない（`ROLE_CONDITION_UNMET`）、ロールのために起動を拒否（`ROLE_LAUNCH_REFUSED`、`SESSION_LAUNCH_ROLE_MISMATCH`）。`send` / `ask` |
+| 36 | 本文を入力していない: 開いている契約タスクのセッションと別の、止まっているセッションへ `send` / `ask` で送ろうとした（`EXTRA_SESSION_REFUSED`、`sendOutcome: not_sent`）。そのタスクのセッションへ `--agent <道具> --instance <id>` で送るか、`--allow-extra-session` を付ける |
 | 99 | 予期しないエラー |
 
 ---
@@ -4379,7 +4453,7 @@ Update available: yes
 | 0 | SUCCESS | 更新完了・スキップ・キャンセル・`--check`（応答確認が緩和された場合も含む） |
 | 2 | CONFIG_ERROR | 非対話環境で `--yes` が指定されていない |
 | 3 | START_FAILED | 更新は成功したが、再起動後のサーバーを確認できない（ロールバック不要） |
-| 4 | STOP_FAILED | サーバーを停止できず中止（**何も変更していない**） |
+| 4 | STOP_FAILED | サーバーを停止できず中止／`remote` の公開が残っていて進めないので、停止の前に中止。どちらも**新しい版は入れていない**（公開だけは、もう閉じている事がある） |
 | 5 | UPDATE_FAILED | npm registry照会・`npm install -g`・バージョン検証のいずれかに失敗 |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
@@ -4388,8 +4462,15 @@ Update available: yes
 - **起動オプションは復元されません**: 再起動後は `.env` の設定のみで起動します。`--auth` / `--auth-expire` / `--cert` / `--key` / `--allow-http` / `--allowed-ips` / `--trust-proxy` / `--port` / `--dev` を使っていた場合は、update 後に手動で起動し直してください（`--auth` は起動のたびに新しいトークンが生成されます）。
 - **worktree用サーバー（`--issue`）は対象外**: 停止も再起動もされません。`npm install -g` がパッケージディレクトリ（`dist/` / `.next/`）を置換するため、稼働中のworktreeサーバーは異常終了する可能性があります。update **前**に `commandmate stop --issue <number>`、update 後に `commandmate start --issue <number>` を実行してください（稼働中の場合は警告が表示されます）。
 - **メインサーバーが停止中の場合**: 更新のみを行い、サーバーは起動しません。
+- **`remote` の公開が残っている場合（Issue #5021）**: 起動し直すサーバーが認証なしで、公開が同じポートを向いていれば、サーバーを止める前に公開を閉じます。
+  - 進めない時は、サーバーを止めず、新しい版も入れずに exit 4 で終わります。`Update aborted (nothing was changed).` なら公開にも触っていません。`Update aborted (the server was not stopped and nothing was installed).` なら、公開を閉じるのを試みた後です。理由の行と次にする事は [commandmate remote](#commandmate-remote) を見てください。
+  - 公開を閉じた後にサーバーを停止できなければ、`Failed to stop the server. Update aborted (the remote session is already closed).` と出して exit 4 で終わります。
+  - 新しい版を入れた後の起動し直しで断られた時は、`Update failed:` の後に理由を出して exit 99 で終わります。サーバーは止まっていて、新しい版は入っています。公開を片付けてから起動してください。
+  - 公開を閉じた後に更新が失敗しても、公開は戻りません。
+  - この確かめが入る前の版から上げる最初の 1 回は、前の版の CLI が更新を動かすので、サーバーを止める前の確かめがありません。`commandmate remote` を使ったことがあれば、期限が切れていても、`commandmate update` でなく [CLIセットアップガイドの「アップグレード時の注意」](./cli-setup-guide.md#アップグレード時の注意) の手順で上げてください。
 - **認証・IP制限・自己署名証明書の環境**: 再起動後の応答確認が「サーバー応答の確認のみ」に緩和され、警告付きで成功（exit 0）します。厳密に確認するには `CM_AUTH_TOKEN` を設定して実行してください。
 - **EACCES（権限エラー）**: `sudo` で再実行しないでください。[CLIセットアップガイドの権限エラー（EACCES）](./cli-setup-guide.md#権限エラーeacces) の手順で npm のグローバルディレクトリ権限を修正します。
+- **v0.65.0 以前から v0.66.0 以降へ上げる最初の 1 回**: 残った公開が確かめられず、サーバーが理由を出して終わったときも、データベースの移行が続いているときも、同じ文と exit 3 で終わることがあります。上げる前にする事と見分け方は [CLIセットアップガイドの「アップグレード時の注意」](./cli-setup-guide.md#アップグレード時の注意) を見てください。
 - **失敗時のロールバック**: 更新前のバージョンに戻すコマンドが表示されます（`npm install -g commandmate@<更新前のバージョン>`）。
 
 ---
@@ -4416,6 +4497,80 @@ commandmate remote --auth remote-only           # 認証は Provider 経由だ�
 commandmate remote status --json                # 機械可読出力
 ```
 
+`up` は、サーバを起動してから公開するまでを次のように進めます。
+
+- **公開する条件**: 待ち受けが開くまで最大 5 分待ちます。待ち受けが開き、サーバが生きていて、自分が起動したサーバだと確かめられた時だけ公開します
+- **開かなかった時**: 開く前にサーバが終わった時は、ログの理由を出して exit 3 で終わります。5 分たっても開かない時は、サーバを止めて exit 3 で終わります。どちらも公開しません
+- **公開を始める前の Ctrl+C**: 公開せず、起動したサーバを止めて exit 3 で終わります。片付けには最大で約 16 秒かかります。その間にもう一度押しても、片付けは最後まで進みます
+- **公開を始めた後の Ctrl+C**: 外への口（Cloudflare の Tunnel、Tailscale の Serve）を開き始めてから公開が済むまでに押すと、`Cancelling: closing the remote session.` と出ます。外への口を最初に閉じにいき、次に起動したサーバを止めて exit 3 で終わります。最後に出る行で、次にする事が決まります
+  - `The remote session was closed.` と出た時: 閉じたと確かめています。する事はありません
+  - `Could not confirm that the <Provider> session is closed; it may still be reachable.` で始まる行が出た時: 閉じたと確かめられていません。続きが `Run "commandmate remote stop" before starting a server without authentication.` なら、認証なしで `commandmate start` する前に `commandmate remote stop` で閉じてください。続きが `It is not recorded, so "commandmate remote stop" cannot close it.` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。この行は、取り消しでなく公開に失敗した時にも出ます。閉じられなかった理由が、その前の行に出る事もあります
+  - SIGTERM を受けた時・端末を閉じた時も、公開を始める前と後のどちらでも、Ctrl+C と同じに片付けます（端末を閉じた時は、これらの行を見られません。「片付かない場合」の手順 1 で確かめてください）
+  - 片付けの待ちは、サーバの約 16 秒に、外への口の分が加わります。Tunnel の待ちの上限は、公開の URL が決まる前なら約 10 秒、決まった後（`URL:` の行が出てから QR が出るまで）なら約 35 秒です。Tailscale は、コマンドごとの待ちの上限を足すと 1 分を越える事があります。どちらも上限から数えた値で、実際に測った時間ではありません
+  - QR（端末が狭い時はリンク）が出たら、公開は済んでいます。その後の Ctrl+C では閉じません。閉じるには `commandmate remote stop` を使います
+- **前の公開が在る時**: 前の公開の記録が残っている時に `commandmate remote` をもう一度実行すると、`Closing the earlier <Provider> session before opening a new one.` と出して、前の公開を閉じてから新しく公開します。認証付きのサーバが動いたままの時（前の `remote` が起動した物も同じ）は、その前に exit 2 で止まり、前の公開には触りません。`commandmate stop` してから実行してください
+  - `Waiting for the <Provider> session to close. This can take about half a minute.` と出た時: 前の Tunnel が終わるのを待っています。そのまま待ってください。待ちの上限は約 35 秒です（上限の値で、実際に測った時間ではありません）
+  - `The earlier <Provider> session is no longer open.` と出た時: 新しい公開へ進みます。Cloudflare では前の URL は使えなくなり、新しい URL に変わります。Tailscale では URL の名前は同じですが、前にペアリングした端末も、もう一度ペアリングが要ります
+  - `Could not confirm that the earlier <Provider> session is closed; it may still be reachable. Nothing new was published.` で始まる行が出た時: 前の公開を閉じたと確かめられないので、新しく公開せず exit 3 で終わりました。続きが `Run "commandmate remote stop"` なら `commandmate remote stop` を試し、閉じられなければ下の「片付かない場合」へ進んでください。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて「片付かない場合」へ進んでください
+  - `Another "commandmate remote" recorded a session while the earlier one was being closed` で始まる行が出た時: 別の端末の公開が記録されたので、新しく公開せず exit 3 で終わりました。`commandmate remote status` で確かめてください
+  - `its record could not be removed, so nothing new was published.` を含む行が出た時: 前の公開はもう開いていませんが、記録を消せないので exit 3 で終わりました。同じ行の `Delete` の後のファイルを消してから、もう一度実行してください
+  - `The CommandMate server that was running was stopped and has not been started again.` も出た時: 動いていた認証なしのサーバは止まったままです。要るなら、前の公開を閉じたと確かめてから起動し直してください
+  - 前の公開を閉じた後に新しい公開が失敗しても、前の公開は戻りません。前の公開を閉じられずに終わった時も、前の公開のまだ使っていない QR は使えなくなります
+  - 前の公開を閉じている間の Ctrl+C は、片付けをせずにすぐ終わります。閉じたと確かめる前なら記録は残るので、`commandmate remote stop` で閉じられます
+- **公開を残したまま、認証なしでサーバを起動する時（Issue #5021）**: `commandmate start`（`--daemon` を付けても付けなくても同じ。引数なしの `commandmate` も同じ）は、起動の前に、残った公開が同じポートを向いていないかを確かめます。向いていれば、公開を閉じてから起動します。閉じたと確かめられなければ、起動せず exit 3 で終わります。期限の切れた記録と、公開の途中の記録も、同じに扱います。`--auth` を付ければ起動できますが、残った公開は閉じません。断る時の行は `Refusing to start without authentication:` で始まり（`--daemon` と引数なしでは、その前に `Failed to start daemon:` が付きます）、その続きで、次にする事が決まります。この行が出た時、サーバは起動していません
+  - `The earlier <Provider> session is no longer open.` と出て、そのまま起動した時: 公開を閉じてから起動しています。する事はありません
+  - `the earlier <Provider> session on port <ポート> could not be confirmed closed; it may still be reachable.` と出た時: 閉じたと確かめられていません。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
+  - `another "commandmate remote" recorded a session on port <ポート> while the earlier one was being closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
+  - `the earlier <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してから、もう一度起動してください
+  - `port <ポート> may still be published by <Provider> (recorded in <記録の道>).` と出た時: 別の入れ方の CLI（グローバルに入れた物と、checkout の物）が公開した記録です。ここからは閉じません。次の行の `from the installation that opened it` の後のかっこの中が、その置き場です。`~/.commandmate` ならグローバルに入れた CLI で、ほかの場所なら、そのディレクトリで、その checkout の CLI を使って `node bin/commandmate.js remote stop` を実行してください（`commandmate` と打つと、グローバルに入れた CLI が動きます）。そのディレクトリに `bin/commandmate.js` が無い時は、そのディレクトリに居たまま、checkout の `bin/commandmate.js` を絶対パスで指定してください（ほかのディレクトリで打つと、記録が見つからず、公開が残ったまま正常に終わる事があります）。その入れ方の CLI をもう消した時は、下の「片付かない場合」の手順 3 で口が残っていないと確かめた後にだけ、`recorded in` の後に出た記録のファイルを消してください
+  - `port <ポート> may still be published by <Provider>, and something is already listening on 127.0.0.1:<ポート>, so the session was not closed.` と出た時: 公開の先で何かが動いているので、公開には触っていません。先にそのポートのサーバを止めるか、別のポートで起動してください
+  - `the remote session record cannot be read (<道>).` か `a marker of a remote session record cannot be read (<道>).` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。消すファイルは、かっこの中の物です
+  - `the list of remote session records cannot be read (<道>).` と出た時: かっこの中のディレクトリの権限を直してください
+  - `commandmate remote --auth remote-only` が起動するサーバも、この PC で使う側のポートは認証なしなので、同じに確かめます。断る時は、`Refusing to start without authentication:` の所だけが `Refusing to start: port <ポート> would accept requests without authentication, and` に替わります。その前の `Failed to start daemon:` は、`--daemon` の時と同じに付きます。公開せず exit 3 で終わります。片付けた後は、画面の案内のとおり `commandmate remote` をもう一度実行してください
+  - CLI を通さない起動（`npm start`・PM2・systemd）では、サーバが自分で確かめます。公開は閉じません。同じポートを向いた公開が残っているか、記録を読めなければ、待ち受けを開かずに終了コード 78 で終わります。行の読み方は上と同じです。同じ入れ方の CLI が公開した記録の時は、`If that keeps failing, see "remote" in the CLI operations guide.` とも出ます。ログに残るので、口を見つける手がかり（プロセスの番号や Serve の向き先）は出しません。手がかりは、`commandmate remote stop` で閉じられなかった時の画面で見てください（下の「片付かない場合」）。確かめる事自体に失敗した時も、`The startup stopped before opening the port: could not check for an open remote session:` と出して 78 で終わります
+- **公開を残したまま、サーバを止める時（Issue #5021）**: `commandmate stop` は、先に公開を閉じ、次にサーバを止めます。公開を閉じたと確かめられなくても、サーバは止めにいきます。その時は exit 4 で終わります。サーバが動いていなかった時も、残った公開を閉じます。`commandmate stop --issue <番号>` が公開を閉じるのは、公開の向くポートがその worktree サーバのポートと同じで、メインサーバがそのポートで動いていない時だけです
+  - `The server was stopped, but the <Provider> session could not be confirmed closed; it may still be reachable.` と出た時（止めたサーバが無ければ `The <Provider> session could not be confirmed closed; it may still be reachable.`）: 認証なしで起動する前に、公開を片付けてください。続きが `It is no longer recorded` なら、同じ行の `Check` の後の手がかりを控えて、下の「片付かない場合」へ進んでください。そうでなければ `commandmate remote stop` を試し、閉じられなければ「片付かない場合」へ進んでください
+  - `Another "commandmate remote" recorded a session while the server was being stopped; it was not closed.` と出た時: 別の端末の公開が記録されています。`commandmate remote status` で確かめてください
+  - `The <Provider> session is no longer open, but its record could not be removed.` と出た時: 公開はもう開いていません。次の行の `Delete` の後のファイルを消してください
+  - `The remote session record cannot be read (<道>), so it could not be confirmed that no session is open.` と出た時: 記録を読めないので、公開が残っているかが分かりません。下の「片付かない場合」の「記録を権限で読めない時」か「記録の字が壊れている・知らない版の時」を見てください。`--issue` を付けた時は、終わりが `so no session was closed.` の知らせだけで、終了コードは変わりません
+  - 公開を閉じる分だけ、終わるまでの時間が延びます。スマホの画面が開いたままだと、Tunnel が通信の終わりを待つので、30 秒ほどかかる事があります（待ちの上限から数えた値で、測っていません。上限は下の「remote stop は推測で片付けない」を見てください）。その間に Ctrl+C を押すと、サーバは止まらず、記録も残ります。もう一度 `commandmate stop` を実行してください
+- **公開を残したまま、端末で `commandmate update` を実行する時（Issue #5021）**: 起動し直すサーバが認証なしで、公開が同じポートを向いていれば、サーバを止める前に公開を閉じます。進めない時は、サーバを止めず、新しい版も入れずに exit 4 で終わります。行は `Cannot update: the restarted server would accept requests without authentication on port <ポート>, and` で始まり、続きの読み方は `commandmate start` の時と同じです。ただし、次にする事には、`--auth` を付けた起動でなく、`commandmate update` をもう一度実行する、と出ます（公開の先で何かが動いている時の、次にする事は同じです）。`npx` で起動している時は、端末の `commandmate update` でなく、画面からもう一度更新してください。`commandmate remote --auth remote-only` の公開は、サーバのポートでなく別の空きポートを向いていて、この確かめに当たらないので、`update` では閉じません。先に `commandmate remote stop` を実行してください
+- **上の確かめが届かない時・断り続ける時（Issue #5021）**
+  - **見つけられない公開**: 次の公開は見つけられないので、同じポートなら認証なしのまま起動します。先に自分で閉じてください
+    - この確かめが入る前の版の CLI で、checkout から公開した物（グローバルに入れた CLI からは見えません）
+    - 公開したまま、その checkout のディレクトリを消した物
+    - HOME が違う利用者で公開した物（`sudo` での起動や、別の利用者の PM2・systemd からは見えません。HOME を空にして起動した時も同じです）
+    - 記録が残っていない物（下の「片付かない場合」の手順 3）
+  - **断り続ける時**: HOME の下の `.commandmate` を読めない利用者で起動すると、公開した事が無くても、認証なしの起動は断られます。Tailscale で公開した記録は、Tailscale が切れている間や、公開した時と名前が違う間は閉じたと確かめられないので、期限が切れていても断り続けます（直し方は下の「Tailscale の警告に」で始まる項目）
+  - checkout から公開すると、`~/.commandmate/remote-records/` に小さなファイルが 1 つ残ります。ほかの入れ方の CLI が、記録の場所を見つけるための物です。消す必要はありません
+- **認証なしのサーバを止めて起動し直していた場合**: その後に取り消し・失敗しても、前のサーバは戻りません（何も動いていない状態で終わります）。要るなら起動し直してください
+- **片付かない場合**: `Could not confirm that` で始まる行が出た時、`remote` が `kill -9` や停電で止まった時、前の版の CLI を公開の途中で止めた時は、起動したサーバのほかに、**外への口（Cloudflare の Tunnel、Tailscale の Serve）も残る事があります**。`Cancelling: nothing will be published.` が出ていれば公開の前の取り消しで、片付けは `remote` がします。**外への口が残ったまま、認証なしで `commandmate start` しないでください**（いまの CLI とサーバは、残った公開を見つければ、閉じるか、起動を断ります。前の版の CLI や、上の「見つけられない公開」では、同じポートで起動すると、認証の無いサーバに外から届きます）。次の順で片付けてください
+  1. `commandmate remote status` で、セッションの記録が在るかを見ます。`This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".` と出たら、公開の途中の記録です。ほかの端末で `commandmate remote` が動いていなければ、手順 2 で閉じます。記録のファイルが在っても読めない時は、記録が無い時と同じ表示になります
+  2. 記録が在れば `commandmate remote stop` で閉じます。前の回の記録の事もあるので、閉じた後も 3 で残りを確かめてください。exit 4 で終わったら、手順 4 の下の「`remote stop` が exit 4 のままの時」へ進んでください
+  3. 記録が無ければ `commandmate remote stop` は何も片付けません。使った Provider ごとに確かめます
+     - **Cloudflare**: `~/.commandmate/cloudflared.pid` の番号を `ps -ww -p <番号> -o command=` で調べ、いまも `cloudflared` で、`--pidfile` がこのファイルを指している時だけ、その番号のプロセスだけを止めます。違うプロセスなら古い番号なので、止めないでください。ファイルが無い・番号が古い時も Tunnel は残り得るので、同じ `--pidfile` を持つ `cloudflared` が動いていないかを `ps -axww -o pid=,command=` で確かめてください
+     - **Tailscale**: 公開した時と同じ名前で Tailscale につないでから見ます（切れている時や別のアカウントの時は、口が残っていても設定に出ない事があります）。先に `tailscale serve status` で、443 番のパス `/` の向き先が自分の物（`http://127.0.0.1:<ポート>`）かを見ます。`<ポート>` は、ふだんはサーバのポートです。`--auth remote-only` の時は別の空きポートで、画面に出た `Remote listener: 127.0.0.1:<ポート>` の番号です。画面が残っていないなどで番号が分からない時は、推測で消さないでください。手順 4 でサーバを止めると、その番号で受ける物も止まります。合う時だけ、次をこのまま打ちます: `tailscale serve --https=443 --set-path / --yes off`。向き先が違えば自分の物ではないので、消さないでください。`--set-path /` を落とすと、同じポートのほかの設定まで全部消えます
+  4. サーバは `commandmate status` で確かめ、`commandmate stop` で止めます。`~/.commandmate/remote-pairing.json` が残っていれば、サーバを止めた後に消してかまいません（次の `commandmate remote` でも消えます）
+
+  上の手順で片付かない時は、場面に合わせて次のようにします。
+
+  - **`remote stop` が exit 4 のままの時**: 画面には、閉じられなかった理由（警告の行、または `Failed to close the <Provider> session: <理由>`）と、次にする事の行が出ます。最後の行で分かれます
+    - `If that keeps failing, check <手がかり> yourself. Only after you know that the session is closed, delete <記録の道>.` と出た時: その前の行に `The state file was kept so "commandmate remote stop" can be retried.` と出ていて、記録は残っています。Tailscale の警告が出ていて、`could not confirm that it is closed:` か `Make sure Tailscale is running and connected, then try once more` を含むなら、先に下の「Tailscale の警告に」で始まる 2 つの項目を見てください。ほかの時は、`commandmate remote stop` をもう一度実行します。まだ 4 なら、`check` の後の手がかり（`process <番号>`、または Serve の `<キー> -> <向き先>`）を使い、手順 3 の見方で、口が残っているかを自分で調べます。残っていて自分の物なら、手順 3 の方法で閉じて、`commandmate remote stop` をもう一度実行します。それでも 4 の時は、**口が閉じたと分かった後にだけ**、`delete` の後に出たファイル（例: `~/.commandmate/remote.json`。置き場は入れ方で変わります）を消します
+    - `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。別の端末の公開の記録かもしれないので、**記録のファイルを消さず、`commandmate remote stop` ももう一度実行しないでください**。下の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
+  - **Tailscale の警告に `could not confirm that it is closed:` と出た時**: この PC が、公開した時の名前で Tailscale につながっていると確かめられていません。切れている時や別のアカウントの時は、口が残っていても設定に出ない事があるので、閉じたとは言わずに記録を残します。`remote stop` は exit 4、`remote` は exit 3 で終わります（期限切れの `remote status` が閉じる時は 0 のままです）。警告の続きで分かれます
+    - `Connect Tailscale as <ホスト名> again, then try once more` と出た時: Tailscale がつながっていないか、状態を読めないか、この PC に MagicDNS の名前がありません。警告に `this node has no MagicDNS name` と在れば、下の「MagicDNS を切った時」を見てください。ほかの時は、`<ホスト名>` の名前でつなぎ直してから、`commandmate remote stop` をもう一度実行してください
+    - `this node is now <今の名前>, not <ホスト名>. Switch Tailscale back to the account that has <ホスト名>, then try once more. If you renamed this node, check it yourself with "tailscale serve status"` と出た時: 別のアカウントに替わっているか、この PC の名前が変わっています。つなぎ直しでは直りません。元のアカウントへ戻してから、`commandmate remote stop` をもう一度実行してください。名前を変えたのなら、`tailscale serve status` で、口が残っていないかを自分で確かめてください。この時、**手順 3 の `off` は打たないでください**。元の名前ではなく、今の名前の `/` に効くためです。PC の名前を元へ戻してから、`commandmate remote stop` をもう一度実行してください
+    - MagicDNS を切った時: 元の名前が無くなるので、閉じたと確かめられません。MagicDNS を入れ直せば直る見込みです。まず入れ直して、`commandmate remote stop` をもう一度実行してください
+    - 元の名前へ戻せない時（tailnet から抜けた、Tailscale を消した、変えた名前を元に戻せない、切った MagicDNS を入れ直せないなど）: 何度実行しても閉じたとは出ません。口が閉じていると自分で確かめた後にだけ、`remote stop` の画面の `delete` の後に出たファイルを消してください
+  - **Tailscale の警告に `Make sure Tailscale is running and connected, then try once more` と出た時**: Serve の設定を読めなかったので、閉じたと確かめられていません。Tailscale のアプリが動いていて、つながっているかを見てから、`commandmate remote stop` をもう一度実行してください。記録は残っています（最後の行に `It is not recorded` か `It is no longer recorded` と出た時は別です。次の項目を見てください）。Tailscale を消したなどで直せない時は、上の「元の名前へ戻せない時」と同じです。警告の前半で、どこまで進んだかが分かります
+    - `the serve configuration could not be read, so it was left alone (<理由>).`: 閉じる前に読めませんでした。設定には触っていないので、口は残っているおそれがあります
+    - `could not check that it was removed: <理由>.`: 外すコマンドを打った後に読めませんでした。口が閉じたかは分かりません。外すコマンドも失敗していれば、`<理由>` の後に、その理由が `(<理由>)` の形で付きます
+  - **画面に `It is not recorded` か `It is no longer recorded` と出た時**: `remote stop` では閉じられません。手がかりは、同じ行の `Check` の後（`process <番号>`、または Serve の `<キー> -> <向き先>`）にしかありません。控えておき、手順 3 の見方で自分の物と確かめてから閉じてください
+  - **記録を権限で読めない時**: `commandmate remote` は公開せず、`Failed to record the remote session:` の後に理由と記録の道を出して exit 3 で終わります（`--auth remote-only` では、その前に `the remote session record cannot be read` を含む行で断ります）。認証なしの `commandmate start` は起動せず exit 3、`commandmate stop` はサーバを止めたうえで exit 4、認証なしで起動し直す `commandmate update` は止めずに exit 4 で終わります。そのファイルの権限を直して手順 1 からやり直すか、手順 3 で口が閉じていると確かめてから、そのファイルを消してください
+  - **記録の字が壊れている・知らない版の時**: `commandmate remote`（既定の `--auth all`）は記録を「前の公開」と数えず、そのまま新しい公開へ進みます。記録は上書きされ、前の口の手がかりは無くなるので、先に手順 3 で、口が残っていないかを確かめてください。`--auth remote-only` では公開せず、exit 3 で断ります。認証なしの `commandmate start` は起動せず exit 3、認証なしで起動し直す `commandmate update` は止めずに exit 4 で終わります。`commandmate stop` は、サーバを止めたうえで exit 4 で終わります。`commandmate remote stop` は、読めない記録では何も片付けず exit 0 で終わるので、これでは直りません。**口が残っていないと手順 3 で確かめた後にだけ**、画面に出たファイルを消してください。消すまで、同じ結果が続きます
+
+- **別の端末でサーバを起動し直していた時**: 待っている間に別の端末で起動し直したサーバは、`remote` の片付けでは止めないようにしています（起動し直した直後など、まれに止めてしまう事があります）
+
 #### オプション
 
 | オプション | 説明 | デフォルト |
@@ -4436,9 +4591,9 @@ commandmate remote status --json                # 機械可読出力
 |:------:|--------|------|
 | 0 | SUCCESS | 公開・状態表示・停止に成功（`stop` で片付ける記録が無かった場合も含む） |
 | 1 | DEPENDENCY_ERROR | 使える Provider が1つも無い／`--provider` で指定した Provider がこのマシンで使えない |
-| 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった |
-| 3 | START_FAILED | サーバまたは Provider の起動に失敗（開きかけたものはロールバックされる） |
-| 4 | STOP_FAILED | Provider を閉じきれなかった（状態ファイルは残るので再実行できる） |
+| 2 | CONFIG_ERROR | 非対話環境で公開Tunnelの承認（`--yes`）が無い／`--expires`・`--pairing-expires`・`--provider`・`--auth` の値が不正／`--auth remote-only` なのに `CM_BIND` が loopback でない／認証付きのサーバが既に稼働中／稼働中サーバの再起動が承認されなかった／`pair` で示せるペアリングが無い（公開の途中の記録しか無い時も含む） |
+| 3 | START_FAILED | サーバまたは Provider の起動に失敗／サーバを起動し始めてから公開が済むまでに取り消した（Ctrl+C・SIGTERM・端末を閉じた時）／前の公開を閉じられない、または閉じたと確かめられないので公開しなかった／`--auth remote-only` で、前の記録を読めないか、別の入れ方の CLI の公開が同じポートを向いている／セッションを記録できない。開きかけたものは閉じにいき、閉じたと確かめられない時は画面で知らせる |
+| 4 | STOP_FAILED | Provider を閉じきれなかった、または閉じたと確かめられない（閉じている間に別の記録に替わっていなければ、状態ファイルは残るので再実行できる） |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー |
 
 `remote` は新しい終了コードを追加していません。値の意味は[全終了コード一覧](#全終了コード一覧)と同じです。
@@ -4493,7 +4648,7 @@ commandmate remote --auth remote-only
 
 #### ペアリングコード
 
-- **一度限り**で、既定 10 分（`--pairing-expires`）で失効します
+- **一度限り**で、既定 10 分（`--pairing-expires`）で失効します。期限は公開の直前から数えるので、サーバの起動を待った時間では減りません
 - Crockford Base32 26 文字（128 bit）。**平文はどこにも保存されません**
 - QR は `up` のときに**一度だけ**表示されます。端末幅が足りず走査可能な QR を描けない場合に限り、URL がテキストで出力されます（この URL はコードを含むため、スクロールバックに残ります）
 - 受け渡しファイル `~/.commandmate/remote-pairing.json` は mode 0600 です。**消費済みフラグはファイルの不在そのもの**で、ペアリング成功と同時に削除されます
@@ -4524,20 +4679,43 @@ Provider:        (none - no remote session recorded)
 Server:          stopped
 ```
 
+公開の途中の記録の時は、`URL:` の行と、最後の案内の行（期限が切れていない時）が次のようになります。閉じ方は上の「片付かない場合」を見てください。
+
+```
+URL:             (not published yet)
+This session was still being opened when it was recorded. If no "commandmate remote" is running, close it with "commandmate remote stop".
+```
+
+この時だけ、`--json` の `.remote` に `opening: true` が加わります。`.remote.url` は、URL がまだ決まっていなければ `null` です（Tailscale では公開の前に決まるので、途中の記録にも URL が入ります）。公開が済んだセッションでは、欄は増えません。
+
 **ペアリングコードもセッショントークンも、この出力には現れません。** URL は公開情報なので表示されます。
+
+> 期限内の `status` は記録した内容を出すだけで、いまも生きているかを Provider に問い合わせません。`status` では有効なのに URL が応えなくなった時は、`commandmate remote stop` で閉じてください。閉じられなければ、上の「片付かない場合」を見てください。
 
 #### 期限切れで閉じるのは「外への口」だけ
 
-`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider が閉じられます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+`--expires`（既定 8h）を過ぎたあとに `commandmate remote status` を実行すると、その場で Provider を閉じにいきます。**CommandMate サーバは止まりません** — 止めると PC でのローカル利用まで巻き添えになるためです。`up` はサーバをデーモンとして起動して戻るため常駐プロセスが残らず、期限の判定は `status` の実行時に行われます。
+
+閉じられなかった時は、`The remote session expired but could not be closed:` で始まる警告と、在ればその理由の行が出ます。**外への口は、まだ開いているおそれがあります**。終了コードは 0 のままなので、最後の行を見てください。
+
+- `Run "commandmate remote stop" to try closing it again.` と出た時: 記録は残っています。`commandmate remote stop` で、もう一度閉じてください。閉じられなければ、上の「片付かない場合」を見てください
+- `It is no longer recorded, so "commandmate remote stop" cannot close it.` で始まる行が出た時: 閉じている間に、記録が別の物に替わったか、無くなりました。`commandmate remote stop` は実行せず、同じ行の `Check` の後の手がかりを控えて、上の「片付かない場合」の「画面に `It is not recorded` か `It is no longer recorded` と出た時」へ進んでください
+
+`--json` では、これらの行は出ません。`.remote.closed` が `false` なら、閉じられていません。
+
+認証の期限はサーバの起動から数え、画面と `remote status` に出る期限は公開の後から数えます。サーバの起動に時間が掛かると、表示の期限より最大 5 分ほど早く認証が切れます。
 
 #### remote stop は推測で片付けない
 
-- 状態ファイル（`~/.commandmate/remote.json`、mode 0600）が読めない場合、`remote stop` は **Provider を推測して片付けにいきません**。「片付けるものが分からない」と表示して exit 0 で終了します。Tailscale Serve のように、利用者自身の設定を消すと復元手段が無い Provider があるためです
+- 状態ファイル（`~/.commandmate/remote.json`、mode 0600）が読めない場合、`remote stop` は **Provider を推測して片付けにいきません**。記録が無い時と同じく `No remote session is recorded, so there is nothing to clean up.` と表示して exit 0 で終了します。Tailscale Serve のように、利用者自身の設定を消すと復元手段が無い Provider があるためです
 - CommandMate は**自分が作ったものだけ**を取り消します。Provider が「このセッションより前から存在していた」と報告した設定は `Left alone (existed before this session):` として**報告されるだけで、削除されません**
-- 閉じきれなかった場合は exit 4（STOP_FAILED）で終了し、状態ファイルは残るので `commandmate remote stop` を再実行できます
-- 成功した場合も **CommandMate サーバは動いたまま**です
+- 閉じる前に、**いまも自分の物か**を確かめます。Tunnel は記録した番号のプロセスが自分の `--pidfile` を持つか、Serve は、向き先が記録と同じ事と、この PC が公開した時の名前で Tailscale につながっている事の両方を見て、合う時だけ閉じます。Serve の設定に自分の `/` が無い時も、その名前でつながっていると確かめるまでは閉じたと言わず、exit 4 で終わります。別の物になっていれば、触らずに閉じ済みとして exit 0 で終わります。見分けられない時は、触らずに exit 4 で終わります。同じポート（`http://127.0.0.1:<ポート>`）へあなたが自分で張り直した `/` は、記録した物と見分けられないので、外す事があります
+- Tunnel は、SIGTERM を送った後、プロセスが終わるのを待ちます。待ちの上限は約 35 秒です。`cloudflared` の公開の説明に、続いている通信を既定で 30 秒まで待つと在るのに合わせた上限で、実際に測った時間ではありません。3 秒たっても終わらない時は `Waiting for the cloudflare-quick session to close. This can take about half a minute.` と出るので、そのまま待ってください（`stop --json` と `status --json` では出ません）。期限切れの `status` が閉じる時も同じです
+- 閉じている間に別の `commandmate remote` が記録を替えた時は、その記録を消しません
+- 閉じきれなかった場合や、閉じたと確かめられない場合は exit 4（STOP_FAILED）で終了します。Provider を扱う部品の一覧を取れない時も、`Failed to close the <Provider> session: <理由>` と出して同じ扱いです（記録は残り、exit 99 ではなく exit 4）。閉じている間に別の記録に替わっていなければ、状態ファイルは残るので `commandmate remote stop` を再実行できます。4 のまま変わらない時は、上の「片付かない場合」を見てください
+- 成功した場合も **CommandMate サーバは止めません**。公開の途中の記録を閉じた時は、サーバが残っているとは限らないので、画面には `Closed the <Provider> session.` とだけ出ます。サーバは `commandmate status` で確かめてください
 
-> **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。
+> **Tailscale の撤収は `commandmate remote stop` で行ってください。** `tailscale serve` に成功すると、Tailscale 自身が「パスを付けずにポートと `off` だけを指定して `serve` を再実行する」撤収方法を案内します。このパス無しの形は、そのポートの**すべて**のハンドラ（あなた自身が設定したものを含む）を、警告も無く exit 0 で消します。`remote stop` は必ず自分が作ったパスを指定して撃ちます。記録が無くて `remote stop` が何もしない時は、上の「片付かない場合」の手順で消してください。
 
 #### サーバがすでに起動している場合
 
@@ -4862,9 +5040,9 @@ commandmate ls --token your-token
 | 0 | SUCCESS | 正常完了 |
 | 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない・agy の群れを止められない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 2 | CONFIG_ERROR | バリデーションエラー（不正なagent, duration等）／更新フローの無いツール（`agents update`） |
-| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`） |
+| 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`）／`remote` の公開が残っているか、その記録を読めないので、認証なしのサーバーを起動しなかった（`start` / `remote --auth remote-only`）／公開が済む前の取り消し・前の公開を閉じられない・セッションを記録できない（`remote`） |
 | 3 | NOT_IN_SESSION | エージェントセッションの外から実行した（`whoami` / `peers`）。`start` 系の START_FAILED とは別の意味 |
-| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない（`remote stop`） |
+| 4 | STOP_FAILED | サーバーの停止に失敗（`stop` / `update`）／ Provider を閉じきれない、または閉じたと確かめられない（`remote stop`）／`remote` の公開を閉じたと確かめられない、またはその記録を読めない・消せない（`stop` はサーバーを止めにいったうえで 4、`update` は止めずに中止） |
 | 5 | UPDATE_FAILED | 更新に失敗（`update`: registry照会 / `npm install -g` / バージョン検証、`agents update`: エージェント CLI の更新コマンド） |
 | 10 | PROMPT_DETECTED | wait中にプロンプトを検出 |
 | 11 | UPSTREAM_FAULT | ターン終了時に画面に上流障害があった（`wait --fail-on-upstream-fault`。`ask` は常時）。stderr / `--json` に `id=...`。`id=context-limit` は `instances <wt> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別の instance・別のモデルへ送る（#3936） |
@@ -4874,6 +5052,7 @@ commandmate ls --token your-token
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
 | 35 | HEADLESS BUSY | `ask --headless` だけ。意味と次の手は [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード |
+| 36 | EXTRA_SESSION_REFUSED | 開いている契約タスクのセッションと別の、止まっているセッションを `send` / `ask` が起動しようとした。何も起動せず、何も打っていない（`sendOutcome: not_sent`）。そのタスクのセッションへ `--agent <道具> --instance <id>` で送るか、`--allow-extra-session` を付ける（`ask --headless` は対象外） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト（`ask --headless` は agy を起こす前か実行中か、[headless の ask](#headless-の-ask--headlessissue-4698)） |

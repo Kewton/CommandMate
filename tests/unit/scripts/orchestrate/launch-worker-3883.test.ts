@@ -283,7 +283,7 @@ describe('send: model pinned, sent, checked (P3)', () => {
     expect(r.out).toEqual(['task-1']);
     expect(verbs(fake)).toEqual([...STOP, ...DISARM, 'git', 'send init', 'capture', 'capture', 'capture', 'send contract']);
     expect(localSettings()).toEqual({ model: 'opus[1m]' });
-    expect(fake.calls.find((c) => c[1] === 'send')).toEqual(['commandmatedev', 'send', 'wt-1', INIT_MESSAGE, '--instance', 'claude']);
+    expect(fake.calls.find((c) => c[1] === 'send')).toEqual(['commandmatedev', 'send', 'wt-1', INIT_MESSAGE, '--instance', 'claude', '--allow-extra-session']);
     expect(contractSends(fake)[0]).toEqual([
       'commandmatedev', 'send', 'wt-1', '--contract', '.commandmate/tasks/issue-3883.yaml', '--instance', 'claude', '--auto-yes', '--duration', '3h',
     ]);

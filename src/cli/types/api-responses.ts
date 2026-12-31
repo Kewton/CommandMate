@@ -81,9 +81,10 @@ export interface WorktreeItem {
      * here as well as there.
      *
      * Optional twice over. A server older than #1926 sends no such key, and
-     * even a current one omits it for a session that is not running (there was
-     * no frame to read) and for a tool with two or more instances (an
-     * aggregate has no single reason — read `--json` for the per-tool rows).
+     * even a current one omits it for a session that is not running (unless
+     * its agent was seen to have exited), for a screen whose capture failed,
+     * and for a tool with two or more instances (an aggregate has no single
+     * reason — `--json` has each instance's in `sessionStatusByInstance`).
      */
     statusEvidence?: StatusEvidence;
     /**
@@ -98,14 +99,17 @@ export interface WorktreeItem {
      */
     sessionStatusReason?: string;
     /**
-     * No rule could classify this tool's frame at all (Issue #2775).
+     * What this tool is doing could not be told: no rule could classify its
+     * frame (Issue #2775), or tmux did not say whether the agent of a listed
+     * session is there and no earlier status is held (Issue #5027).
      *
-     * The server's `isUnclassifiedFrame` — the fact `capture --json` publishes
-     * as `isUnclassifiedActive`. Such a session is published with
-     * `isProcessing: false`, so `commandmate ls` / `peers` print `ready` for it
-     * rather than `running`; the REASON column still names the floor
-     * (`default (no evidence)` …). Present only when true, and absent from a
-     * server older than #2775 — which still sends `isProcessing: true` here.
+     * The first is the server's `isUnclassifiedFrame` — the fact `capture
+     * --json` publishes as `isUnclassifiedActive`. Neither raises
+     * `isProcessing` by itself, so `commandmate ls` / `peers` print `ready`
+     * rather than `running` unless the agent's own hooks say otherwise; the
+     * REASON column still says that nothing backs it (`default (no evidence)`
+     * …). Present only when true, and absent from a server older than #2775 —
+     * which still sends `isProcessing: true` here.
      */
     isUnclassified?: boolean;
     /**
@@ -120,6 +124,12 @@ export interface WorktreeItem {
     lastKnownStatus?: string;
     /** Epoch ms of {@link lastKnownStatus}. */
     lastKnownStatusAt?: number;
+    /**
+     * tmux does not answer, and this is the last confirmed status rather than a
+     * reading (Issue #5027): epoch ms at which it was confirmed. Present only
+     * then; with several instances of the tool, the oldest time.
+     */
+    heldSince?: number;
   }>>;
   // Mirrors: src/lib/cli-tools/types.ts AgentInstance[] (Issue #869/#1000).
   // Present on both GET /api/worktrees and GET /api/worktrees/[id].

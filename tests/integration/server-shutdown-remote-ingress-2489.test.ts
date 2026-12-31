@@ -31,6 +31,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { expectStartupFencesClean, installStartupFences, type StartupFences } from '@tests/helpers/startup-fence';
 
 /** One stand-in for `http.createServer()`, recording what shutdown does to it. */
 interface FakeListener {
@@ -102,6 +103,15 @@ vi.mock('@/lib/db/db-instance', () => ({
   getDbInstance: () => ({}),
   closeDbInstance: vi.fn(),
 }));
+// Issue #5002: the step that looks at the port and opens the database before any
+// listener. `server-startup-db-5002.test.ts` runs the real one.
+vi.mock('@/lib/server/startup-db', () => ({ openStartupDatabase: async () => ({ ok: true }) }));
+// Issue #5021: the server looks for sessions `commandmate remote` left open. None here: the config
+// directory is the checkout, which may hold the record of a real one.
+vi.mock('@/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 // Everything `gracefulShutdown` calls before it touches a listener. Stubbed so
 // the teardown cannot reach real timers or a real tmux/poller state.
 vi.mock('@/lib/polling/response-poller', () => ({ stopAllPolling: vi.fn() }));
@@ -119,6 +129,8 @@ vi.mock('@/lib/resource-cleanup', () => ({
 const TOKEN_HASH = 'b'.repeat(64);
 const MAIN_PORT = 51951;
 const INGRESS_PORT = 51952;
+/** How long a boot may take to register its handlers once `server.ts` is loaded. */
+const BOOT_WAIT_LIMIT_MS = 2000;
 
 /** One booted `server.ts`, with the SIGTERM handler it registered. */
 interface Booted {
@@ -144,12 +156,15 @@ async function boot(env: Record<string, string | undefined>): Promise<Booted> {
   }
 
   const before = new Set(process.listeners('SIGTERM'));
+  const newListeners = () => process.listeners('SIGTERM').filter((listener) => !before.has(listener));
   await import('../../server');
-  // `app.prepare()` resolves on the microtask queue; the listeners and the
-  // signal handlers are registered in its `.then()`.
-  await new Promise((resolve) => setImmediate(resolve));
+  // The listeners and then the signal handlers are registered in the `.then()`
+  // of `app.prepare()`, after the database step it awaits (Issue #5002).
+  for (let waited = 0; newListeners().length === 0 && waited < BOOT_WAIT_LIMIT_MS; waited += 5) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 
-  const added = process.listeners('SIGTERM').filter((listener) => !before.has(listener));
+  const added = newListeners();
   // Non-vacuity: a boot that registered no handler would make every assertion
   // below unreachable rather than red.
   expect(added, 'server.ts registered no SIGTERM handler').toHaveLength(1);
@@ -164,8 +179,10 @@ async function boot(env: Record<string, string | undefined>): Promise<Booted> {
 describe('gracefulShutdown closes every listener (Issue #2489)', () => {
   const originalEnv = { ...process.env };
   let exitSpy: ReturnType<typeof vi.spyOn>;
+  let fences: StartupFences;
 
   beforeEach(() => {
+    fences = installStartupFences();
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -176,11 +193,16 @@ describe('gracefulShutdown closes every listener (Issue #2489)', () => {
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
-    for (const key of Object.keys(process.env)) {
-      if (!(key in originalEnv)) delete process.env[key];
+    try {
+      expectStartupFencesClean(fences);
+    } finally {
+      vi.restoreAllMocks();
+      fences.restore();
+      for (const key of Object.keys(process.env)) {
+        if (!(key in originalEnv)) delete process.env[key];
+      }
+      Object.assign(process.env, originalEnv);
     }
-    Object.assign(process.env, originalEnv);
   });
 
   afterAll(() => {

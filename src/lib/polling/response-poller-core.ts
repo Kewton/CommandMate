@@ -21,7 +21,10 @@ import {
 } from './pending-scraped-response';
 import { pollerKeyOf, pollerOwnerStorage, snapshotOwnerStorage, type PollerOwner } from './poller-owner';
 import { broadcastTerminalSnapshot } from '@/lib/realtime/terminal-broadcast';
-import { findTerminalSessionRefusal } from '@/lib/realtime/terminal-session-ownership';
+import {
+  findTerminalSessionRefusal,
+  UNREADABLE_TERMINAL_SESSION_ERROR,
+} from '@/lib/realtime/terminal-session-ownership';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { getOrInitGlobal } from '../global-state';
 
@@ -413,6 +416,16 @@ async function runPollTick(target: PollTarget, owner: PollerOwner): Promise<void
       return;
     }
     if (refusal !== null) {
+      if (refusal === UNREADABLE_TERMINAL_SESSION_ERROR) {
+        // Issue #5027: as in the catch above, nobody knows whose it is. Ending
+        // here would lose the reply of a turn that is still running. Not a
+        // warning: the ownership check has already given one for this name.
+        logger.debug('poller:session-unconfirmed', { pollerKey, generation: owner.generation });
+        if (!owner.superseded && !owner.stopped) {
+          scheduleTick(target, owner);
+        }
+        return;
+      }
       logger.warn('poller:session-refused', { pollerKey, generation: owner.generation, refusal });
       // A chain retired while this check was in flight must not stop the one
       // that replaced it (Issue #2223).

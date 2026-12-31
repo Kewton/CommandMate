@@ -38,6 +38,7 @@ import { STATUS_CHECK_LINE_COUNT, liveRegionOf, normalizeFrame, withLiveRegion }
 import { findNumberedOptionBlock } from '../dialog-block';
 import { CODEX_LIVE_REGION, findCodexContentEnd, findCodexFooterBoundary } from './live-region';
 import { CODEX_LIVE_STATUS_ROW_PATTERN } from './patterns';
+import { readCodexTurnScreen } from './turn-region';
 import { createToolStatusDetector } from '../run-detection';
 import { CODEX_VERIFIED_AGAINST } from '../verified-against';
 import { THINKING_TAIL_LINE_COUNT } from '@/config/thinking-constants';
@@ -334,13 +335,15 @@ export const codexStatusDetector = createToolStatusDetector({
     return null;
   },
 
-  isStalePrompt(frame) {
+  isStalePrompt(frame, prompt) {
+    const region = liveRegionOf(frame, 'codex');
+    if (!region.composerAtBottom) return isCodexStalePrompt(frame.contentLines);
     // Issue #2841: a prompt above the composer is conversation text, not a
     // dialog — the same veto branch 0.6 applies to the status branches.
-    return (
-      isCodexStalePrompt(frame.contentLines) ||
-      liveRegionOf(frame, 'codex').composerAtBottom
-    );
+    // Issue #4933: except a yes/no. `isQuotedPrompt` has already let through only
+    // one drawn under the box, and where the footer is judged to end above it, it
+    // is live; the #1160 guard reads rows above the box and has no say in it.
+    return !(region.footer?.decided === true && prompt.promptData?.type === 'yes_no');
   },
 
   // §4 D1 決定 4 (Issue #1928). All three inputs are readings this module
@@ -360,6 +363,19 @@ export const codexStatusDetector = createToolStatusDetector({
       stalePrompt: isCodexStalePrompt(frame.contentLines),
       lifecycleDialog: getCodexLifecycleDialog(withLiveRegion(frame, 'codex')),
     });
+  },
+
+  // Issue #4839 PR-3: this branch is kept at priority 1.5, before shared stage
+  // 2's five-line window. A working-shaped line in the draft can enter that
+  // window; moving this to afterThinking would let stage 2 answer running first
+  // and break the confirmed box reading.
+  afterPrompt(frame): ToolStatusVerdict | null {
+    const reading = readCodexTurnScreen(frame.raw);
+    if (reading === null) return null;
+    return positiveVerdict(
+      reading.status,
+      reading.status === 'ready' ? STATUS_REASON.INPUT_PROMPT : STATUS_REASON.THINKING_INDICATOR
+    );
   },
 
   afterThinking(frame): ToolStatusVerdict | null {

@@ -50,6 +50,7 @@ import { invalidateInstanceInput } from '@/lib/session/instance-input-lock';
 import { notePromptSubmitSession } from '@/lib/session/prompt-submit-receipt';
 import { noteLaunchProcessReplaced, renderLaunchCommandWithRole } from '@/lib/session/role-launch';
 import { quoteResolvedExecutable } from '@/lib/cli-tools/launch-executable';
+import { forgetDisplayedStatus } from '@/lib/cli-tools/session-display-forget';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { openLaunchBoundary } from '@/lib/session/session-boundary';
 import { createLogger } from '@/lib/logger';
@@ -113,6 +114,9 @@ export function beginAgentSession(target: AgentInstanceRef, at: number = Date.no
   // has no lock to expire.
   try {
     const sessionName = resolveSessionName(target.cliToolId, target.worktreeId, target.instanceId);
+    // Issue #5027: a relaunch in the same pane neither kills nor creates a
+    // session, which is where the old process's status is dropped otherwise.
+    forgetDisplayedStatus(sessionName);
     invalidateInstanceInput(sessionName);
     // Issue #4035: the new process's first prompt is confirmed by its own
     // `UserPromptSubmit`, which is looked up by this session name.

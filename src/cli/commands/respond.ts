@@ -14,6 +14,7 @@ import type {
   StructuredDecisionResult,
 } from '../types/api-responses';
 import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
+import { SESSION_STATE_UNREADABLE_ERROR_CODE } from '../utils/api-client-errors';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { isCliToolId, CLI_TOOL_IDS } from '../config/cli-tool-ids';
 import { AGENT_OPTION_DESCRIPTION, INSTANCE_OPTION_DESCRIPTION } from '../config/agent-target-options';
@@ -52,10 +53,15 @@ import { installSendOrigin } from '../utils/send-origin';
  * not in a poll loop. It buys the thing the probe is for: `respond` never sends
  * a side-effecting request to the endpoint that cannot serve it.
  *
- * **Fail-open, on every failure.** An older daemon (no `structuredEvents`), a
- * server that is not reachable, a worktree that does not exist: all of them
- * answer false, which is the pre-#2040 path, byte for byte. The real request is
- * a step away and will report the same failure properly.
+ * **Fail-open, on every failure but one.** An older daemon (no
+ * `structuredEvents`), a server that is not reachable, a worktree that does not
+ * exist: all of them answer false, which is the pre-#2040 path, byte for byte.
+ * The real request is a step away and will report the same failure properly.
+ *
+ * The one is the 503 for a session tmux could not be asked about (Issue #5027).
+ * It is thrown on, so nothing is sent: for an agent answered by decision id the
+ * other endpoint can press on the oldest open approval, which may not be the one
+ * the caller means.
  *
  * @param agent - The resolved CLI tool, when the caller named or resolved one
  * @param instance - `--instance`, when the caller gave one
@@ -75,7 +81,14 @@ async function addressesDecisionsById(
       `/api/worktrees/${worktreeId}/current-output${suffix ? `?${suffix}` : ''}`,
     );
     return output.structuredEvents?.source?.capabilities?.eventIdentity != null;
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.statusCode === 503 &&
+      error.apiCode === SESSION_STATE_UNREADABLE_ERROR_CODE
+    ) {
+      throw error;
+    }
     return false;
   }
 }

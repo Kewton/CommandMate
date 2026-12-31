@@ -29,9 +29,9 @@
  *
  * The screen scraper never writes a V2 reply (Issue #4187's decision): the turns
  * of a stream that is not live are this module's to write, later, under their
- * `oc-turn:` key — a scraped row cannot carry that key, so both writing would
- * double the turn. A pane with no subscription at all (`--standalone`) or one
- * whose subscription ended on its own is not recorded.
+ * `oc-turn:` or `oc-part:` key — a scraped row cannot carry those keys, so both
+ * writing would double the turn. A pane with no subscription at all
+ * (`--standalone`) or one whose subscription ended on its own is not recorded.
  *
  * ## One turn in the document
  *
@@ -46,14 +46,42 @@
  * ## One row, one writer
  *
  * The row is `assistant` / `normal`, keyed `oc-turn:<user message id>` — the
- * same key family v1's reader uses (`opencodeTurnRequestId`), so every surface
- * that recognises an agent-authored turn recognises this one. The scraper
- * stands down while the subscription is live
+ * same key family v1's reader uses (`opencodeTurnRequestId`) — except for a
+ * turn the next `user` message closed while its last assistant message still
+ * said `tool-calls`: that row is keyed `oc-part:<user message id>` so it is
+ * still rendered as Markdown but a relay (which matches `-turn:`) never picks
+ * it as a reply. One user message id still yields one row whichever of the two
+ * keys an earlier version used. The scraper stands down while the subscription
+ * is live
  * (`isOpencodeV2StructuredHistoryLive`, via `lib/polling/structured-history-gate`).
  *
  * The body is rendered by v1's `renderOpencodeTurn` from the same part shape,
  * so the text, the folded reasoning and the one-line tool summary look exactly
  * like an OpenCode (v1) reply (#2041 / #2234 / #2272).
+ *
+ * ## Telling the relay
+ *
+ * A read that wrote at least one row tells the relay once, after every row was
+ * written, through `onRelayTurnCompleted(..., true)`; a read that wrote nothing
+ * tells it nothing. The call is not awaited and its failure is only a warning
+ * (`opencode-v2-history-relay-notify-failed`), so the rows and the read's
+ * answer stand either way. `@/lib/relay/relay-triggers` is imported lazily
+ * because a static import would close the module cycle (relay-triggers →
+ * sources/registry → opencode-v2/source → subscription → history).
+ *
+ * ## Child sessions and unreadable sessions
+ *
+ * A session whose `parentID` is a non-empty string is a sub-agent's: its
+ * replies are not written to History (Issue #4208). Both reads fetch the
+ * session (`GET /api/session/{id}`) before any document; the ordinary sync
+ * stops at a child without reading messages, the recovery walks `parentID` to
+ * the root (`MAX_OPENCODE_V2_PARENT_DEPTH` edges at most, stopping on a cycle
+ * or a parent the server does not answer) and recovers the root instead,
+ * without moving the model display. A session the server does not answer is
+ * not written either: the ordinary sync re-reads it once after
+ * `OPENCODE_V2_SESSION_READ_RETRY_DELAY_MS` and warns
+ * `opencode-v2-history-unavailable` (`session-unreadable`) only if that also
+ * fails; the recovery does not retry, and answers `unreadable: true`.
  *
  * ## The model that answered
  *
@@ -72,7 +100,7 @@
 
 import { createLogger } from '@/lib/logger';
 import { recordAgentReportedModel } from '@/lib/session/agent-event-state';
-import { opencodeTurnRequestId } from '@/types/agent-transcript';
+import { opencodePartRequestId, opencodeTurnRequestId } from '@/types/agent-transcript';
 import { isPlainObject, readNestedString, readStringField } from '../event-mapper';
 import {
   addOpencodePart,
@@ -83,7 +111,7 @@ import {
   type OpencodeTurnAccumulator,
 } from '../opencode/transcript';
 import type { AgentInstanceRef } from '../types';
-import { fetchOpencodeV2SessionMessagesPage } from './client';
+import { fetchOpencodeV2Session, fetchOpencodeV2SessionMessagesPage } from './client';
 import { opencodeV2KeyOf, readOpencodeV2Password } from './secrets';
 import { OPENCODE_V2_CLI_TOOL_ID } from './tool-id';
 import { getOrInitGlobal } from '../../../global-state';
@@ -114,12 +142,31 @@ export const MAX_OPENCODE_V2_HISTORY_PAGES = 5;
 /** Cap on turns one sync writes, newest kept. */
 export const MAX_OPENCODE_V2_SYNCED_TURNS = 50;
 
+/**
+ * Wait before the ordinary sync re-reads a session the server did not answer
+ * (Issue #4208). One retry, inside the same sync.
+ */
+const OPENCODE_V2_SESSION_READ_RETRY_DELAY_MS = 200;
+
+/**
+ * How many `parentID` edges the recovery follows from a child session before
+ * it gives up (Issue #4208).
+ */
+const MAX_OPENCODE_V2_PARENT_DEPTH = 10;
+
 /** One turn rebuilt from the message document. */
 export interface OpencodeV2Turn {
   /** The accumulator v1's renderer reads. */
   readonly accumulator: OpencodeTurnAccumulator;
   /** Whether an `idle` or a later `user` message closed it. */
   readonly closed: boolean;
+  /** Whether the next `user` message closed it (not `idle`, not still open). */
+  readonly closedByUser: boolean;
+  /**
+   * `finish` of this turn's last assistant message, or null when that message
+   * had none (a later assistant message without one clears an earlier value).
+   */
+  readonly lastAssistantFinish: string | null;
   /** When the last assistant message finished, epoch ms; null when none said. */
   readonly completedAt: number | null;
 }
@@ -197,9 +244,13 @@ export function buildOpencodeV2TurnsFromMessages(
   const messages = sortOpencodeV2MessagesOldestFirst(entries);
 
   const turns: OpencodeV2Turn[] = [];
-  let open: { accumulator: OpencodeTurnAccumulator; completedAt: number | null } | null = null;
-  const close = (closed: boolean): void => {
-    if (open) turns.push({ ...open, closed });
+  let open: {
+    accumulator: OpencodeTurnAccumulator;
+    lastAssistantFinish: string | null;
+    completedAt: number | null;
+  } | null = null;
+  const close = (closed: boolean, closedByUser: boolean): void => {
+    if (open) turns.push({ ...open, closed, closedByUser });
     open = null;
   };
 
@@ -207,21 +258,27 @@ export function buildOpencodeV2TurnsFromMessages(
     const id = readStringField(message, 'id') as string;
     const type = readStringField(message, 'type');
     if (type === 'user') {
-      close(true);
+      close(true, true);
       open = {
         accumulator: createOpencodeTurn(sessionId, id, createdAtOf(message)),
+        lastAssistantFinish: null,
         completedAt: null,
       };
       continue;
     }
     if (!open) continue;
-    const current: { accumulator: OpencodeTurnAccumulator; completedAt: number | null } = open;
+    const current: {
+      accumulator: OpencodeTurnAccumulator;
+      lastAssistantFinish: string | null;
+      completedAt: number | null;
+    } = open;
     if (type === 'idle') {
-      close(true);
+      close(true, false);
       continue;
     }
     if (type !== 'assistant') continue;
     current.accumulator.assistantMessageIds.add(id);
+    current.lastAssistantFinish = readStringField(message, 'finish');
     const content = Array.isArray(message.content) ? message.content : [];
     content.forEach((item, index) => {
       const part = readOpencodeV2ContentPart(id, index, item);
@@ -231,8 +288,20 @@ export function buildOpencodeV2TurnsFromMessages(
     const finished = readFiniteNumber(time?.completed) ?? readFiniteNumber(time?.created);
     if (finished !== null && finished > (current.completedAt ?? 0)) current.completedAt = finished;
   }
-  close(false);
+  close(false, false);
   return turns;
+}
+
+/**
+ * The row key for one closed turn: a turn the next `user` message closed while
+ * its last assistant message finished on `tool-calls` gets `oc-part:`; every
+ * other turn gets `oc-turn:` (Issue #4208).
+ */
+function opencodeV2TurnRequestId(turn: OpencodeV2Turn): string {
+  const userMessageId = turn.accumulator.userMessageId;
+  return turn.closedByUser && turn.lastAssistantFinish === 'tool-calls'
+    ? opencodePartRequestId(userMessageId)
+    : opencodeTurnRequestId(userMessageId);
 }
 
 /**
@@ -298,6 +367,28 @@ function serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+function parentIdOfOpencodeV2Session(info: Record<string, unknown>): string | null {
+  const parentId = info.parentID;
+  return typeof parentId === 'string' && parentId.length > 0 ? parentId : null;
+}
+
+/** Log a session that could not be read or walked to its root (Issue #4208). */
+function warnOpencodeV2HistoryUnavailable(
+  target: AgentInstanceRef,
+  instanceId: string,
+  port: number,
+  sessionId: string,
+  reason: string
+): void {
+  logger.warn('opencode-v2-history-unavailable', {
+    worktreeId: target.worktreeId,
+    instanceId,
+    port,
+    sessionId,
+    reason,
+  });
+}
+
 /** Read newest-first pages until the newest turn's `user` message is in view. */
 async function readRecentMessages(
   port: number,
@@ -319,6 +410,22 @@ async function readRecentMessages(
   return entries;
 }
 
+/**
+ * Whether History already holds a row for this user message id, under either
+ * the normal `oc-turn:` key or the cut-off `oc-part:` key (Issue #4208).
+ */
+function hasOpencodeV2TurnRow<Db>(
+  findMessageByRequestId: (db: Db, worktreeId: string, requestId: string) => unknown,
+  db: Db,
+  worktreeId: string,
+  userMessageId: string
+): boolean {
+  return (
+    findMessageByRequestId(db, worktreeId, opencodeTurnRequestId(userMessageId)) !== null ||
+    findMessageByRequestId(db, worktreeId, opencodePartRequestId(userMessageId)) !== null
+  );
+}
+
 /** Whether History already holds the turn opened by this user message. */
 async function isOpencodeV2TurnSaved(
   target: AgentInstanceRef,
@@ -328,9 +435,11 @@ async function isOpencodeV2TurnSaved(
     import('@/lib/db/db-instance'),
     import('@/lib/db'),
   ]);
-  return (
-    findMessageByRequestId(getDbInstance(), target.worktreeId, opencodeTurnRequestId(userMessageId)) !==
-    null
+  return hasOpencodeV2TurnRow(
+    findMessageByRequestId,
+    getDbInstance(),
+    target.worktreeId,
+    userMessageId
   );
 }
 
@@ -358,8 +467,8 @@ interface OpencodeV2RecoveryRead {
  * further back is never read. This one does not stop at a turn History already
  * has either: no such turn marks the gap's edge for sure — an ordinary sync can
  * write a newer turn before the loss is noticed, and V2's times are another
- * clock — so it reads the whole cap, and the rows' keys (`oc-turn:<id>`) and
- * the per-instance queue keep a turn from being written twice.
+ * clock — so it reads the whole cap, and the rows' keys (`oc-turn:<id>` and
+ * `oc-part:<id>`) and the per-instance queue keep a turn from being written twice.
  */
 async function readMessagesToCap(
   target: AgentInstanceRef,
@@ -423,7 +532,8 @@ async function holdsUnsavedTurn(target: AgentInstanceRef, page: unknown[]): Prom
 async function writeOpencodeV2Turn(
   target: AgentInstanceRef,
   rendered: OpencodeRenderedTurn,
-  timestampMs: number
+  timestampMs: number,
+  requestId: string
 ): Promise<boolean> {
   const instanceId = target.instanceId ?? target.cliToolId;
   if (rendered.body.length === 0) {
@@ -443,7 +553,6 @@ async function writeOpencodeV2Turn(
     });
   }
 
-  const requestId = opencodeTurnRequestId(rendered.userMessageId);
   const [{ getDbInstance }, { createMessage, findMessageByRequestId }, { broadcastMessage }] =
     await Promise.all([
       import('@/lib/db/db-instance'),
@@ -451,7 +560,9 @@ async function writeOpencodeV2Turn(
       import('@/lib/ws-server'),
     ]);
   const db = getDbInstance();
-  if (findMessageByRequestId(db, target.worktreeId, requestId)) return false;
+  if (hasOpencodeV2TurnRow(findMessageByRequestId, db, target.worktreeId, rendered.userMessageId)) {
+    return false;
+  }
 
   const message = createMessage(db, {
     worktreeId: target.worktreeId,
@@ -516,11 +627,33 @@ async function writeOpencodeV2Turns(
     if (!(await isOpencodeV2TurnSaved(target, turn.accumulator.userMessageId))) droppedUnsaved += 1;
   }
   let written = 0;
-  // Oldest first, so the rows go in in conversation order.
-  for (const turn of kept) {
-    const rendered = renderOpencodeTurn(turn.accumulator);
-    const at = Math.max(turn.accumulator.startedAt, turn.completedAt ?? 0);
-    if (await writeOpencodeV2Turn(target, rendered, at)) written += 1;
+  try {
+    // Oldest first, so the rows go in in conversation order.
+    for (const turn of kept) {
+      const rendered = renderOpencodeTurn(turn.accumulator);
+      const at = Math.max(turn.accumulator.startedAt, turn.completedAt ?? 0);
+      if (await writeOpencodeV2Turn(target, rendered, at, opencodeV2TurnRequestId(turn))) {
+        written += 1;
+      }
+    }
+  } finally {
+    // Tell the relay once, after every row: a failed later write must not cost
+    // the rows that were written before it.
+    if (written > 0) {
+      // Lazy: a static import would close the relay-triggers → … → history cycle.
+      void import('@/lib/relay/relay-triggers')
+        .then(({ onRelayTurnCompleted }) =>
+          onRelayTurnCompleted(target.worktreeId, target.cliToolId, target.instanceId, true)
+        )
+        .catch((error: unknown) => {
+          logger.warn('opencode-v2-history-relay-notify-failed', {
+            worktreeId: target.worktreeId,
+            instanceId: target.instanceId ?? target.cliToolId,
+            sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
   }
   return { written, droppedUnsaved };
 }
@@ -530,6 +663,11 @@ async function writeOpencodeV2Turns(
  *
  * Called when the instance's stream says a turn of `sessionId` ended. Never
  * throws; a failure is logged and costs only the rows.
+ *
+ * A session whose `parentID` is non-empty is a child and gets no rows, model
+ * latch or relay notice. When the session cannot be read, it is read once
+ * more after `OPENCODE_V2_SESSION_READ_RETRY_DELAY_MS`; only a second failure
+ * logs `opencode-v2-history-unavailable` (`session-unreadable`).
  *
  * @param target - The instance the stream belongs to
  * @param port - Its server
@@ -559,6 +697,18 @@ export function syncOpencodeV2History(
         });
         return 0;
       }
+      let info = await fetchOpencodeV2Session(port, password, sessionId);
+      if (info === null) {
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, OPENCODE_V2_SESSION_READ_RETRY_DELAY_MS)
+        );
+        info = await fetchOpencodeV2Session(port, password, sessionId);
+      }
+      if (info === null) {
+        warnOpencodeV2HistoryUnavailable(target, instanceId, port, sessionId, 'session-unreadable');
+        return 0;
+      }
+      if (parentIdOfOpencodeV2Session(info) !== null) return 0;
       const entries = await readRecentMessages(port, password, sessionId);
       if (entries === null) {
         logger.warn('opencode-v2-history-unavailable', {
@@ -589,9 +739,9 @@ export interface OpencodeV2HistoryRecoveryResult {
   /** Rows written. */
   readonly written: number;
   /**
-   * The document could not be read (or the write failed), so the turns of the
-   * gap may still be missing and the caller may try again. False with
-   * `written: 0` means there was nothing to write.
+   * The session or its document could not be read (or the write failed), so
+   * the turns of the gap may still be missing and the caller may try again.
+   * False with `written: 0` means there was nothing to write.
    */
   readonly unreadable: boolean;
 }
@@ -600,6 +750,90 @@ export interface OpencodeV2HistoryRecoveryResult {
 export interface OpencodeV2HistoryRecoveryOptions {
   /** As {@link syncOpencodeV2History}'s `isCurrent`. */
   readonly isCurrent?: () => boolean;
+}
+
+/** Where walking a child session's `parentID` chain ended (Issue #4208). */
+type OpencodeV2RootLookup =
+  | { readonly kind: 'root'; readonly sessionId: string }
+  | {
+      readonly kind: 'unreadable';
+      readonly reason: 'parent-unreadable' | 'parent-cycle' | 'parent-depth-exceeded';
+    };
+
+/**
+ * Follow `parentID` from a child session to its root (Issue #4208).
+ *
+ * Reads one session per edge, at most `MAX_OPENCODE_V2_PARENT_DEPTH` edges;
+ * stops before reading an id already seen (a cycle) and before reading past
+ * the cap. `sessionId` and `info` are the already-read answer for the child.
+ */
+async function resolveOpencodeV2RootSession(
+  port: number,
+  password: string,
+  sessionId: string,
+  info: Record<string, unknown>
+): Promise<OpencodeV2RootLookup> {
+  const seen = new Set<string>([sessionId]);
+  let currentId = sessionId;
+  let current = info;
+  let depth = 0;
+  for (;;) {
+    const parentId = parentIdOfOpencodeV2Session(current);
+    if (parentId === null) return { kind: 'root', sessionId: currentId };
+    if (seen.has(parentId)) return { kind: 'unreadable', reason: 'parent-cycle' };
+    if (depth >= MAX_OPENCODE_V2_PARENT_DEPTH) {
+      return { kind: 'unreadable', reason: 'parent-depth-exceeded' };
+    }
+    seen.add(parentId);
+    const parent = await fetchOpencodeV2Session(port, password, parentId);
+    if (parent === null) return { kind: 'unreadable', reason: 'parent-unreadable' };
+    currentId = parentId;
+    current = parent;
+    depth += 1;
+  }
+}
+
+/**
+ * Recover one readable session's document: read to the page cap, write the
+ * closed turns History lacks with `isCurrent`, and warn when the cap or the
+ * turn limit left unsaved turns behind (Issue #4187). Throws on failure; the
+ * caller catches.
+ */
+async function recoverOpencodeV2HistoryAt(
+  target: AgentInstanceRef,
+  port: number,
+  password: string,
+  sessionId: string,
+  isCurrent: () => boolean
+): Promise<OpencodeV2HistoryRecoveryResult> {
+  const instanceId = target.instanceId ?? target.cliToolId;
+  const read = await readMessagesToCap(target, port, password, sessionId);
+  if (read.unreadable && read.entries.length === 0) {
+    logger.warn('opencode-v2-history-unavailable', {
+      worktreeId: target.worktreeId,
+      instanceId,
+      port,
+      sessionId,
+      reason: 'messages-unreadable',
+    });
+    return { written: 0, unreadable: true };
+  }
+  const { written, droppedUnsaved } = await writeOpencodeV2Turns(
+    target,
+    sessionId,
+    read.entries,
+    isCurrent
+  );
+  if (read.truncated || droppedUnsaved > 0) {
+    logger.warn('opencode-v2-history-recovery-truncated', {
+      worktreeId: target.worktreeId,
+      instanceId,
+      sessionId,
+      pages: read.pages,
+      droppedTurns: droppedUnsaved,
+    });
+  }
+  return { written, unreadable: read.unreadable };
 }
 
 /**
@@ -616,6 +850,15 @@ export interface OpencodeV2HistoryRecoveryOptions {
  * {@link MAX_OPENCODE_V2_SYNCED_TURNS} dropped one. Guaranteed: the
  * closed, unsaved turns within those pages, whatever order rows were written in
  * and whatever the clocks say — not every turn ever.
+ *
+ * A session whose `parentID` is non-empty is a child: its parent chain is
+ * followed to the root before any document is read (at most
+ * `MAX_OPENCODE_V2_PARENT_DEPTH` edges; a cycle, an unreadable parent or the
+ * cap logs one `opencode-v2-history-unavailable` with reason `parent-cycle`,
+ * `parent-unreadable` or `parent-depth-exceeded` and answers
+ * `{ written: 0, unreadable: true }`), and recovering the root from a child
+ * leaves the model display alone. A session that itself cannot be read answers
+ * the same way with reason `session-unreadable`, without a retry.
  *
  * Never throws.
  */
@@ -641,33 +884,33 @@ export function recoverOpencodeV2History(
           });
           return { written: 0, unreadable: false };
         }
-        const read = await readMessagesToCap(target, port, password, sessionId);
-        if (read.unreadable && read.entries.length === 0) {
-          logger.warn('opencode-v2-history-unavailable', {
-            worktreeId: target.worktreeId,
+        const info = await fetchOpencodeV2Session(port, password, sessionId);
+        if (info === null) {
+          warnOpencodeV2HistoryUnavailable(
+            target,
             instanceId,
             port,
             sessionId,
-            reason: 'messages-unreadable',
-          });
+            'session-unreadable'
+          );
           return { written: 0, unreadable: true };
         }
-        const { written, droppedUnsaved } = await writeOpencodeV2Turns(
-          target,
-          sessionId,
-          read.entries,
-          isCurrent
-        );
-        if (read.truncated || droppedUnsaved > 0) {
-          logger.warn('opencode-v2-history-recovery-truncated', {
-            worktreeId: target.worktreeId,
-            instanceId,
-            sessionId,
-            pages: read.pages,
-            droppedTurns: droppedUnsaved,
-          });
+        if (parentIdOfOpencodeV2Session(info) === null) {
+          return await recoverOpencodeV2HistoryAt(target, port, password, sessionId, isCurrent);
         }
-        return { written, unreadable: read.unreadable };
+        const root = await resolveOpencodeV2RootSession(port, password, sessionId, info);
+        if (root.kind === 'unreadable') {
+          warnOpencodeV2HistoryUnavailable(target, instanceId, port, sessionId, root.reason);
+          return { written: 0, unreadable: true };
+        }
+        // Recovering from a child does not move the instance's model display.
+        return await recoverOpencodeV2HistoryAt(
+          target,
+          port,
+          password,
+          root.sessionId,
+          () => false
+        );
       } catch (error) {
         logger.error('opencode-v2-history-sync-failed', {
           worktreeId: target.worktreeId,

@@ -28,6 +28,7 @@
  */
 
 import path from 'path';
+import { readFileSync, realpathSync, statSync } from 'fs';
 import { realpath } from 'fs/promises';
 import { execGitCommandCapture } from './git-exec';
 
@@ -112,6 +113,167 @@ async function realpathOrLexical(candidate: string): Promise<string> {
   } catch {
     return candidate;
   }
+}
+
+/** How many paths {@link probeGitCommonDirRemembered} keeps an answer for. */
+const MAX_REMEMBERED = 512;
+
+/** By absolute path, oldest first: the answer and the evidence it was given under. */
+const remembered = new Map<string, { evidence: string; commonDir: string }>();
+
+type EvidenceReading =
+  /** `commonDir`: the one the files read point at, whether or not git accepts them. */
+  | { kind: 'evidence'; evidence: string; commonDir: string }
+  /** The path itself is not there. */
+  | { kind: 'missing-path' }
+  /** Something could not be read, or git reads a file the evidence does not cover. */
+  | { kind: 'none' };
+
+/**
+ * {@link probeGitCommonDir}, starting no git while everything the last answer rested on
+ * is unchanged (Issue #5025). For a caller that asks about every root several times in
+ * one request; the others keep asking git each time.
+ *
+ * Only a `repository` answer is kept: a failure may be gone the next moment, and what
+ * makes a plain directory a repository can appear in any directory above it.
+ *
+ * @param repoPath - Directory to interrogate. Never interpolated into a shell.
+ */
+export async function probeGitCommonDirRemembered(repoPath: string): Promise<GitCommonDirProbe> {
+  const key = path.resolve(repoPath);
+  const before = readEvidence(key);
+  // git could not even start there: the same answer, without the process.
+  if (before.kind === 'missing-path') return { kind: 'failed' };
+  if (before.kind === 'none') return probeGitCommonDir(repoPath);
+
+  const known = remembered.get(key);
+  if (known && known.evidence === before.evidence) return { kind: 'repository', commonDir: known.commonDir };
+
+  const probe = await probeGitCommonDir(repoPath);
+  if (probe.kind !== 'repository') return probe;
+
+  // The directory may have been replaced while git was starting, so the answer belongs to
+  // this evidence only if it still holds. No await from here to the write: what is written
+  // is current, and a slower, older question cannot replace a newer answer.
+  //
+  // And only if git answered the common dir the evidence points at. Past a damaged `.git`
+  // it answers with an outer repository, whose own files the evidence does not cover: that
+  // answer could change with nothing here changing.
+  const after = readEvidence(key);
+  if (after.kind === 'evidence' && after.evidence === before.evidence && after.commonDir === probe.commonDir) {
+    remembered.delete(key);
+    remembered.set(key, { evidence: after.evidence, commonDir: probe.commonDir });
+    if (remembered.size > MAX_REMEMBERED) {
+      const oldest = remembered.keys().next();
+      if (!oldest.done) remembered.delete(oldest.value);
+    }
+  }
+  return probe;
+}
+
+/**
+ * Everything on disk that decides git's answer for `dir`, as one string to compare whole.
+ *
+ * It does not judge whether git would accept what it reads. A damaged `HEAD`, or an
+ * `objects` that cannot be entered, makes git walk up and answer with the OUTER
+ * repository; so the text and the modes are recorded, not just that the files exist.
+ * `objects` and `refs` carry no times, which every commit changes.
+ *
+ * Synchronous, so that it is one view and not several. Never throws.
+ *
+ * `realpathSync.native`, as the `realpath` of {@link probeGitCommonDir}: both give a name
+ * as it is spelled on disk, so the two common dirs compare equal when the path asked about
+ * differs in case only.
+ */
+function readEvidence(dir: string): EvidenceReading {
+  let real: string;
+  try {
+    real = realpathSync.native(dir);
+  } catch (error) {
+    return { kind: isMissing(error) ? 'missing-path' : 'none' };
+  }
+
+  try {
+    const dotGit = path.join(real, '.git');
+    let pointer: string | null = null;
+    let gitDir = dotGit;
+    if (!statSync(dotGit).isDirectory()) {
+      const content = readFileSync(dotGit);
+      const target = /^gitdir: (.+?)[\r\n]*$/.exec(content.toString('utf8'));
+      if (!target) return { kind: 'none' };
+      pointer = exactText(content);
+      gitDir = path.resolve(real, target[1]);
+    }
+    gitDir = realpathSync.native(gitDir);
+
+    const commonDirFile = readIfPresent(path.join(gitDir, 'commondir'));
+    const commonDir =
+      commonDirFile === null
+        ? gitDir
+        : realpathSync.native(path.resolve(gitDir, commonDirFile.toString('utf8').replace(/[\r\n]+$/, '')));
+
+    const config = readConfigEvidence(path.join(commonDir, 'config'));
+    const worktreeConfig = readConfigEvidence(path.join(gitDir, 'config.worktree'));
+    // An included file can change or break with nothing here changing.
+    if (config.includes || worktreeConfig.includes) return { kind: 'none' };
+
+    return {
+      kind: 'evidence',
+      commonDir,
+      evidence: JSON.stringify([
+        real,
+        identityOf(real),
+        pointer,
+        gitDir,
+        identityOf(gitDir),
+        commonDirFile === null ? null : exactText(commonDirFile),
+        commonDir,
+        identityOf(commonDir),
+        exactText(readFileSync(path.join(gitDir, 'HEAD'))),
+        identityOf(path.join(commonDir, 'objects')),
+        identityOf(path.join(commonDir, 'refs')),
+        config.stamp,
+        worktreeConfig.stamp,
+      ]),
+    };
+  } catch {
+    return { kind: 'none' };
+  }
+}
+
+/** One character per byte: decoding as UTF-8 would make different broken bytes equal. */
+function exactText(content: Buffer): string {
+  return content.toString('latin1');
+}
+
+function identityOf(target: string): string {
+  const { dev, ino, mode, uid } = statSync(target, { bigint: true });
+  return [dev, ino, mode, uid].join(':');
+}
+
+/** A config file git may do without: when it last changed, and whether it includes another. */
+function readConfigEvidence(file: string): { stamp: string | null; includes: boolean } {
+  const content = readIfPresent(file);
+  if (content === null) return { stamp: null, includes: false };
+  const { size, mtimeNs, ctimeNs } = statSync(file, { bigint: true });
+  return {
+    stamp: [identityOf(file), size, mtimeNs, ctimeNs].join(':'),
+    includes: /\[\s*include/i.test(content.toString('utf8')),
+  };
+}
+
+/** `null` when the file is not there; any other failure throws. */
+function readIfPresent(file: string): Buffer | null {
+  try {
+    return readFileSync(file);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
 }
 
 /**

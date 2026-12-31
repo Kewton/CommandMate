@@ -19,7 +19,10 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
 vi.mock('../../../../src/cli/utils/prompt', () => ({ isInteractive: vi.fn(() => true) }));
 vi.mock('../../../../src/cli/commands/init', () => ({ runInit: vi.fn() }));
 vi.mock('../../../../src/cli/commands/start', () => ({ runStart: vi.fn() }));
-vi.mock('../../../../src/cli/utils/server-ready', () => ({ waitForServer: vi.fn() }));
+vi.mock('../../../../src/cli/utils/server-ready', () => ({
+  waitForServer: vi.fn(),
+  isPortInUse: vi.fn(async () => true),
+}));
 vi.mock('../../../../src/cli/utils/browser', () => ({
   shouldOpenBrowser: vi.fn(() => true),
   openBrowser: vi.fn(),
@@ -68,8 +71,14 @@ function mockDaemon(
   url: string = SERVER_URL,
   version?: string
 ): { isRunning: Mock; getStatus: Mock } {
+  const isRunning = vi.fn();
+  if (running) {
+    isRunning.mockResolvedValue(true);
+  } else {
+    isRunning.mockResolvedValueOnce(false).mockResolvedValue(true);
+  }
   const instance = {
-    isRunning: vi.fn().mockResolvedValue(running),
+    isRunning,
     getStatus: vi.fn().mockResolvedValue(
       running ? { running: true, pid: 4321, port: 3000, url, version } : null
     ),

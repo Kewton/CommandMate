@@ -10,7 +10,11 @@ import { liveWorktreeSql } from './migrations/worktree-archive';
 import { randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { TimerStatus } from '@/config/timer-constants';
-import { DEFAULT_TIMER_HISTORY_LIMIT } from '@/config/timer-constants';
+import {
+  DEFAULT_TIMER_HISTORY_LIMIT,
+  TIMER_DELIVERY_UNKNOWN_PREFIX,
+  TIMER_STUCK_SENDING_RECOVERY_ERROR_LEGACY,
+} from '@/config/timer-constants';
 
 // =============================================================================
 // Types
@@ -89,10 +93,11 @@ const TIMER_COLUMNS = 'id, worktree_id, cli_tool_id, instance_id, message, delay
  * Fixed reason stored on timers recovered from a stuck 'sending' state after a
  * server restart (Issue #1107). The original failure reason is unknowable at
  * recovery time, so a stable English marker is used (shown verbatim in the UI,
- * mirroring the Schedule side's raw `result`).
+ * mirroring the Schedule side's raw `result`). How far the send got is not
+ * recorded, so Issue #4732 marks its delivery as unknown.
  */
 export const STUCK_SENDING_RECOVERY_ERROR =
-  "Recovered from a stuck 'sending' state after a server restart.";
+  `${TIMER_DELIVERY_UNKNOWN_PREFIX}${TIMER_STUCK_SENDING_RECOVERY_ERROR_LEGACY}`;
 
 // =============================================================================
 // Row Mapping

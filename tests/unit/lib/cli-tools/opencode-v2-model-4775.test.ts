@@ -355,6 +355,10 @@ function installWorld(): void {
         pollWrapper(sim);
         applyExit(sim);
       }
+      if (key === 'pid') return '4242';
+      // A name with no session: tmux leaves its columns empty (Issue #5027).
+      if (format.includes('#{session_id}') && (s === null || !world.panes.has(s))) return '';
+      if (key === 'session_id') return '$1';
       if (key === 'session_path' || key === 'pane_current_path') return h.wt;
       if (key === 'pane_current_command') return sim && sim.tuiAt !== null ? 'node' : sim?.awaiting ? 'bash' : 'zsh';
       if (key === 'pane_pid') return '4242';

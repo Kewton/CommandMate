@@ -231,6 +231,196 @@ precheck のうち全ファイルを走査するガードのテスト（`tests/u
 | 2 | 使い方・設定の誤り（`milestone.current` が無い・その Milestone が無い／closed・節の形） | `flow.yaml` の `milestone` を直す |
 | 1 | 想定外 | stderr の 1 行目 |
 
+## 1-5 flow-preflight の exit code
+
+`node scripts/orchestrate/flow-preflight.mjs`（#4368）の exit code。計画を出す前と、レーンを起動する前に流す検査。今の数に全レーンの足す分を足し、3 つの上限（`wip` = 未マージの枝、`workers` = 同時のワーカーと設計の subagent、`heavy` = 重い検証の見込みの分）と比べる。読むだけの助言で、許可・予約ではない。ほかの道具からは呼ばない。
+
+```bash
+node scripts/orchestrate/flow-preflight.mjs \
+  --lane L1:branches=1,workers=1,heavy=2,subagents=0 \
+  --lane L2:branches=0,workers=1,heavy=1,subagents=1 \
+  --until 2026-12-27T18:00:00+09:00 --urgent none
+```
+
+- 流す場所はリポジトリの作業木の中（下のフォルダでもよい）。`commandmate ls` の一覧に無い場所からは、`workers` が「読めない」= 61 になる
+- `--lane` は全レーンの分を 1 つずつ書く。無い物は 0 と書く
+- `branches`: これから作る枝と、**作ったがまだコミットの無い枝**（今の数に入らない）。コミットの在る枝への再指示は 0
+- `workers`: これから新しく起こすワーカーの席。上限の数は [verify-queue.md](verify-queue.md#同時のワーカーの上限)
+- `subagents`: 設計の subagent の、今いる分とこれからの分の合計。**省けない**（道具から見えない。1 レーンでも欠ければ `workers` が「読めない」= 61）
+- `heavy`: これから始める verify と precheck の本数。列で待つ分を含み、今走っている 1 本は含めない
+- `--until` は時差つきの時刻。`--urgent` は急ぐ Issue（`#N,#N`）か `none`。出すだけで、番号に効かない
+- 数えた物も出る: `wip` の行に枝の名、`workers` の行に席と、数えた名前空間（どのサーバーの席を数えたか）
+- 「primary の席」は、どのリポジトリでも本体のチェックアウトで起きている席の合計で、別のリポジトリの本体の席も含む（番号に効かない）
+- 人の読む行は stderr に出る。`--json` を付けると、同じ値の JSON も stdout に出る
+
+強い順は **2 > 61 > 60 > 0**（読めない物が 1 つでもあれば、超えがあっても 61）。
+
+| exit | 意味 | 対応 |
+|---|---|---|
+| 0 | 3 つとも収まる（ちょうど上限も入る）。または、収まらない物の全部に上書きが在る | 出力を計画に貼る |
+| 60 | 超えが在り、上書きが無い | 始めない。`over` の行を見て、マージを先にする・レーンや本数を減らす・後ろへ送る |
+| 61 | 読めない物が在り、上書きが無い（`wip` の上限の設定が無い・`flow.yaml` の誤りも入る） | `unreadable` の行の理由を直して流し直す。**空きと読まない**。例: 「席の場所がどの作業木とも合わない」= 作業木を消した後に席だけ残っている。席の名を見て、要らない席なら持ち主が止める。「流した場所が作業木に無い」= 別のサーバーを読んでいる（`CM_PORT` と、流したシェルを見る）か、その場所がまだ一覧に無い（作ったばかりで登録されていない作業木・リポジトリの外。本体か、登録の在る作業木から流す） |
+| 2 | 使い方の誤り（鍵の欠け・時差の無い時刻・理由の無い上書きなど）。何も読んでいない。上書きできない | stderr の 1 行目を読み、引数を直す |
+| 1 | 想定外 | stderr の 1 行目 |
+
+上書きは `--override <wip|workers|heavy>=<理由>`:
+
+- 名指しの 1 つにだけ効く。全部まとめての旗は無い。2 つを通すなら 2 つ書く
+- 理由は 1 行で（制御文字が在れば exit 2）、許しの出どころ（誰が・いつ）を書く。道具は中身を判定しない
+- 前の命令から写さない。付けずに流し、出た答えを見てから足す（同じ名の別の訳まで通すため）
+- 答えは `over`・`unreadable` のまま残り、`overridden: <理由>` が付く。超えていない物への上書きは「使われなかった」と出る
+
+限界:
+
+- 2 人が同時に流すと、両方が同じ空きを見て通る
+- コミットの無い枝は申告だけで足す。`origin/develop` が GitHub より古い時は両方で数え、多くなる（止まる側）
+- 申告の書き漏れは分からない。subagent と、列で待つ走りは申告だけ
+- 画面・API・`wait --verify` で始めた verify は、それ自身が `ps` に出ない。中の vitest・`next build` が動いている間だけ、走行中と数える（`heavy-runs.mjs` の限界と同じ）
+- 別の CommandMate サーバーの席は、数を出すだけで上限に入れない（[verify-queue.md](verify-queue.md#同時のワーカーの上限) のマシン全体の数え方より狭い）。走行中の重い検証は、マシン全体を見る
+- 別のサーバーも同じリポジトリを一覧に持つ時は、そのサーバーを読んでいても見分けられない（流した場所が一覧に在るので通り、自分の席は「別のサーバーの席」に回る）。出力の「数えた名前空間」の 8 桁で見分ける
+- `tmux` が 0 で空を返し、`ls` も起きている席を 1 つも言わない時は、0 席と読む
+- 流さなければ止まらない
+
+## 1-5 run-preflight の exit code
+
+`node scripts/orchestrate/run-preflight.mjs`（#5001）の exit code。自己確認・正式な検証・precheck の直前に、枝が今の develop を含むかと、渡した名前・道が在る物と合うかを照らす。読むだけの照らしで、許可・予約ではない（`fetch` もしない）。ほかの道具からは呼ばない。いつ流すかは [verify-queue.md](verify-queue.md#正式な検証は最後に-1-回)。
+
+| 行 | 見る物 |
+|---|---|
+| `base` | 作業木の HEAD が、リモートの今の develop を含むか（`git ls-remote` に聞く。手元の `origin/develop` では決めない） |
+| `path` | `commandmate ls` の `--wt` の道と `--worktree` が同じ場所で、そこが git の作業木の一番上か |
+| `head` | `--head` が作業木の HEAD と同じか |
+| `run-dir` | `--run-dir` のフォルダーが在るか |
+| `record` | `--issue` が `--issues` の範囲に在るか。`--log` のファイルがまだ無く、置くフォルダーが在るか。記録のファイル（`run-<範囲>.jsonl`）を調べられるか（まだ無いのは普通）。`--log none` でも、範囲と記録のファイルは見る |
+| `contract` | `--contract` が作業木の中のファイルか。`--task` も渡した時は、その task の契約と同じファイルか |
+| `task` | `--task` が `--wt` の作業木の物か |
+
+打ち方の見本。旗は `--override` と `--json` のほかは省けない。無い物・照らさない物は `none` と書く（`none` にできるのは `--head`・`--log`・`--contract`・`--task`）:
+
+```bash
+# 自己確認: ログは走りの出力の先。HEAD を決めて渡されていないので --head は none
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head none --log <自己確認のログ> --contract .commandmate/tasks/issue-<N>.yaml --task <task id> \
+  && { <自己確認の走り>; } > <自己確認のログ> 2>&1
+
+# 正式な検証: 全部を渡す。ログは wait-verify.mjs の --log と同じ物
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head <検証する HEAD の 40 桁> --log <検証のログ> --contract .commandmate/tasks/issue-<N>.yaml --task <task id> \
+  && node scripts/orchestrate/wait-verify.mjs … --log <検証のログ>
+
+# precheck: ログの名は precheck.mjs が決め、契約と task は渡さないので、3 つとも none
+node <develop の checkout>/scripts/orchestrate/run-preflight.mjs \
+  --wt <worktree id> --worktree <作業木> --run-dir <run のフォルダー> --issues <範囲> --issue <N> \
+  --head <検証した HEAD の 40 桁> --log none --contract none --task none \
+  && node scripts/orchestrate/precheck.mjs …
+```
+
+- `&&` でつなぎ、間にパイプ（`| tee` など）を置かない。パイプの番号は最後の命令の物なので、0 以外が消えて走りが始まる
+- 走りが 2 つ以上の命令なら、`{ …; }` で囲むか 1 本の台本にする。囲まないと、`;` や改行の後の命令は 0 以外でも始まり、`> <ログ>` にも残らない。`{ …; }` の番号は最後の命令の物なので、中は `&&` でつなぐ。台本の中で呼ぶ時は `run-preflight.mjs … || exit $?`
+- `--log` のファイルを先に作らない（全体を `( … ) > <ログ>` で囲む形も、先に作る）。在れば 63
+- 古い枝の作業木にはこの台本が無いので、develop の checkout の道から呼ぶ
+- 相対の道は、`--contract` だけ作業木から、ほか（`--worktree`・`--run-dir`・`--log`）は流した場所から解く。解いた絶対の道が出る
+- `--issues` は、`a-b`（a ≦ b）は範囲、`a-b-c` のような 3 つ以上と a > b は並べた番号と読む。`,` で並べられる
+- 人の読む行は stderr に、7 つの行の全部が出る（1 つが違っても残りを読む）。`--json` を付けると、同じ答えの JSON も stdout に出る
+- 答えは `ok`・`mismatch`（食い違い）・`unreadable`（読めない）・`not-checked`（`none` を渡した。または `path` が決まらず、作業木の中を見ていない）
+
+強い順は **2 > 61 > 63 > 0**（読めない物が 1 つでもあれば、食い違いがあっても 61）。
+
+| exit | 意味 | 対応 |
+|---|---|---|
+| 0 | 食い違いも読めない物も無い。または、残るのが `base` だけで、効く上書きが在る | 走りを始める。`not-checked` の行は照らしていない |
+| 63 | 食い違いが在る | 始めない。`mismatch` の行の「渡した値」と「在る値」（`base` の行は「枝の HEAD」と「リモートの develop」）を見る。`base` の `behind`（枝に自分のコミットが無い）・`diverged`（在る）・`not-contained`（今の develop が手元に無い。分かれているかは、まだ言えない）は、どれも作業木で `git fetch origin develop` をして取り込んでから流し直す。取り込むと HEAD が変わるので、`--head` も新しくする。ほかの行は、渡した名前・道を直す。記録のファイルの名の所にフォルダーが在る時も 63。`path` で一覧に id が無い時は、一覧の遅れ（`commandmate sync`）か、別のサーバーを読んでいる（`CM_PORT`） |
+| 61 | 読めない物が在る | 始めない。**「合っている」と読まない**。`unreadable` の行の理由を直して流し直す。例: `git ls-remote` の失敗・時間切れ、浅い clone で develop を含むと言えない（`git fetch --unshallow`）、`--worktree` が git のリポジトリでないフォルダー、`commandmate` が答えない、`--task` の id が違う・その task が無い、記録のファイルを調べられない、task に契約の道が無いのに `--contract` を渡した |
+| 2 | 使い方の誤り（旗の欠け・`--issues` の形・40 桁でない `--head`・理由の無い上書きなど）。何も読んでいない。上書きできない | stderr の 1 行目を読み、引数を直す |
+| 1 | 想定外 | stderr の最後の行 |
+
+上書きは `--override base=<理由>` だけ:
+
+- 効くのは 2 つ: 枝が develop を含まない時（`behind`・`diverged`・`not-contained`）と、`git ls-remote` を読めない時
+- 効かない物: 浅い clone・壊れた履歴・知らない git の答え・HEAD を読めない時（61 のまま。「効かない」と出る）と、`base` のほかの行の全部
+- 理由は 1 行で、見える字が要る（制御の字・見えない字が在れば exit 2）。許しの出どころ（誰が・いつ）を書く。道具は中身を判定しない
+- 前の命令から写さない。付けずに流し、出た答えを見てから足す
+- 正式な検証では、PM の可の後だけ
+- 答えは `mismatch`・`unreadable` のまま残り、`overridden: <理由>` が付く。合っている時は「使われなかった」と出る
+
+限界:
+
+- 流さなければ止まらない
+- 照らした後に develop が進んでも分からない
+- 在るが別の物を渡した誤りのうち、互いに照らせない物（形の正しい、別の run のフォルダーなど）は、解いた道を人が読む
+- run のフォルダーに置いた契約の写しは照らさない（作業木の外なので 63 になる）。`--contract` には、送った契約の道か `none` を渡す
+- 範囲の外の Issue を途中で同じ記録に足す使い方は、63 になる
+- item の違いは見ない（precheck が先に止める。#4974）
+- 未コミットの変更は見ない（自己確認の一覧・precheck・`record-verify` が見る）
+- git の設定を環境の変数（`GIT_CONFIG_COUNT`・`GIT_CONFIG_PARAMETERS`）で渡している使い方（認証・`insteadOf`）では、それを git に渡さないので、`git ls-remote` が読めず 61 になる事がある。設定のファイルに書いた物は効く
+
+## 1-5 seat-involvement の exit code
+
+`node scripts/orchestrate/seat-involvement.mjs`（#5000）の exit code。レビュー・真因の調べ・審判を頼む前に、席の名と Issue の番号が一緒に出る運用の記録を探し、ファイルと行を出す。読むだけで、関わりかどうかは決めない（決めるのは人・PM）。許可ではない。ほかの道具からは呼ばない。
+
+**依頼文を書く前に流す。** 後だと、依頼文そのものが当たる。
+
+```bash
+# 席 claude-7 に頼む前。L1 は同じ席の別の呼び名（無ければ --also を省く）
+node scripts/orchestrate/seat-involvement.mjs \
+  --records <記録を置いた checkout>/workspace/orchestration --seat claude-7 --issue <N> --also L1
+```
+
+- `--records` は省けない。記録は git に入らないので、作業木の道を渡さない（記録が無いか、別の場所を見る）
+- 席が 2 つなら 2 回流す。番号を見る時は、後ろにパイプ（`| head` など）を置かない
+
+| 旗 | 書き方 |
+|---|---|
+| `--seat` | `<道具の名>` か `<道具の名>-<番号>`。道具の名は CommandMate の一覧に在る物だけ（小文字）、番号は 1〜2 桁で頭の 0 なし。`claude7` は exit 2（記録の中の `claude7` は探す） |
+| `--issue` | 数字だけ（`#` と頭の 0 は exit 2） |
+| `--also` | 同じ席の別の呼び名。何回でも。大文字と小文字を分ける |
+| `--dir` | 足して探すフォルダー。何回でも。相対の道は流した場所から解く |
+| `--json` | 人の読む行の代わりに、JSON を 1 つ stdout に出す（当たりの行番号は全部入る。行の中身は入らない） |
+
+| 探す | 探さない（毎回、出力に出る） |
+|---|---|
+| `<records>/runs/*/`・`<records>/bug-rca/`・`--dir` の、それぞれ直下の `.md` と `.jsonl` | 下のフォルダーとほかの拡張子（数が出る）、`<records>` のほかの物（名が出る）、ほかの作業木・mem・会話・GitHub |
+
+当たりは 1 ファイルに 1 つで、上の物から先に決まる:
+
+| 種類 | 形 |
+|---|---|
+| `line` | 同じ行に、席と番号 |
+| `name` | 片方がファイル名、もう片方が中身。または両方がファイル名 |
+| `weak` | 同じファイルの別々の行だけ |
+
+- 人の読む行は 1 ファイルに 3 つまで。残りは `ほか n` と数が出る
+- `weak` だけの時も exit 65（1 行目に「弱い当たりだけ」）。席と番号の近い順に 3 組と「離れた行数」が出るので、近い組から読む
+
+強い順は **2 > 61 > 65 > 0**（読めない物が 1 つでもあれば、当たりが在っても 61）。
+
+| exit | 意味 | 対応 |
+|---|---|---|
+| 0 | 記録に見つからない | 席の本人に聞いてから頼む。**「関わりなし」と読まない** |
+| 65 | 当たりが在る | 出た行を読み、関わりかを人・PM が決める。割り当ての一覧や「外す」と書いた行も当たる |
+| 61 | 読めない物が在る。読めた分の当たりは全部出る | **「見つからない」と読まない**。`読めない:` の行の道と理由を直して流し直し、当たりが出ていればその行も読む。例: `--records` の道の違い、`runs`・`bug-rca`・`--dir` が無い、run が 1 つも無い、読む許しが無い、NUL を含む、run のフォルダーがリンク、リンクの先が同じフォルダーの普通のファイルでない、`.md` の名のフォルダー。動いている run では、一覧を取った後に消えたファイルでも出る（流し直せば消える） |
+| 2 | 使い方の誤り。何も読んでいない | stderr の 1 行目を読み、引数を直す |
+| 1 | 想定外 | stderr の最後の行 |
+
+- 「打ち間違いでないかを見る」が出たら、その席か番号が、読んだどのファイルにも出ていない。`--seat`・`--issue`・`--records` を見直す。合っていれば、記録にまだ出ていないだけ
+- 「UTF-8 として壊れた字が在る」のファイルも読んでいて、それだけでは番号は変わらない。`--also` に英数字だけでない呼び名を渡した時は、見落としうるので 61 になる
+
+限界:
+
+- 流さなければ止まらない
+- 記録に席の名が無い関わりと、`--also` に足さなかった呼び名は見つけられない
+- run の下のフォルダーに在る記録は、`--dir` で足さなければ、在っても 0 になる。画面に出るのは下のフォルダーの数だけなので、0 からは気づけない。2026-11-19〜12-05 頃の記録は `runs/<日付>/sN/` に在るので、その頃の Issue なら足す（2 つ以上なら `--dir` を並べる）: `--dir <記録を置いた checkout>/workspace/orchestration/runs/<日付>/s14`
+- 足したフォルダーに NUL を含むファイルが在ると 61 になる（読めた分の当たりは全部出る）
+- 並べ書きは `claude-4・5`・`claude-4/5`・`claude-4〜6` を読む。`、` で並べた 2 人目からと、Issue の範囲書き（`#10〜#14` の間）は見つけられない
+- 並べ書きの `・`・`〜` の字が壊れていると、2 人目からを見落とす（壊れたファイルの名は出る）
+- `.jsonl` の中の字の `\n`・`\t`・`\r` のすぐ後に在る席の名（`\nclaude-7`）は、前に英字が続くと読んで見落とす。英数字で始まる `--also` の呼び名も同じ
+- 番号の無い席（`codex`）の後ろに 1〜2 桁の数が来る文（`codex 9 版`）は、別の席と読んで外す
+- 同じ名の席を作り直した時の前の人と、別の作業木の同じ名の席を分けない
+- 当たりには、今から頼む依頼文そのものも入る
+- 番号は、別の意味の数にも当たる（切りのよい番号とミリ秒、sha の一部など）
+
 ## 1-5 record-verify の exit code
 
 `run-log.mjs record-verify`（#4482。リーダーが直接流した verify を run 番号から記録する。docs/orchestrate/run-log.md）の exit code。0 以外は何も書かない。
@@ -253,3 +443,11 @@ precheck のうち全ファイルを走査するガードのテスト（`tests/u
 | Command Code の権限の既定が `ask`（launch-worker が exit 45） | 何も送っていない。利用者に `ask` 以外にしてもらって送り直す（docs/orchestrate/command-code.md） |
 | 契約エラー（send が exit 2） | 契約の全エラーが一度に出るので、`docs/design/task-contract.md` と突き合わせて修正し再送 |
 | `auto-yes --enable` が exit 33（stderr の 1 行目に `TOOL_POLICY_DENIED`） | 方針による拒否（`ToolPolicyExitCode.DENIED`。#4436）。申告の無いサーバーで antigravity の instance に Auto-Yes を入れようとした。Auto-Yes は入っておらず、何も打っていない。再実行しても同じなので繰り返さない。私たちの運用では antigravity に Auto-Yes を入れない（[team.md の「Antigravity の扱い」](./team.md#antigravity-の扱い)）。API キーまたは企業向けプランで使う人だけが、サーバーに `CM_ANTIGRAVITY_USAGE=api-key`（または `enterprise`）を設定して再起動する |
+
+## send / ask の exit 36
+
+契約のタスクが開いている作業木で、そのタスクのセッションではない止まったセッションを `send` / `ask` が起動しようとすると、何も起動せず、何も打たずに exit 36 で断られる（`Error [EXTRA_SESSION_REFUSED]: …`、409 `EXTRA_SESSION_REFUSED`・`sendOutcome: not_sent`）。断りの理由はタスクの id・状態・始めた日時・そのセッション・代わりの宛先（`--agent <道具> --instance <id>`）と `--allow-extra-session` を言う。`ask --headless` は `/send` を打たないので断られない（`--allow-extra-session` は無視される）。`sendOutcome: not_sent` でない 409 は 99。
+
+受けたら: 断りの理由に書かれたタスクのセッションへ `--agent <道具> --instance <id>` で送り直す。別の止まったセッションをあえて起こすときだけ `--allow-extra-session` を付ける（`send` / `ask`。`ask --headless` は対象外）。`--contract` 付きの送信・`--allow-extra-session` 付きの送信・開いているタスクが無い作業木への送信は今までどおり通る。自動化では exit 36 を「送っていない・再送前に宛先を見直す」として扱う。
+
+`--allow-extra-session` を付けて起こしたセッションは、基準を取った時に無かった物なら、開いているタスクの env-clean に増えたセッションと数えられ、そのタスクの検証が落ち得る。

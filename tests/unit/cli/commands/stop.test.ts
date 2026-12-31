@@ -29,6 +29,12 @@ vi.mock('../../../../src/cli/utils/env-setup', () => ({
   getPidFilePath: vi.fn(() => '/mock/home/.commandmate/.commandmate.pid'),
   getEnvPath: vi.fn(() => '/mock/home/.commandmate/.env'),
 }));
+// Issue #5021: a stop looks for sessions `commandmate remote` left open. None here: the mocked
+// fs would answer with something no record looks like.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
+}));
 
 // Import after mocking
 import { stopCommand } from '../../../../src/cli/commands/stop';

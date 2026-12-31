@@ -55,11 +55,18 @@ vi.mock('@/lib/db/db-instance', () => {
 
 vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/tmux/tmux')>();
+  const hasSession = vi.fn(async (_name: string) => false);
+  const getSessionWorkingDirectory = vi.fn(async (_name: string) => null);
   return {
     ...actual,
     listSessions: vi.fn(async () => []),
-    hasSession: vi.fn(async () => false),
-    getSessionWorkingDirectory: vi.fn(async () => null),
+    hasSession,
+    getSessionWorkingDirectory,
+    // Issue #5027: the ownership check's one read, answered by the two fakes above.
+    readSessionIdentity: async (name: string) =>
+      (await hasSession(name))
+        ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+        : { state: 'absent' },
   };
 });
 

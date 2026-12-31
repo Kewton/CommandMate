@@ -831,6 +831,11 @@ what to clean up and exits successfully.
 **When the session expires, only the outward door closes; the server is not stopped.**
 Stopping it would take your local use of the machine down with it.
 
+`commandmate stop` also closes a session left open, before it stops the server (Issue #5021).
+While a session left open points at the same port and cannot be closed, `commandmate start`
+without authentication is refused. For what to do next, see the
+[CLI Operations Guide](./cli-operations-guide.md#commandmate-remote).
+
 > **With Tailscale, always pack up with `commandmate remote stop`.** After a successful
 > `tailscale serve`, Tailscale itself suggests disabling the proxy by re-running `serve`
 > with only the port and the word "off" and no path. That form removes **every** handler on

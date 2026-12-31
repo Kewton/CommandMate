@@ -206,6 +206,10 @@
     "error": "エラー",
     "unknown": "不明"
   },
+  "heldStatus": {
+    "short": "{time} に確認",
+    "long": "tmux が答えないため、最後に確かめた状態です"
+  },
   "sort": {
     "options": "並び替えオプション",
     "updatedAt": "更新日時",

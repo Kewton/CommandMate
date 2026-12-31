@@ -110,10 +110,19 @@ function defaultExecAnswer(line: string): string {
   return '';
 }
 
-/** `#{session_path}` is the worktree; `#{pane_current_command}` is the pane's tool. */
+/**
+ * `#{session_path}` is the worktree; `#{pane_current_command}` is the pane's tool.
+ * Asked for the session's ID, a name with no session gets what tmux prints for
+ * one: every column empty but the server's own pid (Issue #5027).
+ */
 function defaultDisplay(session: string | null, format: string): string {
   const pane = session === null ? undefined : world.panes.get(session);
+  if (pane === undefined && format.includes('#{session_id}')) {
+    return format.replace(/#\{(\w+)\}/g, (_m, key: string) => (key === 'pid' ? '4242' : ''));
+  }
   return format.replace(/#\{(\w+)\}/g, (_m, key: string) => {
+    if (key === 'session_id') return '$1';
+    if (key === 'pid') return '4242';
     if (key === 'session_path' || key === 'pane_current_path') return world.path;
     if (key === 'pane_current_command') return pane === undefined || pane.tool === 'shell' ? 'zsh' : pane.tool;
     if (key === 'pane_pid') return '4242';

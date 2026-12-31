@@ -19,6 +19,7 @@ vi.mock('dotenv', () => ({
 vi.mock('../../../../src/cli/utils/paths', () => ({
   getPackageJsonPath: vi.fn(() => '/mock/global/commandmate/package.json'),
   getPackageRoot: vi.fn(() => '/mock/global/commandmate'),
+  getServerLogPath: vi.fn(() => '/mock/home/.commandmate/logs/server.log'),
 }));
 vi.mock('../../../../src/cli/utils/install-context', () => ({
   isGlobalInstall: vi.fn(() => true),
@@ -40,6 +41,12 @@ vi.mock('../../../../src/cli/utils/prompt', () => ({
   confirm: vi.fn(async () => true),
   isInteractive: vi.fn(() => true),
   closeReadline: vi.fn(),
+}));
+// Issue #5021: an update looks for sessions `commandmate remote` left open. None here: the mocked
+// fs would answer with something no record looks like.
+vi.mock('../../../../src/cli/utils/remote-state', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../src/cli/utils/remote-state')>()),
+  inspectRemoteRecords: () => [],
 }));
 
 // Import after mocking
@@ -162,7 +169,7 @@ async function runWithTimers(options: UpdateOptions): Promise<void> {
   vi.useFakeTimers();
   try {
     const promise = updateCommand(options);
-    await vi.advanceTimersByTimeAsync(35_000);
+    await vi.advanceTimersByTimeAsync(305_000);
     await promise;
   } finally {
     vi.useRealTimers();

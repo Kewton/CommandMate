@@ -31,6 +31,7 @@ import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { checkSessionOwnership, foreignSessionErrorBody } from '@/lib/cli-tools/session-ownership';
 import { observeSession } from '@/lib/prompt-observation/session';
 import { getLaunchRoleEvidence } from '@/lib/session/role-launch';
+import { isSessionStateUnreadableError, sessionStateUnreadableBody } from '@/lib/session/session-state-unreadable';
 
 const logger = createLogger('api/current-output');
 
@@ -114,6 +115,11 @@ export async function GET(
     const sessionName = resolveSessionName(target.cliToolId, id, target.instanceId);
     const ownership = await checkSessionOwnership(sessionName, worktree.path);
     if (ownership.verdict === 'foreign') {
+      // Issue #5027: refused for want of an answer, not because it is another
+      // server's. `wait` stops on the 409 and keeps asking on this.
+      if (ownership.unreadable) {
+        return NextResponse.json(sessionStateUnreadableBody(), { status: 503 });
+      }
       return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
     }
 
@@ -200,6 +206,11 @@ export async function GET(
 
     return NextResponse.json(body, { status: 200 });
   } catch (error: unknown) {
+    // Issue #5027: ahead of the error log, because every pane polls here every
+    // 5 seconds and a tmux that is slow for a minute is not a server error.
+    if (isSessionStateUnreadableError(error)) {
+      return NextResponse.json(sessionStateUnreadableBody(), { status: 503 });
+    }
     logger.error('error-getting-current-output:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json(
       { error: 'Failed to get current output' },

@@ -446,10 +446,14 @@ export interface ToolLivenessSpec {
  * there". `alive: false` always carries one, and it is the string that reaches
  * the operator — through `HealthCheckResult.reason`, the `exited` status reason
  * the sidebar and `commandmate ls` publish, and the relaunch log line.
+ *
+ * `unreadable` is present only when `alive: false` rests on a screen nobody
+ * could read rather than on one that shows the tool gone (Issue #5027). It does
+ * not change the verdict; whoever is about to end the session has to look at it.
  */
 export type ToolLivenessVerdict =
   | { readonly alive: true }
-  | { readonly alive: false; readonly reason: string };
+  | { readonly alive: false; readonly reason: string; readonly unreadable?: true };
 
 // ---------------------------------------------------------------------------
 // Permission / approval mode cycling (Issue #2592)

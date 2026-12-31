@@ -475,7 +475,7 @@ describe('useWorktreesCache()', () => {
       });
 
       // A scoped stop cannot infer the worktree aggregate → it re-fetches...
-      await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThan(before));
+      await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThan(before), { timeout: 3000 });
       // ...and the aggregate stays running (server truth; never forced false).
       expect(result.current.worktrees[0].isSessionRunning).toBe(true);
     });

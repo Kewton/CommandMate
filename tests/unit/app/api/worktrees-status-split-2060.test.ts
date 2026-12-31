@@ -205,7 +205,14 @@ describe('[#2060] ?includeStatus=0: the list without the status', () => {
 
 describe('[#2060] the measurement record', () => {
   it('carries the breakdown, not just a total', async () => {
-    await get();
+    // Whole-number readings: parts rounded to 0.1ms can add up to more than the rounded total.
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 10));
+    try {
+      await get();
+    } finally {
+      now.mockRestore();
+    }
     const rec = timingRecord();
 
     expect(rec).toMatchObject({

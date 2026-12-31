@@ -36,6 +36,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   capturePane: vi.fn(async () => state.screen),
   killSession: vi.fn().mockResolvedValue(true),
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/path/to/wt'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   exactTarget: (name: string) => `=${name}:`,
 }));
@@ -52,7 +57,7 @@ vi.mock('@/lib/session/instance-input-lock', async (importOriginal) => ({
 import { CodexTool } from '@/lib/cli-tools/codex';
 import { CODEX_UPDATE_DIALOG_ENV_VAR } from '@/config/codex-update-dialog-config';
 import { CODEX_DIALOG_SETTLE_MS } from '@/config/cli-tool-timing-config';
-import { sendKeys } from '@/lib/tmux/tmux';
+import { getSessionWorkingDirectory, hasSession, sendKeys } from '@/lib/tmux/tmux';
 
 const fixture = (rel: string): string => readFileSync(resolve(__dirname, '../../fixtures', rel), 'utf8');
 const SESSION = 'mcbd-tool-wt4175';

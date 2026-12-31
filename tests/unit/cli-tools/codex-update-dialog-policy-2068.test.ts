@@ -40,6 +40,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   sendSpecialKeys: vi.fn(),
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/test/path'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
 }));
 
 vi.mock('@/lib/cli-tools/submit-verified-sender', () => ({
@@ -71,7 +76,7 @@ import {
   CODEX_HOOK_TRUST_BYPASS_FLAG,
   CODEX_NO_DAEMON_FLAG,
 } from '@/lib/hooks/sources/codex/hooks-config';
-import { hasSession, sendKeys, capturePane } from '@/lib/tmux/tmux';
+import { hasSession, getSessionWorkingDirectory, sendKeys, capturePane } from '@/lib/tmux/tmux';
 import {
   CODEX_UPDATE_DIALOG_ENV_VAR,
   CODEX_UPDATE_DIALOG_KEYS,

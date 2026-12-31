@@ -179,6 +179,7 @@ const LAUNCH_CJS = [
 const NPM_STUB = [
   '#!/bin/sh',
   'LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p $$ > "$0.$$"',
+  "node -e 'const net=require(\"net\");const p=process.ppid;net.createServer((s)=>s.end()).listen(Number(process.env.CM_PORT),\"127.0.0.1\");setInterval(()=>{if(process.ppid!==p)process.exit(0)},50)' >/dev/null 2>&1 < /dev/null &",
   'exec sleep 120',
   '',
 ].join('\n');

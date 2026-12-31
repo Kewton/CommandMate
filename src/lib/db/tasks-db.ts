@@ -336,6 +336,30 @@ export function getVerifiableTask(db: Database.Database, worktreeId: string): Ta
 }
 
 /**
+ * Statuses whose sessions take part in the extra-session decision: the
+ * verifiable (open) ones and `pending` (whose session a contract send is about
+ * to start). Not a new status list — built from {@link VERIFIABLE_TASK_STATUSES}.
+ */
+const EXTRA_SESSION_TASK_STATUSES = [...VERIFIABLE_TASK_STATUSES, 'pending'] as const satisfies readonly TaskStatus[];
+
+/**
+ * Every task of a worktree that is open or `pending`, newest first, in the same
+ * order as {@link getVerifiableTask}: updated_at, created_at, rowid (all descending).
+ */
+export function listTasksForExtraSession(db: Database.Database, worktreeId: string): Task[] {
+  const placeholders = EXTRA_SESSION_TASK_STATUSES.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`
+      SELECT ${TASK_COLUMNS} FROM tasks
+      WHERE worktree_id = ? AND status IN (${placeholders})
+      ORDER BY updated_at DESC, created_at DESC, rowid DESC
+    `)
+    .all(worktreeId, ...EXTRA_SESSION_TASK_STATUSES) as TaskRow[];
+
+  return rows.map(mapTaskRow);
+}
+
+/**
  * The active task governing one agent instance, or null.
  *
  * Distinct from {@link getActiveTask} because the primary instance is recorded

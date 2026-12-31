@@ -265,7 +265,7 @@
 ### 3.3 サーバー（route・relay・mem の後始末）
 
 - **C4**: §2.4 の規則を route の包みに 1 つ置く。試行の記録（`lastSend`）は足さない（今「記録の残らない 400 の拒否」と文書が言う。`cli-operations-guide.md:1346`。記録を足すと `lastSend` の意味が変わる）。#4518 の `EXACT_TARGET_MISMATCH` のような新しい拒否も、規則が自動で覆う
-- **I4（R5）**: `RelaySendBinding.finish` は `{ outcome, settled }` を返す。`outcome` は試行の事実（`relay.sent`・`relay.attempt` から決まる）で、`settle` の例外・更新 0 で変えない。`settled: false` のとき route は `relaySettled: false` を足す（`true` のときは足さない。今の答えとバイト単位で同じ）
+- **I4（R5）**: `RelaySendBinding.finish` は `{ outcome, settled }` を返す。`outcome` は試行の事実（`relay.sent`・`relay.attempt` から決まる）で、`settle` の例外・更新 0 で変えない。`settled: false` のとき route は `relaySettled: false` を足す（`true` のときは足さない。今の答えとバイト単位で同じ）。Issue #4961 から、`not_sent` の `settle` は要約・ask の戻しと 1 つのトランザクションで先に行い、`finish` はその結果を返すだけになる（失敗は、同じ宛先への次の `send`・`ask`・画面からの送信の入口で試し直す）
   - 包みの `sendOutcome` は、本文の `sendOutcome`（あれば）と `finish` の `outcome` の**弱い方**（`unknown` が勝つ）にする（今は `extra` が勝つ。A P3-3）
   - `evaluateRelayAfterSend`（`route.ts:142`）は `outcome === 'sent' && settled` のときだけ呼ぶ（台帳が `input_started` のままなら評価は空振りする）
   - 後始末を失った relay は `awaiting`／`input_started` のまま残り、満期か利用者の `relays --cancel` で閉じる。`not_sent` で台帳を `failed` にできなかった relay は、CLI が今どおり取り下げる（`cancelRelay` は開いた状態なら閉じる）

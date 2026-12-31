@@ -724,6 +724,10 @@
     "close": "Exit direct input",
     "error": "Could not send. Check the session and try again."
   },
+  "keySend": {
+    "mayHaveArrived": "{target}: No reply came back. It may have reached the agent. Check the screen before doing anything else.",
+    "directInputMayHaveArrived": "No reply came back. It may have reached the agent. Check the screen before doing anything else."
+  },
   "directInputKeyboard": {
     "menuItem": "Direct input",
     "unavailableTab": "Available on the Terminal tab",
@@ -776,6 +780,7 @@
     "clearError": {
       "dismiss": "Dismiss",
       "otherServer": "Could not clear: this session is owned by another server.",
+      "ownerUnknown": "Could not confirm which server this session belongs to, so it was not cleared. Try again in a moment.",
       "busy": "Could not clear: a send is in progress. Wait a moment and try again.",
       "notCleared": "The text is still in the input box; it could not be cleared.",
       "failed": "Failed to clear. Please try again."

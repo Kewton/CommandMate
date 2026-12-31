@@ -598,9 +598,15 @@ describe('stop(): removes only what CommandMate created (§6.3-2, U-2)', () => {
 
     await provider.stop(handle);
 
-    const offCalls = h.calls.slice(before);
-    expect(offCalls).toHaveLength(1);
-    expect(offCalls[0].args).toEqual(['serve', '--https=443', '--set-path', '/', '--yes', 'off']);
+    // Everything `stop()` ran, in order: look, remove one path, look again. Each
+    // look is followed by asking whether this is still the node it speaks for.
+    expect(h.calls.slice(before).map((call) => call.args)).toEqual([
+      ['serve', 'status', '--json'],
+      ['status', '--json'],
+      ['serve', '--https=443', '--set-path', '/', '--yes', 'off'],
+      ['serve', 'status', '--json'],
+      ['status', '--json'],
+    ]);
     // The user's path must not appear anywhere in a command we ran.
     for (const argv of h.argvStrings()) {
       expect(argv).not.toContain('/u2-existing-user');
@@ -726,5 +732,810 @@ describe('the shipped Provider', () => {
     const detection = await tailscaleProvider.detect();
     expect(detection.reason ?? '').not.toMatch(/not implemented/i);
     if (!detection.available) expect(detection.ready).toBe(false);
+  });
+});
+
+describe('Serve の手がかり・後始末・向き先の確かめ（Issue #5020）', () => {
+  const HOST = 'fake-node.example-tailnet.ts.net';
+  const KEY = `${HOST}:443/`;
+  const URL_TEXT = `https://${HOST}`;
+  const UPSTREAM = 'http://127.0.0.1:3000';
+  const KEEP = { '/keep': 'http://127.0.0.1:39001' };
+  const READ = 'serve status --json';
+  const OFF = 'serve --https=443 --set-path / --yes off';
+  const SERVE = 'serve --bg --yes --https=443 --set-path / http://127.0.0.1:3000';
+  const CAP_MS = 3_000;
+  const NO_MARK = '印なし';
+
+  type Reply = SpawnSyncReturns<string>;
+
+  interface ServeNode {
+    /** Path to upstream; null is a handler that names no upstream. */
+    handlers: Record<string, string | null>;
+    /** Every configuration command, in order. */
+    commands: string[];
+    count: (command: string) => number;
+    onServe: ((apply: (upstream?: string | null) => void) => Reply) | null;
+    /** Called for each read with its number, counted from 1; null lets it through. */
+    onRead: ((read: number) => Reply | null) | null;
+    /** Called for each `off` with its number; null lets it through. */
+    onOff: ((off: number) => Reply | null) | null;
+    /** Called for each `status` with its number; null answers as a connected node. */
+    onStatus: ((status: number) => Reply | null) | null;
+    /** How often `status` was asked. Not in `commands`: it configures nothing. */
+    statuses: number;
+    provider: ReturnType<typeof createTailscaleProvider>;
+  }
+
+  const connectedAs = (host: string): Reply =>
+    reply({ stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: `${host}.` } }) });
+  /** A node that is not connected still answers, and shows no Serve configuration. */
+  const disconnected = (): Reply => reply({ stdout: JSON.stringify({ BackendState: 'Stopped' }) });
+  const nothingServed = (): Reply => reply({ stdout: '{}\n' });
+
+  const timedOut = (): Reply =>
+    reply({
+      error: Object.assign(new Error('spawnSync tailscale ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+      status: null,
+      signal: 'SIGTERM',
+    });
+  const killedBySignal = (): Reply => reply({ status: null, signal: 'SIGINT' });
+
+  /** Keeps the configuration. As measured, an `off` that names no path removes everything. */
+  function serveNode(
+    handlers: Record<string, string | null> = {},
+    { timeoutRecheckMs = 5 }: { timeoutRecheckMs?: number } = {},
+  ): ServeNode {
+    let reads = 0;
+    let offs = 0;
+
+    const read = (): Reply => {
+      reads += 1;
+      const replaced = node.onRead?.(reads) ?? null;
+      if (replaced !== null) return replaced;
+      const entries = Object.entries(node.handlers);
+      if (entries.length === 0) return reply({ stdout: '{}\n' });
+      return reply({
+        stdout: JSON.stringify({
+          TCP: { '443': { HTTPS: true } },
+          Web: {
+            [`${HOST}:443`]: {
+              Handlers: Object.fromEntries(
+                entries.map(([path, upstream]) => [
+                  path,
+                  upstream === null ? {} : { Proxy: upstream },
+                ]),
+              ),
+            },
+          },
+        }),
+      });
+    };
+
+    const off = (args: readonly string[]): Reply => {
+      offs += 1;
+      const replaced = node.onOff?.(offs) ?? null;
+      if (replaced !== null) return replaced;
+      const at = args.indexOf('--set-path');
+      if (at === -1) node.handlers = {};
+      else delete node.handlers[args[at + 1]];
+      return reply({});
+    };
+
+    const spawnSync = (_command: string, args: readonly string[]): Reply => {
+      if (args[0] === 'status') {
+        node.statuses += 1;
+        return node.onStatus?.(node.statuses) ?? connectedAs(HOST);
+      }
+      if (args[0] !== 'serve') return reply({ status: 1, stderr: 'unknown command' });
+      node.commands.push(args.join(' '));
+      if (args[1] === 'status') return read();
+      if (args.includes('off')) return off(args);
+      const path = args[args.indexOf('--set-path') + 1];
+      const apply = (upstream: string | null = args[args.length - 1]): void => {
+        node.handlers[path] = upstream;
+      };
+      if (node.onServe !== null) return node.onServe(apply);
+      apply();
+      return reply({ stdout: 'Serve started and running in the background.' });
+    };
+
+    const deps = { spawnSync, timeoutRecheckMs };
+    const node: ServeNode = {
+      handlers: { ...handlers },
+      commands: [],
+      count: (command) => node.commands.filter((ran) => ran === command).length,
+      onServe: null,
+      onRead: null,
+      onOff: null,
+      onStatus: null,
+      statuses: 0,
+      provider: createTailscaleProvider(deps),
+    };
+    return node;
+  }
+
+  type StartEnd = { value: RemoteHandle } | { message: string; closed: unknown };
+
+  async function startOn(
+    node: ServeNode,
+    options: { signal?: AbortSignal; onOwned?: (handle: RemoteHandle) => void } = {},
+  ): Promise<StartEnd> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<StartEnd>((resolve) => {
+      timer = setTimeout(() => resolve({ message: '終わらなかった', closed: NO_MARK }), CAP_MS);
+    });
+    const startOptions = {
+      port: 3000,
+      signal: options.signal ?? liveSignal(),
+      onOwned: options.onOwned ?? ((): void => undefined),
+    };
+    const ended = node.provider.start(startOptions).then(
+      (value): StartEnd => ({ value }),
+      (error: unknown): StartEnd => ({
+        message: error instanceof Error ? error.message : String(error),
+        closed: (error as { closed?: unknown }).closed ?? NO_MARK,
+      }),
+    );
+    try {
+      return await Promise.race([ended, cap]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const ownHandle = (preexisting: unknown = { keys: [], raw: {} }): RemoteHandle => ({
+    provider: 'tailscale-serve',
+    url: URL_TEXT,
+    owned: { pid: null, revert: { [KEY]: UPSTREAM } },
+    preexisting,
+  });
+
+  /** A press that lands while `serve` holds the event loop: heard only on a later turn. */
+  function abortedDuringServe(node: ServeNode): AbortSignal {
+    const controller = new AbortController();
+    node.onServe = (apply) => {
+      apply();
+      setImmediate(() => controller.abort());
+      return reply({});
+    };
+    return controller.signal;
+  }
+
+  // --- start(): the handle comes first ------------------------------------------
+
+  it('start: serve を打つ前に、URL とキーの入った手がかりを 1 回だけ渡す', async () => {
+    const node = serveNode();
+    const owned: Array<{ handle: RemoteHandle; served: number }> = [];
+    const end = await startOn(node, {
+      onOwned: (handle) => {
+        owned.push({ handle, served: node.count(SERVE) });
+      },
+    });
+    expect({ end, owned, served: node.count(SERVE) }).toStrictEqual({
+      end: { value: ownHandle() },
+      owned: [{ handle: ownHandle(), served: 0 }],
+      served: 1,
+    });
+  });
+
+  it('start: 手がかりを受ける側が投げた時は、serve を打たずに、その文で投げる', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node, {
+      onOwned: () => {
+        throw new Error('fake record failure');
+      },
+    });
+    expect({ end, commands: node.commands, handlers: node.handlers }).toStrictEqual({
+      end: { message: 'fake record failure', closed: true },
+      commands: [READ],
+      handlers: KEEP,
+    });
+  });
+
+  it('start: 設定を読む間に押された時は、手がかりを渡さず、serve を打たない', async () => {
+    const node = serveNode(KEEP);
+    const controller = new AbortController();
+    node.onRead = (read) => {
+      if (read === 1) setImmediate(() => controller.abort());
+      return null;
+    };
+    let ownedCalls = 0;
+    const end = await startOn(node, {
+      signal: controller.signal,
+      onOwned: () => {
+        ownedCalls += 1;
+      },
+    });
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      ownedCalls,
+      commands: node.commands,
+      handlers: node.handlers,
+    }).toStrictEqual({
+      threw: true,
+      closed: NO_MARK,
+      ownedCalls: 0,
+      commands: [READ],
+      handlers: KEEP,
+    });
+  });
+
+  // --- start(): closing what it may have created --------------------------------
+
+  for (const row of [
+    {
+      label: '時間切れになった',
+      answer: timedOut,
+      message: 'tailscale-serve: tailscale serve failed: spawnSync tailscale ETIMEDOUT',
+    },
+    {
+      label: '失敗した',
+      answer: () => reply({ status: 1, stderr: 'serve refused' }),
+      message: 'tailscale-serve: tailscale serve exited with 1: serve refused',
+    },
+  ]) {
+    it(`start: serve が${row.label}のに設定が入っていれば、自分の / だけを消し、元の文で投げる`, async () => {
+      const node = serveNode(KEEP);
+      node.onServe = (apply) => {
+        apply();
+        return row.answer();
+      };
+      const end = await startOn(node);
+      expect({ end, handlers: node.handlers, offs: node.count(OFF) }).toStrictEqual({
+        end: { message: row.message, closed: true },
+        handlers: KEEP,
+        offs: 1,
+      });
+    });
+  }
+
+  it('start: 時間切れの後、2 回目の読みで現れた設定も消す', async () => {
+    const node = serveNode(KEEP);
+    let applyLate = (): void => undefined;
+    let readsAfterServe = 0;
+    node.onServe = (apply) => {
+      applyLate = () => apply();
+      return timedOut();
+    };
+    node.onRead = () => {
+      if (node.count(SERVE) === 0) return null;
+      readsAfterServe += 1;
+      if (readsAfterServe === 2) applyLate();
+      return null;
+    };
+    const end = await startOn(node);
+    expect({
+      end,
+      handlers: node.handlers,
+      offs: node.count(OFF),
+      lookedAgain: readsAfterServe >= 2,
+    }).toStrictEqual({
+      end: {
+        message: 'tailscale-serve: tailscale serve failed: spawnSync tailscale ETIMEDOUT',
+        closed: true,
+      },
+      handlers: KEEP,
+      offs: 1,
+      lookedAgain: true,
+    });
+  });
+
+  it('start: serve の後に設定を読めない時は、作られなかったと言わず、閉じていないと言う', async () => {
+    const node = serveNode();
+    node.onRead = () =>
+      node.count(SERVE) > 0 ? reply({ status: 1, stderr: 'tailscaled did not answer' }) : null;
+    const end = await startOn(node);
+    expect({
+      threw: 'message' in end,
+      saysNotCreated: 'message' in end && end.message.includes('was not created'),
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      offs: node.count(OFF),
+    }).toStrictEqual({ threw: true, saysNotCreated: false, closed: false, offs: 0 });
+  });
+
+  it('start: serve の間に押された時は、返さずに、自分の / だけを消して投げる', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node, { signal: abortedDuringServe(node) });
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      handlers: node.handlers,
+      offs: node.count(OFF),
+    }).toStrictEqual({ threw: true, closed: true, handlers: KEEP, offs: 1 });
+  });
+
+  for (const row of [
+    {
+      label: '1 回目の off だけが信号で終わった時は、もう 1 回で消す',
+      onOff: (off: number) => (off === 1 ? killedBySignal() : null),
+      expected: { closed: true, handlers: {}, offs: 2 },
+    },
+    {
+      label: 'off が 3 回とも失敗した時は、4 回目を打たず、閉じていないと言う',
+      onOff: () => reply({ status: 1, stderr: 'off refused' }),
+      expected: { closed: false, handlers: { '/': UPSTREAM }, offs: 3 },
+    },
+    {
+      label: 'off が時間切れの時は、打ち直さず、閉じていないと言う',
+      onOff: () => timedOut(),
+      expected: { closed: false, handlers: { '/': UPSTREAM }, offs: 1 },
+    },
+  ]) {
+    it(`start の後始末: ${row.label}`, async () => {
+      const node = serveNode();
+      node.onOff = row.onOff;
+      const end = await startOn(node, { signal: abortedDuringServe(node) });
+      expect({
+        closed: 'closed' in end ? end.closed : NO_MARK,
+        handlers: node.handlers,
+        offs: node.count(OFF),
+      }).toStrictEqual(row.expected);
+    });
+  }
+
+  // --- start(): the handler must be the one that was asked for ------------------
+
+  for (const [label, target] of [
+    ['ポートが違う', 'http://127.0.0.1:3001'],
+    ['URL として読めない', '127.0.0.1:3000'],
+    ['字が無い', null],
+  ] as const) {
+    it(`start: 入った / の向き先の${label}時は、公開とせず、触らずに、閉じていないと言う`, async () => {
+      const node = serveNode();
+      node.onServe = (apply) => {
+        apply(target);
+        return reply({});
+      };
+      const end = await startOn(node);
+      expect({
+        threw: 'message' in end,
+        closed: 'closed' in end ? end.closed : NO_MARK,
+        handlers: node.handlers,
+        offs: node.count(OFF),
+      }).toStrictEqual({ threw: true, closed: false, handlers: { '/': target }, offs: 0 });
+    });
+  }
+
+  for (const target of ['http://127.0.0.1:3000/', 'http://localhost:3000']) {
+    it(`[対照] start: 向き先が ${target} と書かれていても公開できる`, async () => {
+      const node = serveNode();
+      node.onServe = (apply) => {
+        apply(target);
+        return reply({});
+      };
+      expect({ end: await startOn(node), offs: node.count(OFF) }).toStrictEqual({
+        end: { value: ownHandle() },
+        offs: 0,
+      });
+    });
+  }
+
+  // --- stop() -------------------------------------------------------------------
+
+  async function stopOn(node: ServeNode): Promise<Record<string, unknown>> {
+    const outcome = await node.provider.stop(ownHandle());
+    return {
+      commands: node.commands,
+      reverted: outcome.reverted,
+      warnings: outcome.warnings.length,
+      handlers: node.handlers,
+    };
+  }
+
+  for (const target of [UPSTREAM, 'http://127.0.0.1:3000/', 'http://localhost:3000']) {
+    it(`stop: 向き先が ${target} なら、読んでから 1 回で消し、消えた事を読み直す`, async () => {
+      expect(await stopOn(serveNode({ ...KEEP, '/': target }))).toStrictEqual({
+        commands: [READ, OFF, READ],
+        reverted: true,
+        warnings: 0,
+        handlers: KEEP,
+      });
+    });
+  }
+
+  it('stop: 向き先のポートが違う / には触らず、警告 1 つで済みとする', async () => {
+    const handlers = { '/': 'http://127.0.0.1:3001' };
+    const seen = await stopOn(serveNode(handlers));
+    expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
+      commands: false,
+      reverted: true,
+      warnings: 1,
+      handlers,
+    });
+  });
+
+  for (const [label, target] of [
+    ['127.0.0.1:3000', '127.0.0.1:3000'],
+    ['字なし', null],
+    ['http://127.0.0.1:3000/api', 'http://127.0.0.1:3000/api'],
+    ['https+insecure://127.0.0.1:3000', 'https+insecure://127.0.0.1:3000'],
+  ] as const) {
+    it(`stop: 自分の物と読めない向き先（${label}）には触らず、警告 1 つで済みにしない`, async () => {
+      const handlers = { '/': target };
+      const seen = await stopOn(serveNode(handlers));
+      expect({ ...seen, commands: (seen.commands as string[]).includes(OFF) }).toStrictEqual({
+        commands: false,
+        reverted: false,
+        warnings: 1,
+        handlers,
+      });
+    });
+  }
+
+  it('stop: 設定を読めない時は、off を打たず、済みにしない', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = () => reply({ status: 1, stderr: 'tailscaled did not answer' });
+    const seen = await stopOn(node);
+    expect({
+      offs: node.count(OFF),
+      reverted: seen.reverted,
+      handlers: seen.handlers,
+    }).toStrictEqual({ offs: 0, reverted: false, handlers: { '/': UPSTREAM } });
+  });
+
+  it('stop: 自分のキーがもう無い時は、読むだけで済みとする', async () => {
+    expect(await stopOn(serveNode(KEEP))).toStrictEqual({
+      commands: [READ, READ],
+      reverted: true,
+      warnings: 0,
+      handlers: KEEP,
+    });
+  });
+
+  it('stop: 1 回目の読みだけが信号で終わった時は、読み直して消す', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = (read) => (read === 1 ? killedBySignal() : null);
+    expect(await stopOn(node)).toStrictEqual({
+      commands: [READ, READ, OFF, READ],
+      reverted: true,
+      warnings: 0,
+      handlers: {},
+    });
+  });
+
+  it('stop: off が失敗と返っても、キーが消えていれば済みとする', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onOff = () => {
+      delete node.handlers['/'];
+      return reply({ status: 1, stderr: 'off refused' });
+    };
+    const seen = await stopOn(node);
+    expect({ reverted: seen.reverted, handlers: seen.handlers }).toStrictEqual({
+      reverted: true,
+      handlers: {},
+    });
+  });
+
+  // --- "not there" is believed only on a node that would have shown it ------------
+
+  const RENAMED_HOST = 'renamed-node.example-tailnet.ts.net';
+  const STOPPED_REASON =
+    'tailscale is not connected (BackendState=Stopped); log in with the Tailscale app or CLI first';
+  const RECONNECT = `Connect Tailscale as ${HOST} again, then try once more`;
+
+  for (const row of [
+    {
+      label: 'Tailscale がつながっていない',
+      onStatus: disconnected,
+      detail: `${STOPPED_REASON}. ${RECONNECT}`,
+    },
+    {
+      label: '今の node 名が違う',
+      onStatus: () => connectedAs(RENAMED_HOST),
+      detail:
+        `this node is now ${RENAMED_HOST}, not ${HOST}. ` +
+        `Switch Tailscale back to the account that has ${HOST}, then try once more. ` +
+        'If you renamed this node, check it yourself with "tailscale serve status"',
+    },
+    {
+      label: 'status が失敗する',
+      onStatus: () => reply({ status: 1, stderr: 'tailscaled did not answer' }),
+      detail: `tailscale status exited with 1: tailscaled did not answer. ${RECONNECT}`,
+    },
+  ]) {
+    it(`stop: 設定が空に見えても、${row.label}時は、閉じたと言わず、理由と次の一手を知らせる`, async () => {
+      const node = serveNode({ '/': UPSTREAM });
+      node.onRead = nothingServed;
+      node.onStatus = row.onStatus;
+      const outcome = await node.provider.stop(ownHandle());
+      expect({
+        reverted: outcome.reverted,
+        warnings: outcome.warnings,
+        offs: node.count(OFF),
+        handlers: node.handlers,
+      }).toStrictEqual({
+        reverted: false,
+        warnings: [
+          `tailscale-serve: ${KEY}: could not confirm that it is closed: ${row.detail}`,
+        ],
+        offs: 0,
+        handlers: { '/': UPSTREAM },
+      });
+    });
+  }
+
+  it('stop: 前の名のキーが自分の物でも、今の node 名が違えば off を打たず、新しい名の / を残す', async () => {
+    const node = serveNode();
+    const upstreams: Record<string, string> = {
+      [HOST]: UPSTREAM,
+      [RENAMED_HOST]: 'http://127.0.0.1:39005',
+    };
+    const before = { ...upstreams };
+    node.onRead = () =>
+      reply({
+        stdout: JSON.stringify({
+          TCP: { '443': { HTTPS: true } },
+          Web: Object.fromEntries(
+            Object.entries(upstreams).map(([host, proxy]) => [
+              `${host}:443`,
+              { Handlers: { '/': { Proxy: proxy } } },
+            ]),
+          ),
+        }),
+      });
+    // `off` takes no host: it always acts on the name the node has now.
+    node.onOff = () => {
+      delete upstreams[RENAMED_HOST];
+      return reply({});
+    };
+    node.onStatus = () => connectedAs(RENAMED_HOST);
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings.length,
+      saysWhy: outcome.warnings.some((line) =>
+        line.includes(`this node is now ${RENAMED_HOST}, not ${HOST}`),
+      ),
+      saysWhatNext: outcome.warnings.some((line) =>
+        line.includes(`Switch Tailscale back to the account that has ${HOST}`),
+      ),
+      offs: node.count(OFF),
+      upstreams,
+    }).toStrictEqual({
+      reverted: false,
+      warnings: 1,
+      saysWhy: true,
+      saysWhatNext: true,
+      offs: 0,
+      upstreams: before,
+    });
+  });
+
+  it('stop: 1 回目の読みだけ空で、確かめの後に自分のキーが見えた時は、off 1 回で消して済みとする', async () => {
+    const node = serveNode({ ...KEEP, '/': UPSTREAM });
+    node.onRead = (read) => (read === 1 ? nothingServed() : null);
+    expect(await stopOn(node)).toStrictEqual({
+      commands: [READ, READ, OFF, READ],
+      reverted: true,
+      warnings: 0,
+      handlers: KEEP,
+    });
+  });
+
+  it('stop: off の後に切れて設定が空に見える時は、閉じたと言わない', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    let cut = false;
+    // The connection goes with the command, which therefore removed nothing.
+    node.onOff = () => {
+      cut = true;
+      return reply({});
+    };
+    node.onRead = () => (cut ? nothingServed() : null);
+    node.onStatus = () => (cut ? disconnected() : null);
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings.length,
+      saysWhy: outcome.warnings.some((line) => line.includes(STOPPED_REASON)),
+      saysWhatNext: outcome.warnings.some((line) => line.includes(RECONNECT)),
+      offs: node.count(OFF),
+      handlers: node.handlers,
+    }).toStrictEqual({
+      reverted: false,
+      warnings: 1,
+      saysWhy: true,
+      saysWhatNext: true,
+      offs: 1,
+      handlers: { '/': UPSTREAM },
+    });
+  });
+
+  it('stop: 設定の読みが空の出力の時は、設定なしと読まず、off を打たず、済みにしない', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = () => reply({ stdout: '' });
+    const seen = await stopOn(node);
+    expect({
+      offs: node.count(OFF),
+      reverted: seen.reverted,
+      warnings: seen.warnings,
+      handlers: seen.handlers,
+    }).toStrictEqual({ offs: 0, reverted: false, warnings: 1, handlers: { '/': UPSTREAM } });
+  });
+
+  const unreadable = (): Reply => reply({ status: 1, stderr: 'tailscaled did not answer' });
+  const UNREADABLE_REASON = 'tailscale serve exited with 1: tailscaled did not answer';
+  const CHECK_AND_RETRY = 'Make sure Tailscale is running and connected, then try once more';
+
+  it('stop: 閉じる前に設定を読めない時は、off を打たず、理由と次の一手を知らせる', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = unreadable;
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings,
+      offs: node.count(OFF),
+      handlers: node.handlers,
+    }).toStrictEqual({
+      reverted: false,
+      warnings: [
+        `tailscale-serve: ${KEY}: the serve configuration could not be read, ` +
+          `so it was left alone (${UNREADABLE_REASON}). ${CHECK_AND_RETRY}`,
+      ],
+      offs: 0,
+      handlers: { '/': UPSTREAM },
+    });
+  });
+
+  it('stop: off の後に設定を読めない時は、消えたと言わず、理由と次の一手を知らせる', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = () => (node.count(OFF) > 0 ? unreadable() : null);
+    const outcome = await node.provider.stop(ownHandle());
+    expect({
+      reverted: outcome.reverted,
+      warnings: outcome.warnings,
+      offs: node.count(OFF),
+    }).toStrictEqual({
+      reverted: false,
+      warnings: [
+        `tailscale-serve: ${KEY}: could not check that it was removed: ` +
+          `${UNREADABLE_REASON}. ${CHECK_AND_RETRY}`,
+      ],
+      offs: 1,
+    });
+  });
+
+  it('stop: 確かめの status が 1 回目だけ信号で終わった時は、読み直して済みとする', async () => {
+    const node = serveNode(KEEP);
+    node.onStatus = (status) => (status === 1 ? killedBySignal() : null);
+    const seen = await stopOn(node);
+    expect({
+      statuses: node.statuses,
+      reverted: seen.reverted,
+      warnings: seen.warnings,
+      handlers: seen.handlers,
+    }).toStrictEqual({ statuses: 2, reverted: true, warnings: 0, handlers: KEEP });
+  });
+
+  for (const row of [
+    { label: 'serve の後に切れて設定が空に見える', read: nothingServed, status: disconnected },
+    {
+      label: 'serve の後の読みが空の出力の',
+      read: () => reply({ stdout: '' }),
+      status: () => connectedAs(HOST),
+    },
+  ]) {
+    it(`start: ${row.label}時は、作られなかったと言わず、閉じていないと言う`, async () => {
+      const node = serveNode();
+      node.onRead = () => (node.count(SERVE) > 0 ? row.read() : null);
+      node.onStatus = () => (node.count(SERVE) > 0 ? row.status() : null);
+      const end = await startOn(node);
+      expect({
+        saysUnchecked:
+          'message' in end && end.message.includes(`could not check whether ${KEY} is served (`),
+        saysNotCreated: 'message' in end && end.message.includes('was not created'),
+        closed: 'closed' in end ? end.closed : NO_MARK,
+        offs: node.count(OFF),
+        handlers: node.handlers,
+      }).toStrictEqual({
+        saysUnchecked: true,
+        saysNotCreated: false,
+        closed: false,
+        offs: 0,
+        handlers: { '/': UPSTREAM },
+      });
+    });
+  }
+
+  it('start: serve が失敗し、その後に切れて設定が空に見える時は、元の文で、閉じていないと言う', async () => {
+    const node = serveNode();
+    node.onServe = (apply) => {
+      apply();
+      return reply({ status: 1, stderr: 'serve refused' });
+    };
+    node.onRead = () => (node.count(SERVE) > 0 ? nothingServed() : null);
+    node.onStatus = () => (node.count(SERVE) > 0 ? disconnected() : null);
+    const end = await startOn(node);
+    expect({ end, offs: node.count(OFF), handlers: node.handlers }).toStrictEqual({
+      end: {
+        message: 'tailscale-serve: tailscale serve exited with 1: serve refused',
+        closed: false,
+      },
+      offs: 0,
+      handlers: { '/': UPSTREAM },
+    });
+  });
+
+  it('[対照] start: つながったままキーが無い時は、作られなかったと言い、閉じていると言う', async () => {
+    const node = serveNode(KEEP);
+    node.onServe = () => reply({ stdout: 'Serve started and running in the background.' });
+    expect({
+      end: await startOn(node),
+      commands: node.commands,
+      handlers: node.handlers,
+    }).toStrictEqual({
+      end: {
+        message: `tailscale-serve: ${KEY} was not created (checked with serve status --json)`,
+        closed: true,
+      },
+      commands: [READ, SERVE, READ],
+      handlers: KEEP,
+    });
+  });
+
+  it('[対照] stop: off の後の読みが 1 回目だけ信号で終わった時は、読み直して済みとする', async () => {
+    const node = serveNode({ '/': UPSTREAM });
+    node.onRead = (read) => (read === 2 ? killedBySignal() : null);
+    expect(await stopOn(node)).toStrictEqual({
+      commands: [READ, OFF, READ, READ],
+      reverted: true,
+      warnings: 0,
+      handlers: {},
+    });
+  });
+
+  it('[対照] start: 時間切れの後、待つ間に入った設定も消す', async () => {
+    // Long enough that the later turn below comes first on a busy machine too.
+    const node = serveNode(KEEP, { timeoutRecheckMs: 100 });
+    let applyLate = (): void => undefined;
+    let booked = false;
+    node.onServe = (apply) => {
+      applyLate = () => apply();
+      return timedOut();
+    };
+    node.onRead = () => {
+      if (node.count(SERVE) > 0 && !booked) {
+        booked = true;
+        // On a later turn, so that no number of reads in this one can find it.
+        setImmediate(() => applyLate());
+      }
+      return null;
+    };
+    const end = await startOn(node);
+    expect({ end, handlers: node.handlers, offs: node.count(OFF) }).toStrictEqual({
+      end: {
+        message: 'tailscale-serve: tailscale serve failed: spawnSync tailscale ETIMEDOUT',
+        closed: true,
+      },
+      handlers: KEEP,
+      offs: 1,
+    });
+  });
+
+  // --- what must stay as it is ----------------------------------------------------
+
+  it('[対照] 前から在ったキーは、公開しても、閉じても、そのまま残る', async () => {
+    const node = serveNode(KEEP);
+    const end = await startOn(node);
+    const published = { ...node.handlers };
+    const stopped = 'value' in end ? await node.provider.stop(end.value) : null;
+    expect({ published, stopped, handlers: node.handlers }).toStrictEqual({
+      published: { ...KEEP, '/': UPSTREAM },
+      stopped: { reverted: true, skipped: [], warnings: [] },
+      handlers: KEEP,
+    });
+  });
+
+  it('[対照] 目当てのキーが前から在る時は、起こさず、その向き先に触らない', async () => {
+    const handlers = { '/': 'http://127.0.0.1:39001' };
+    const node = serveNode(handlers);
+    const end = await startOn(node);
+    expect({
+      threw: 'message' in end,
+      closed: 'closed' in end ? end.closed : NO_MARK,
+      commands: node.commands,
+      handlers: node.handlers,
+    }).toStrictEqual({ threw: true, closed: NO_MARK, commands: [READ], handlers });
   });
 });

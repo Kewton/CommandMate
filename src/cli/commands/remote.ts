@@ -62,9 +62,25 @@ import { CLILogger } from '../utils/logger';
 import { closeReadline, confirm, isInteractive } from '../utils/prompt';
 import { formatQrForTerminal } from '../utils/qr-terminal';
 import {
+  closeRemoteSession,
+  describeClue,
+  describeUnrecordedSession,
+  describeWayOut,
+  reportStopOutcome,
+  stopThroughProvider,
+  tellSafely,
+  type CloseResult,
+} from '../utils/remote-session';
+import {
   REMOTE_STATE_SCHEMA_VERSION,
+  completeRemoteState,
+  getRemoteStatePath,
+  isRemoteStateOnDisk,
+  openRemoteState,
+  parseRemoteState,
   readRemoteState,
-  removeRemoteState,
+  removeOwnRemoteState,
+  restoreRemoteState,
   writeRemoteState,
   type RemoteAuthScope,
   type RemoteState,
@@ -81,12 +97,17 @@ import {
   type ProviderCandidate,
   type RemoteHandle,
   type RemoteProviderId,
-  type StopOutcome,
 } from '../../lib/remote';
+import { ProviderStartError, letPendingSignalsLand } from '../../lib/remote/types';
 import { generateToken, hashToken, parseDuration } from '../../lib/security/auth';
-import { consumePairingHandoff, createPairingHandoff } from '../../lib/security/pairing-code';
+import {
+  consumePairingHandoff,
+  createPairingHandoff,
+  getDefaultPairingFilePath,
+  type CreatedPairing,
+} from '../../lib/security/pairing-code';
 import { existsSync } from 'fs';
-import { runStart } from './start';
+import { runStart, type StartResult } from './start';
 
 const logger = new CLILogger();
 
@@ -504,6 +525,16 @@ function parseEndpoint(url: string | undefined): Endpoint | null {
   }
 }
 
+/** No server is in the way of the one this session starts. */
+interface ServerCleared {
+  /** Whether a running one had to be stopped for that. */
+  stoppedRunning: boolean;
+}
+
+/** Shown when `up` gives up after it stopped the server that was running. */
+const SERVER_NOT_RESTARTED =
+  'The CommandMate server that was running was stopped and has not been started again.';
+
 /**
  * Make sure the server this session starts is one `remote` can pair with.
  *
@@ -515,14 +546,14 @@ function parseEndpoint(url: string | undefined): Endpoint | null {
  *
  * @param daemonManager - Manager for the main server's PID file
  * @param options - Parsed command options (for `--yes` / interactivity)
- * @returns An exit code to stop on, or null to continue
+ * @returns An exit code to stop on, or what was done to be able to continue
  */
 async function ensureNoConflictingServer(
   daemonManager: DaemonManager,
   options: RemoteOptions
-): Promise<ExitCode | null> {
+): Promise<ExitCode | ServerCleared> {
   if (!(await daemonManager.isRunning())) {
-    return null;
+    return { stoppedRunning: false };
   }
 
   const status = await daemonManager.getStatus();
@@ -569,11 +600,228 @@ async function ensureNoConflictingServer(
     return ExitCode.START_FAILED;
   }
 
-  return null;
+  return { stoppedRunning: true };
 }
 
 /**
- * Run the `up` flow: start, publish, pair (§5.3, steps 1-9).
+ * Close the session an earlier `remote` recorded, before a new one is opened.
+ *
+ * There is one record, so opening a second session would lose the only way to
+ * close the first. That one would then stay reachable, and in front of a server
+ * that may no longer ask for a token on that port (Issues #5020, #5021).
+ *
+ * A record that cannot be read does not count as a session: `remote stop` cannot
+ * act on it either, so refusing would leave the user with no way on.
+ *
+ * @param stoppedRunning - Whether a running server was stopped to get here
+ * @returns true when nothing recorded is left open and a new one may be opened
+ */
+async function closeEarlierSession(stoppedRunning: boolean): Promise<boolean> {
+  const earlier = readRemoteState();
+  if (earlier === null) return true;
+
+  logger.info(`Closing the earlier ${earlier.provider} session before opening a new one.`);
+  const closed = await closeRemoteSession(earlier, createRemoteProviders);
+  reportStopOutcome(closed.outcome);
+  logSecurityEvent({
+    timestamp: new Date().toISOString(),
+    command: 'remote',
+    action: closed.ok ? 'success' : 'failure',
+    details: `up: earlier session provider=${earlier.provider} reverted=${closed.ok}`,
+  });
+
+  // Read again: while this one was being closed, another terminal may have
+  // recorded a session of its own, and that one is still open.
+  if (closed.ok && readRemoteState() === null) {
+    logger.success(`The earlier ${earlier.provider} session is no longer open.`);
+    return true;
+  }
+
+  reportEarlierSessionInTheWay(earlier, closed);
+  if (stoppedRunning) {
+    logger.warn(SERVER_NOT_RESTARTED);
+  }
+  return false;
+}
+
+/**
+ * Say why the earlier session keeps a new one from being opened, and what to do.
+ *
+ * `remote stop` is suggested only while the record is still that session's: with
+ * another one in its place it would close what another terminal just opened.
+ *
+ * @param earlier - The earlier session, as it was recorded
+ * @param closed - What closing it came to
+ */
+function reportEarlierSessionInTheWay(earlier: RemoteState, closed: CloseResult): void {
+  const stillRecorded = isRemoteStateOnDisk(earlier);
+
+  if (closed.ok) {
+    logger.error(
+      stillRecorded
+        ? `The earlier ${earlier.provider} session is no longer open, but its record could not be removed, ` +
+            `so nothing new was published. Delete ${getRemoteStatePath()} and run "commandmate remote" again.`
+        : 'Another "commandmate remote" recorded a session while the earlier one was being closed, ' +
+            'so nothing new was published. Check it with "commandmate remote status".'
+    );
+    return;
+  }
+
+  if (closed.error !== undefined) {
+    logger.error(`Failed to close the ${earlier.provider} session: ${closed.error}`);
+  }
+  const unconfirmed =
+    `Could not confirm that the earlier ${earlier.provider} session is closed; ` +
+    'it may still be reachable. Nothing new was published. ';
+  if (!stillRecorded) {
+    logger.error(`${unconfirmed}${describeUnrecordedSession(earlier.handle)}`);
+    return;
+  }
+  logger.error(
+    `${unconfirmed}Run "commandmate remote stop" before starting a server without authentication.`
+  );
+  logger.info(describeWayOut(earlier.handle));
+}
+
+/** What ends `remote` from outside: Ctrl+C, a plain `kill`, a closed terminal. */
+const CANCEL_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+/** Cancel handling for the part of `up` that can still be undone. */
+interface CancelWatch {
+  signal: AbortSignal;
+  /** Remove this watch's own listeners. Safe to call more than once. */
+  dispose: () => void;
+}
+
+/**
+ * Turn Ctrl+C, and the other ways to end `remote`, into an abort signal.
+ *
+ * The listener only records the request: the main flow does the cleanup, in one
+ * place, so it cannot run twice. It stays attached after the first signal
+ * because removing it would let a second one kill the process mid-cleanup.
+ *
+ * @param isOpening - Whether there is already a session to close
+ * @returns The signal, and the way to detach
+ */
+function watchForCancel(isOpening: () => boolean): CancelWatch {
+  const controller = new AbortController();
+  const onCancel = (): void => {
+    if (controller.signal.aborted) return;
+    controller.abort();
+    tellSafely(() =>
+      logger.warn(
+        isOpening()
+          ? 'Cancelling: closing the remote session.'
+          : 'Cancelling: nothing will be published.'
+      )
+    );
+  };
+  // Writing to a terminal that is gone is reported as an `error` event, and one
+  // nobody listens to ends the process before the cleanup has.
+  const ignoreOutputError = (): void => undefined;
+  const outputs = [process.stdout, process.stderr];
+
+  for (const name of CANCEL_SIGNALS) process.on(name, onCancel);
+  for (const output of outputs) output.on('error', ignoreOutputError);
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const name of CANCEL_SIGNALS) process.removeListener(name, onCancel);
+      for (const output of outputs) output.removeListener('error', ignoreOutputError);
+    },
+  };
+}
+
+/**
+ * Wait for a check, but no longer than until the user cancels.
+ *
+ * The caller must look at `signal.aborted` before using the answer: when both
+ * arrive together, the cancel wins.
+ *
+ * @param signal - The cancel signal
+ * @param check - Starts the check; not called when already cancelled
+ * @returns The answer, or undefined when cancelled first
+ */
+async function untilCancelled<T>(
+  signal: AbortSignal,
+  check: () => Promise<T>
+): Promise<T | undefined> {
+  if (signal.aborted) return undefined;
+
+  let onAbort = (): void => undefined;
+  const cancelled = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    // race() also handles a rejection of the check that arrives after the cancel.
+    return await Promise.race([check(), cancelled]);
+  } catch (error) {
+    if (signal.aborted) return undefined;
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** What this invocation has put in place, and so what a rollback has to undo. */
+interface RemoteLaunch {
+  daemonManager: DaemonManager;
+  /** Whether a running server was stopped to get here. It is not brought back. */
+  stoppedRunning: boolean;
+  /** Where the handoff file goes; the server was given this same path. */
+  pairingFilePath: string;
+  /** Undo for {@link applyRemoteLaunchEnv}. */
+  restoreEnv: () => void;
+  /** Answer of `runStart`, or null before it answered. */
+  started: StartResult | null;
+  /** The outside door, as far as it was opened. */
+  owned: OwnedSession;
+}
+
+/** The choices a session is opened with. */
+interface RemoteSessionPlan {
+  provider: ProviderCandidate['provider'];
+  authScope: RemoteAuthScope;
+  sessionToken: string;
+  remoteIngressPort: number | undefined;
+  /** The `--port` value. */
+  port: RemoteOptions['port'];
+  pairingTtlMs: number;
+  expiresMs: number;
+}
+
+/** A published and recorded session. */
+interface OpenedSession {
+  state: RemoteState;
+  pairingCode: string;
+  serverUrl: string | undefined;
+  openedAt: number;
+}
+
+/** What the Provider opened or was about to open, and what was recorded of it. */
+interface OwnedSession {
+  /** Null until there may be something to close. */
+  handle: RemoteHandle | null;
+  /** The record this invocation wrote last, or null when it wrote none. */
+  record: RemoteState | null;
+  /** Exact contents of the record that the opening one replaced. */
+  earlier: Buffer | null;
+  /** Why the opening record could not be written. */
+  recordFailure: string | null;
+  /** Another command replaced or removed the opening record. */
+  changedByAnother: boolean;
+  /** Whether closing it was confirmed, or null while nobody has tried. */
+  closed: boolean | null;
+}
+
+/**
+ * Run the `up` flow: choose a Provider, start the server, verify it, publish it
+ * and show the pairing link (§5.3).
+ *
+ * Nothing is published unless the server started here is listening, alive and
+ * proven to be ours. Until the session is published and recorded, Ctrl+C cancels
+ * and closes whatever was opened.
  *
  * @param options - Parsed command options
  * @returns The exit code the caller should terminate with
@@ -663,19 +911,23 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
 
   // 2. A server already up cannot be given a pairing file after the fact.
   const daemonManager = new DaemonManager(getPidFilePath());
-  const conflict = await ensureNoConflictingServer(daemonManager, options);
-  if (conflict !== null) {
-    return conflict;
+  const cleared = await ensureNoConflictingServer(daemonManager, options);
+  if (typeof cleared === 'number') {
+    return cleared;
   }
 
-  // 3/4. Mint the session token and the pairing code. Neither is persisted in
-  // plaintext anywhere except the 0600 handoff file, which the server consumes
-  // and deletes on the first successful pairing.
-  const sessionToken = generateToken();
-  const authTokenHash = hashToken(sessionToken);
-  const pairing = createPairingHandoff({ ttlMs: pairingTtlMs, sessionToken });
+  // Only now, so that a run refused above leaves the earlier session alone.
+  if (!(await closeEarlierSession(cleared.stoppedRunning))) return ExitCode.START_FAILED;
 
-  // 4b. Issue #2489: in `remote-only` the Provider gets a socket of its own, so
+  // 3. The file a previous session left holds that session's plaintext token.
+  const pairingFilePath = getDefaultPairingFilePath();
+  consumePairingHandoff(pairingFilePath);
+
+  // Never persisted in plaintext except in the 0600 handoff file, which is
+  // written just before publishing and deleted on the first successful pairing.
+  const sessionToken = generateToken();
+
+  // 4. Issue #2489: in `remote-only` the Provider gets a socket of its own, so
   // "which listener did this arrive on" can answer "does this need a token".
   // Picked here rather than by the server because the Provider is started from
   // this process and has to be pointed somewhere; the server re-validates the
@@ -686,162 +938,451 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
       remoteIngressPort = await findFreeLoopbackPort();
     } catch (error) {
       logger.error(`Could not reserve a loopback port for the remote listener: ${getErrorMessage(error)}`);
-      consumePairingHandoff(pairing.filePath);
       return ExitCode.START_FAILED;
     }
   }
 
-  // 5. Start the server through the existing exit-free core. Not reimplemented:
-  // `runStart` already owns .env loading, port allocation and the daemon spawn.
-  const restoreEnv = applyRemoteLaunchEnv(
-    buildRemoteLaunchEnv({
-      authTokenHash,
-      authExpire: expires,
-      pairingFilePath: pairing.filePath,
-      authScope,
-      remoteIngressPort,
-    })
-  );
+  // 5. Start, verify and publish. From here until the session is recorded, Ctrl+C
+  // cancels, and every way out that did not publish goes through one rollback.
+  const owned: OwnedSession = {
+    handle: null,
+    record: null,
+    earlier: null,
+    recordFailure: null,
+    changedByAnother: false,
+    closed: null,
+  };
+  const cancel = watchForCancel(() => owned.handle !== null);
+  let session: OpenedSession | ExitCode;
+  try {
+    const restoreEnv = applyRemoteLaunchEnv(
+      buildRemoteLaunchEnv({
+        authTokenHash: hashToken(sessionToken),
+        authExpire: expires,
+        pairingFilePath,
+        authScope,
+        remoteIngressPort,
+      })
+    );
+    session = await openSessionOrRollback(
+      { provider, authScope, sessionToken, remoteIngressPort, port: options.port, pairingTtlMs, expiresMs },
+      {
+        daemonManager,
+        stoppedRunning: cleared.stoppedRunning,
+        pairingFilePath,
+        restoreEnv,
+        started: null,
+        owned,
+      },
+      cancel.signal
+    );
+  } finally {
+    cancel.dispose();
+  }
+  if (typeof session === 'number') {
+    return session;
+  }
 
+  // 6. The one and only display of the pairing code.
+  announceSession(session, options);
+  return ExitCode.SUCCESS;
+}
+
+/**
+ * Open the session, or undo everything this invocation put in place.
+ *
+ * @param plan - What to open
+ * @param launch - What there is to undo
+ * @param signal - The cancel signal
+ * @returns The published session, or the exit code of the failure
+ */
+async function openSessionOrRollback(
+  plan: RemoteSessionPlan,
+  launch: RemoteLaunch,
+  signal: AbortSignal
+): Promise<OpenedSession | ExitCode> {
+  let result: OpenedSession | ExitCode;
+  try {
+    const endpoint = await launchVerifiedServer(plan, launch, signal);
+    result =
+      typeof endpoint === 'number' ? endpoint : await publishSession(plan, launch, endpoint, signal);
+  } catch (error) {
+    await rollback(launch, signal);
+    throw error;
+  }
+  if (typeof result === 'number') {
+    await rollback(launch, signal);
+  }
+  return result;
+}
+
+/**
+ * Start the server and prove that it is the one that may be published.
+ *
+ * Undoes nothing itself: a returned exit code tells the caller to roll back.
+ *
+ * @param plan - What to open
+ * @param launch - Receives the answer of `runStart`
+ * @param signal - The cancel signal
+ * @returns The endpoint of the verified server, or the exit code to stop on
+ */
+async function launchVerifiedServer(
+  plan: RemoteSessionPlan,
+  launch: RemoteLaunch,
+  signal: AbortSignal
+): Promise<Endpoint | ExitCode> {
+  const { remoteIngressPort } = plan;
+
+  // Through the existing exit-free core. Not reimplemented: `runStart` already
+  // owns .env loading, the daemon spawn, and telling a server that opened from
+  // one that exited or is still starting.
   logger.info('Starting the CommandMate server...');
-  const started = await runStart({ daemon: true, port: options.port });
+  const started = await runStart({ daemon: true, port: plan.port }, { signal, callerStops: true });
+  launch.started = started;
   if (!started.ok) {
-    consumePairingHandoff(pairing.filePath);
-    restoreEnv();
     return started.exitCode;
+  }
+  if (signal.aborted) {
+    return ExitCode.START_FAILED;
+  }
+  // Unlike `start --daemon`, "still starting" is fatal here: fronting a socket
+  // that never opened hands the user a public URL that answers nothing.
+  if (started.outcome === 'starting') {
+    logger.error('The server did not start listening in time.');
+    return ExitCode.START_FAILED;
   }
 
   const endpoint = parseEndpoint(started.url);
   if (endpoint === null) {
     logger.error(`Could not determine the server endpoint from "${started.url}".`);
-    await rollback(daemonManager, pairing.filePath, restoreEnv);
     return ExitCode.START_FAILED;
   }
 
-  // 6. Wait for the listener. Unlike quickstart, a timeout is fatal here: the
-  // next step publishes this endpoint, and fronting a socket that never opened
-  // hands the user a public URL that answers nothing.
+  // `runStart` watched the port from its own reading of the configuration. The
+  // endpoint checked here is the reported one, which is what gets published.
   logger.info('Waiting for the server to become ready...');
-  if (!(await waitForServer(endpoint.host, endpoint.port))) {
+  const listening = await untilCancelled(signal, () => waitForServer(endpoint.host, endpoint.port));
+  if (signal.aborted) {
+    return ExitCode.START_FAILED;
+  }
+  if (!listening) {
     logger.error('The server did not start listening in time.');
-    await rollback(daemonManager, pairing.filePath, restoreEnv);
     return ExitCode.START_FAILED;
   }
   logger.success(`Server: ${started.url} (pid ${started.pid})`);
 
-  // 6b. Issue #2489: the remote listener is fatal in exactly the same way. The
+  // Issue #2489: the remote listener is fatal in exactly the same way. The
   // server refuses `remote-only` rather than dying when it cannot open this
   // socket — it must not take the user's local session down — so its absence
   // reaches us as a port that never answers, and publishing a URL that fronts
   // it would hand the user a QR code for nothing. Roll the whole session back.
   if (remoteIngressPort !== undefined) {
-    if (!(await waitForServer(REMOTE_INGRESS_HOST, remoteIngressPort))) {
+    const remoteListening = await untilCancelled(signal, () =>
+      waitForServer(REMOTE_INGRESS_HOST, remoteIngressPort)
+    );
+    if (signal.aborted) {
+      return ExitCode.START_FAILED;
+    }
+    if (!remoteListening) {
       logger.error(
         `The server did not open its remote listener on ${REMOTE_INGRESS_HOST}:${remoteIngressPort} in time.`
       );
       logger.info('Nothing was published. Re-run, or use "commandmate remote --auth all".');
-      await rollback(daemonManager, pairing.filePath, restoreEnv);
       return ExitCode.START_FAILED;
     }
     logger.success(`Remote listener: ${REMOTE_INGRESS_HOST}:${remoteIngressPort} (authentication required)`);
   }
 
-  // 6c. Issue #3087: a listening port is not proof that it is OUR server. An
+  // Issue #3087: a listening port is not proof that it is OUR server. An
   // orphan from an earlier `start --daemon` (no authentication) can hold the
   // port while the server started above dies on EADDRINUSE, and every TCP
   // check passes against it. Before the irreversible step, the exact port to
   // be published must refuse an unknown token (authentication is on) and
-  // accept the token minted above (only the server launched with its hash
-  // can). Anything short of both is a refusal: nothing is published.
-  const publishedHost = remoteIngressPort !== undefined ? REMOTE_INGRESS_HOST : endpoint.host;
-  const identity = await verifyLaunchedServer({
-    protocol: endpoint.protocol,
-    host: publishedHost,
-    port: remoteIngressPort ?? endpoint.port,
-    sessionToken,
-  });
+  // accept the token minted for this session (only the server launched with
+  // its hash can). Anything short of both is a refusal: nothing is published.
+  const identity = await untilCancelled(signal, () =>
+    verifyLaunchedServer({
+      protocol: endpoint.protocol,
+      host: remoteIngressPort !== undefined ? REMOTE_INGRESS_HOST : endpoint.host,
+      port: remoteIngressPort ?? endpoint.port,
+      sessionToken: plan.sessionToken,
+    })
+  );
+  if (signal.aborted || identity === undefined) {
+    return ExitCode.START_FAILED;
+  }
   if (!identity.ok) {
     logger.error(`Refusing to publish: ${identity.reason}.`);
     logger.info(
       'Nothing was published. Another process may be holding the port (for example an earlier ' +
         'CommandMate server that was not stopped). Stop it and re-run "commandmate remote".'
     );
-    await rollback(daemonManager, pairing.filePath, restoreEnv);
     logSecurityEvent({
       timestamp: new Date().toISOString(),
       command: 'remote',
       action: 'failure',
-      details: `up: listener identity not verified, nothing published (${provider.id})`,
+      details: `up: listener identity not verified, nothing published (${plan.provider.id})`,
     });
     return ExitCode.START_FAILED;
   }
 
-  // 7. Open the outside door. The Provider is handed 127.0.0.1 explicitly; it
-  // never reads CM_BIND (§9.1).
+  return endpoint;
+}
+
+/**
+ * Mint the pairing code, open the outside door and record the session.
+ *
+ * Must be entered with the cancel signal just checked: there is no await, and
+ * so no chance for a Ctrl+C to arrive, before the Provider is started.
+ *
+ * Closes nothing itself: `launch.owned` says what there is, and a returned exit
+ * code tells the caller to roll back.
+ *
+ * @param plan - What to open
+ * @param launch - The verified server; receives what was opened
+ * @param endpoint - Where that server listens
+ * @param signal - The cancel signal
+ * @returns The published session, or the exit code to stop on
+ */
+async function publishSession(
+  plan: RemoteSessionPlan,
+  launch: RemoteLaunch,
+  endpoint: Endpoint,
+  signal: AbortSignal
+): Promise<OpenedSession | ExitCode> {
+  const { provider, remoteIngressPort } = plan;
+  const { owned } = launch;
+
+  // Only now, so that a slow start neither uses up the pairing window nor
+  // leaves the plaintext token on disk while it waits. The server reads the
+  // file when a pairing request arrives, not at startup.
+  let pairing: CreatedPairing;
+  try {
+    pairing = createPairingHandoff({
+      filePath: launch.pairingFilePath,
+      ttlMs: plan.pairingTtlMs,
+      sessionToken: plan.sessionToken,
+    });
+  } catch (error) {
+    logger.error(`Could not write the pairing file: ${getErrorMessage(error)}`);
+    return ExitCode.START_FAILED;
+  }
+
+  const recordOf = (handle: RemoteHandle, at: number): RemoteState => ({
+    schemaVersion: REMOTE_STATE_SCHEMA_VERSION,
+    provider: handle.provider,
+    url: handle.url,
+    startedAt: new Date(at).toISOString(),
+    expiresAt: at + plan.expiresMs,
+    pairing: { filePath: pairing.filePath, expiresAt: pairing.expiresAt },
+    handle,
+    server: {
+      pid: launch.started?.pid ?? null,
+      port: endpoint.port,
+      remoteIngressPort: remoteIngressPort ?? null,
+    },
+    authScope: plan.authScope,
+  });
+
+  // Issue #5020: recorded before the session can outlive this process, not once
+  // it is published. A kill in between would otherwise leave it reachable with
+  // nothing `remote stop` could act on.
+  const onOwned = (handle: RemoteHandle): void => {
+    owned.handle = handle;
+    const opening: RemoteState = { ...recordOf(handle, Date.now()), opening: true };
+    try {
+      owned.earlier = openRemoteState(opening);
+    } catch (error) {
+      owned.recordFailure = getErrorMessage(error);
+      // Thrown on so that the Provider closes, or never opens, what it has.
+      throw error;
+    }
+    owned.record = opening;
+  };
+
+  // The Provider is handed 127.0.0.1 explicitly; it never reads CM_BIND (§9.1).
   //
   // Issue #2489: in `remote-only` it is handed the SEPARATE loopback port
   // instead. That substitution is the whole mechanism — the Provider reaches
   // only the listener that always authenticates, and the port the user's own
   // browser and CLI dial is never published.
-  const publishedPort = remoteIngressPort ?? endpoint.port;
   let handle: RemoteHandle;
   try {
-    handle = await provider.start({ port: publishedPort, signal: new AbortController().signal });
-  } catch (error) {
-    logger.error(`Provider ${provider.id} failed to start: ${getErrorMessage(error)}`);
-    await rollback(daemonManager, pairing.filePath, restoreEnv);
-    logSecurityEvent({
-      timestamp: new Date().toISOString(),
-      command: 'remote',
-      action: 'failure',
-      details: `up: provider start failed (${provider.id})`,
+    handle = await provider.start({
+      port: remoteIngressPort ?? endpoint.port,
+      signal,
+      onOwned,
     });
+  } catch (error) {
+    // The Provider has already tried to close it, so nobody else may.
+    if (error instanceof ProviderStartError) owned.closed = error.closed;
+    // A Ctrl+C in the terminal also reaches the Provider's own child, whose
+    // failure can get here before the signal reaches the listener.
+    await letPendingSignalsLand();
+
+    const { recordFailure } = owned;
+    if (recordFailure !== null) {
+      tellSafely(() => logger.error(`Failed to record the remote session: ${recordFailure}`));
+    } else if (!signal.aborted) {
+      tellSafely(() =>
+        logger.error(`Provider ${provider.id} failed to start: ${getErrorMessage(error)}`)
+      );
+      tellSafely(() =>
+        logSecurityEvent({
+          timestamp: new Date().toISOString(),
+          command: 'remote',
+          action: 'failure',
+          details: `up: provider start failed (${provider.id})`,
+        })
+      );
+    }
+    return ExitCode.START_FAILED;
+  }
+  // Also for a Provider that never called `onOwned`: from here on there is a
+  // session to close, whoever announced it.
+  owned.handle = handle;
+  if (signal.aborted) {
     return ExitCode.START_FAILED;
   }
   logger.success(`URL: ${handle.url}`);
 
-  // 8. Record the handle. Without it `remote stop` has no receipt, and §6.3-4
+  // Record the handle. Without it `remote stop` has no receipt, and §6.3-4
   // forbids guessing - so a session that cannot be recorded is rolled back
   // rather than left running with no way to prove what it created.
   const now = Date.now();
-  const state: RemoteState = {
-    schemaVersion: REMOTE_STATE_SCHEMA_VERSION,
-    provider: handle.provider,
-    url: handle.url,
-    startedAt: new Date(now).toISOString(),
-    expiresAt: now + expiresMs,
-    pairing: { filePath: pairing.filePath, expiresAt: pairing.expiresAt },
-    handle,
-    server: {
-      pid: started.pid ?? null,
-      port: endpoint.port,
-      remoteIngressPort: remoteIngressPort ?? null,
-    },
-    authScope,
-  };
-
+  const state = recordOf(handle, now);
   try {
-    writeRemoteState(state);
+    if (owned.record === null) {
+      writeRemoteState(state);
+    } else if (!completeRemoteState(owned.record, state)) {
+      owned.changedByAnother = true;
+      return ExitCode.START_FAILED;
+    }
   } catch (error) {
-    logger.error(`Failed to record the remote session: ${getErrorMessage(error)}`);
-    await closeRemoteSession(state);
-    await rollback(daemonManager, pairing.filePath, restoreEnv);
+    tellSafely(() =>
+      logger.error(`Failed to record the remote session: ${getErrorMessage(error)}`)
+    );
     return ExitCode.START_FAILED;
   }
+  owned.record = state;
 
-  // 9. The one and only display of the pairing code.
-  const pairingUrl = buildPairingUrl(handle.url, pairing.code);
+  // The last moment at which a Ctrl+C still cancels. Without the wait, one that
+  // arrived during the synchronous work above would be lost.
+  await letPendingSignalsLand();
+  if (signal.aborted) {
+    return ExitCode.START_FAILED;
+  }
+  return { state, pairingCode: pairing.code, serverUrl: launch.started?.url, openedAt: now };
+}
+
+/**
+ * Close the session that is not going to be published, unless the Provider has
+ * already tried, and give up its record once it is known to be closed.
+ *
+ * @param owned - What was opened; receives whether it is closed
+ */
+async function closeOwnSession(owned: OwnedSession): Promise<void> {
+  if (owned.handle === null) return;
+  if (owned.closed === null) {
+    const { provider } = owned.handle;
+    let result: CloseResult;
+    try {
+      result = await stopThroughProvider(owned.handle, createRemoteProviders);
+    } catch (error) {
+      // Not confirmed, which is what the user is told at the end.
+      result = { ok: false, error: getErrorMessage(error) };
+    }
+    owned.closed = result.ok;
+    // Said here because the last line only tells that it failed, not why.
+    tellSafely(() => reportStopOutcome(result.outcome));
+    if (result.error !== undefined) {
+      tellSafely(() => logger.error(`Failed to close the ${provider} session: ${result.error}`));
+    }
+  }
+  if (owned.closed) giveUpOwnRecord(owned);
+}
+
+/**
+ * Take back the record of a session that is known to be closed.
+ *
+ * The one it replaced comes back: that one may name a session that is still
+ * reachable (Issue #5020).
+ *
+ * @param owned - What was recorded
+ */
+function giveUpOwnRecord({ record, earlier }: OwnedSession): void {
+  // Never written, so whatever is on disk is not this session's.
+  if (record === null) return;
+  if (earlier === null) {
+    removeOwnRemoteState(record);
+    return;
+  }
+  try {
+    restoreRemoteState(record, earlier);
+  } catch (error) {
+    const lost = parseRemoteState(earlier.toString('utf8'));
+    const whose =
+      lost === null
+        ? 'the earlier session'
+        : `the earlier ${lost.provider} session (${describeClue(lost.handle)})`;
+    tellSafely(() =>
+      logger.error(`Could not put back the record of ${whose}: ${getErrorMessage(error)}`)
+    );
+  }
+}
+
+/**
+ * Say what became of the session, as the last thing before `up` gives up.
+ *
+ * Says nothing about a plain failure that was cleaned up: its reason has been
+ * shown, and nothing is left to do.
+ *
+ * @param owned - What was opened and recorded
+ * @param signal - The cancel signal
+ */
+function reportOwnSession(owned: OwnedSession, signal: AbortSignal): void {
+  const { handle, record } = owned;
+  if (handle === null) return;
+
+  if (!owned.closed) {
+    const recorded = record !== null && isRemoteStateOnDisk(record);
+    logger.error(
+      `Could not confirm that the ${handle.provider} session is closed; it may still be reachable. ` +
+        (recorded
+          ? 'Run "commandmate remote stop" before starting a server without authentication.'
+          : 'It is not recorded, so "commandmate remote stop" cannot close it. ' +
+            `Check ${describeClue(handle)} before starting a server without authentication.`)
+    );
+  } else if (owned.changedByAnother) {
+    logger.error(
+      'The session record was changed by another command, so this session was closed.'
+    );
+  } else if (signal.aborted) {
+    logger.info('The remote session was closed.');
+  }
+}
+
+/**
+ * Show the pairing link of a session that was just published.
+ *
+ * @param session - The published session
+ * @param options - Parsed command options (for `--json`)
+ */
+function announceSession(session: OpenedSession, options: RemoteOptions): void {
+  const { state } = session;
+  const pairingUrl = buildPairingUrl(state.url, session.pairingCode);
   if (!options.json) {
     announcePairing(pairingUrl);
-    logger.info(formatPairingExpiryLine(state.pairing.expiresAt, now));
+    logger.info(formatPairingExpiryLine(state.pairing.expiresAt, session.openedAt));
   }
 
+  const publishedPort = state.server.remoteIngressPort ?? state.server.port;
   logSecurityEvent({
     timestamp: new Date().toISOString(),
     command: 'remote',
     action: 'success',
     // Neither the pairing code nor the token appears here (§5.2).
-    details: `up: provider=${handle.provider} port=${publishedPort} auth=${authScope}`,
+    details: `up: provider=${state.provider} port=${publishedPort} auth=${state.authScope}`,
   });
 
   if (options.json) {
@@ -865,7 +1406,7 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
           server: {
             pid: state.server.pid,
             port: state.server.port,
-            url: started.url,
+            url: session.serverUrl,
             remoteIngressPort: state.server.remoteIngressPort ?? null,
           },
         },
@@ -874,32 +1415,100 @@ export async function runRemoteUp(options: RemoteOptions): Promise<ExitCode> {
       )
     );
   }
-
-  return ExitCode.SUCCESS;
 }
 
 /**
- * Undo a half-finished `up`.
+ * Undo a half-finished `up`. The only place that does, called at most once.
  *
- * The handoff file goes first and unconditionally: it is the only plaintext
- * copy of a token for a server that is about to stop existing.
+ * The outside door goes first: it is the only part another machine can reach,
+ * and a kill during the rest must not leave it open (Issue #5020). The handoff
+ * file follows unconditionally: it is the only plaintext copy of a token for a
+ * server that is about to stop existing.
  *
- * @param daemonManager - Manager for the server started by this invocation
- * @param pairingFilePath - Handoff file to delete
- * @param restoreEnv - Undo for {@link applyRemoteLaunchEnv}
+ * No step here throws, so each one runs whatever became of the one before it.
+ *
+ * @param launch - What this invocation put in place
+ * @param signal - The cancel signal
  */
-async function rollback(
-  daemonManager: DaemonManager,
-  pairingFilePath: string,
-  restoreEnv: () => void
-): Promise<void> {
-  consumePairingHandoff(pairingFilePath);
-  restoreEnv();
-  try {
-    await daemonManager.stop();
-  } catch (error) {
-    logger.warn(`Could not stop the server that was just started: ${getErrorMessage(error)}`);
+async function rollback(launch: RemoteLaunch, signal: AbortSignal): Promise<void> {
+  await closeOwnSession(launch.owned);
+  consumePairingHandoff(launch.pairingFilePath);
+  launch.restoreEnv();
+  await stopStartedServer(launch);
+  tellSafely(() => reportOwnSession(launch.owned, signal));
+  // Only for this refusal (Issue #5021): the user has something to clear away
+  // first, and has no server until then.
+  if (launch.stoppedRunning && launch.started?.exposureRefused) {
+    tellSafely(() => logger.warn(SERVER_NOT_RESTARTED));
   }
+}
+
+/**
+ * Stop the server this invocation started, if it started one.
+ *
+ * Only when it is ours. `stop()` acts on whatever the PID file names, and during
+ * a long wait another terminal may have stopped our server and started its own.
+ *
+ * @param launch - What this invocation put in place
+ */
+async function stopStartedServer({ daemonManager, started }: RemoteLaunch): Promise<void> {
+  if (started === null) return;
+  // Not decided by the exit code: a failure before the spawn has the same one.
+  const spawned = started.ok || started.outcome !== undefined || started.pid !== undefined;
+  if (!spawned) return;
+
+  try {
+    if (!(await mayStopRecordedServer(daemonManager, started.pid))) return;
+    if (!(await daemonManager.stop())) {
+      tellSafely(() =>
+        logger.warn(
+          'Could not confirm that the server that was just started has stopped. Check with "commandmate status".'
+        )
+      );
+    }
+  } catch (error) {
+    tellSafely(() =>
+      logger.warn(`Could not stop the server that was just started: ${getErrorMessage(error)}`)
+    );
+  }
+}
+
+/**
+ * Whether `stop()` would act on the server this invocation started.
+ *
+ * With no running server on record the answer is yes: `stop()` then only clears
+ * what ours left behind. Any doubt about a running one is a no.
+ *
+ * @param daemonManager - Manager for the main server's PID file
+ * @param startedPid - PID `runStart` reported
+ * @returns true when stopping cannot hit another server
+ */
+async function mayStopRecordedServer(
+  daemonManager: DaemonManager,
+  startedPid: number | undefined
+): Promise<boolean> {
+  let runningPid: number | undefined;
+  try {
+    const status = await daemonManager.getStatus();
+    if (!status?.running) return true;
+    runningPid = status.pid;
+  } catch {
+    // Falls through as an unknown PID.
+  }
+
+  if (runningPid === undefined || startedPid === undefined) {
+    logger.warn(
+      'Could not confirm which server is running, so it was left alone. Check with "commandmate status".'
+    );
+    return false;
+  }
+  if (runningPid !== startedPid) {
+    logger.warn(
+      `Another CommandMate server (PID: ${runningPid}) is running now, so it was left alone.`
+    );
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -996,54 +1605,6 @@ export function formatPairingExpiryLine(expiresAt: number, now: number = Date.no
 }
 
 /**
- * Close the outside door for a recorded session.
- *
- * Everything about this routine is shaped by §6.3: the Provider is handed the
- * recorded `RemoteHandle` and nothing else, so it can only undo what
- * CommandMate created; anything the handle also found already in place comes
- * back in `skipped` and is reported rather than removed. The state file is kept
- * when the revert did not complete, so a second `remote stop` can retry.
- *
- * @param state - The recorded session
- * @returns Whether the Provider reverted cleanly, plus what it reported
- */
-async function closeRemoteSession(
-  state: RemoteState
-): Promise<{ ok: boolean; outcome?: StopOutcome; error?: string }> {
-  // The plaintext token goes first, whatever happens to the Provider (§7.4).
-  consumePairingHandoff(state.pairing.filePath);
-
-  const provider = createRemoteProviders().find((entry) => entry.id === state.provider);
-  if (provider === undefined) {
-    return { ok: false, error: `Unknown provider in the state file: ${state.provider}` };
-  }
-
-  try {
-    const outcome = await provider.stop(state.handle);
-    if (outcome.reverted) {
-      removeRemoteState();
-    }
-    return { ok: outcome.reverted, outcome };
-  } catch (error) {
-    return { ok: false, error: getErrorMessage(error) };
-  }
-}
-
-/**
- * Report what the outcome of a Provider teardown was.
- *
- * @param outcome - What the Provider said it did
- */
-function reportStopOutcome(outcome: StopOutcome | undefined): void {
-  for (const skipped of outcome?.skipped ?? []) {
-    logger.info(`  Left alone (existed before this session): ${skipped}`);
-  }
-  for (const warning of outcome?.warnings ?? []) {
-    logger.warn(`  ${warning}`);
-  }
-}
-
-/**
  * Run the `status` flow (§5.4).
  *
  * This is also where `--expires` is enforced in Phase 1: `up` starts the server
@@ -1080,9 +1641,9 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
   );
 
   const expired = now > state.expiresAt;
-  let closed: { ok: boolean; outcome?: StopOutcome; error?: string } | null = null;
+  let closed: CloseResult | null = null;
   if (expired) {
-    closed = await closeRemoteSession(state);
+    closed = await closeRemoteSession(state, createRemoteProviders, options.json === true);
   }
 
   if (options.json) {
@@ -1095,9 +1656,11 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
             // Issue #2489: what `--auth` this session ran with. A record written
             // before #2489 has no such field and was, by construction, `all`.
             authScope: state.authScope ?? DEFAULT_REMOTE_AUTH_SCOPE,
+            // Issue #5020: only on a session that was still being opened.
+            ...(state.opening ? { opening: true } : {}),
             // The URL is public information; the pairing code and the token are
             // not, and neither appears here or anywhere else in `status` (§5.4).
-            url: state.url,
+            url: state.url === '' ? null : state.url,
             startedAt: state.startedAt,
             expiresAt: new Date(state.expiresAt).toISOString(),
             expired,
@@ -1119,7 +1682,7 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
     );
   } else {
     logger.info(`Provider:        ${state.provider}`);
-    logger.info(`URL:             ${state.url}`);
+    logger.info(`URL:             ${state.opening ? '(not published yet)' : state.url}`);
     logger.info(`Auth scope:      ${describeAuthScope(state)}`);
     logger.info(
       `Remote expires:  ${new Date(state.expiresAt).toISOString()} (${formatRemaining(state.expiresAt - now)})`
@@ -1127,16 +1690,26 @@ export async function runRemoteStatus(options: RemoteOptions): Promise<ExitCode>
     logger.info(`Pairing:         ${pairing}`);
     logger.info(`Server:          ${describeServer(server)}`);
     if (!expired) {
-      logger.info(describePairingNextStep(pairing));
+      logger.info(state.opening ? OPENING_SESSION_HINT : describePairingNextStep(pairing));
     }
   }
 
   if (closed !== null && !options.json) {
     if (closed.ok) {
-      logger.info('The remote session expired and its provider was closed. The server is still running.');
+      // A session that was never fully opened may have left no server behind.
+      logger.info(
+        'The remote session expired and its provider was closed.' +
+          (state.opening ? '' : ' The server is still running.')
+      );
     } else {
       logger.warn(`The remote session expired but could not be closed: ${closed.error ?? 'see below'}`);
       reportStopOutcome(closed.outcome);
+      // With another session's record in its place, a retry would close that one.
+      if (isRemoteStateOnDisk(state)) {
+        logger.info('Run "commandmate remote stop" to try closing it again.');
+      } else {
+        logger.warn(describeUnrecordedSession(state.handle));
+      }
     }
   }
 
@@ -1167,6 +1740,14 @@ function describePairingNextStep(pairing: PairingState): string {
   }
   return PAIRING_RESTART_HINT;
 }
+
+/**
+ * Shown for a session that was still being opened (Issue #5020). It does not say
+ * that opening failed: a `remote` in another terminal may still be waiting.
+ */
+const OPENING_SESSION_HINT =
+  'This session was still being opened when it was recorded. If no "commandmate remote" is running, ' +
+  'close it with "commandmate remote stop".';
 
 /** What to do when no unused pairing code is left (Issue #3127). */
 const PAIRING_RESTART_HINT =
@@ -1209,18 +1790,22 @@ export async function runRemotePair(options: RemoteOptions): Promise<ExitCode> {
   const state = readRemoteState();
   const now = Date.now();
 
-  const refuse = (pairing: PairingState | 'unavailable' | null, message: string): ExitCode => {
+  const refuse = (
+    pairing: PairingState | 'unavailable' | null,
+    message: string,
+    hint: string = PAIRING_RESTART_HINT
+  ): ExitCode => {
     if (options.json) {
       console.log(
         JSON.stringify(
-          { action: 'pair', pairingUrl: null, pairing: { state: pairing }, error: message, hint: PAIRING_RESTART_HINT },
+          { action: 'pair', pairingUrl: null, pairing: { state: pairing }, error: message, hint },
           null,
           2
         )
       );
     } else {
       logger.error(message);
-      logger.info(PAIRING_RESTART_HINT);
+      logger.info(hint);
     }
     logSecurityEvent({
       timestamp: new Date().toISOString(),
@@ -1233,6 +1818,15 @@ export async function runRemotePair(options: RemoteOptions): Promise<ExitCode> {
 
   if (state === null) {
     return refuse(null, 'No remote session is recorded, so there is no pairing to show.');
+  }
+  // Issue #5020: even when its URL is already known, nothing was published yet.
+  // Another terminal may still be opening it, so a restart is not suggested.
+  if (state.opening) {
+    return refuse(
+      'unavailable',
+      'The remote session was not fully opened, so there is no pairing to show.',
+      OPENING_SESSION_HINT
+    );
   }
   if (now > state.expiresAt) {
     return refuse(null, 'The remote session has expired.');
@@ -1335,7 +1929,7 @@ export async function runRemoteStop(options: RemoteOptions): Promise<ExitCode> {
     return ExitCode.SUCCESS;
   }
 
-  const closed = await closeRemoteSession(state);
+  const closed = await closeRemoteSession(state, createRemoteProviders, options.json === true);
   if (!options.json) {
     reportStopOutcome(closed.outcome);
   }
@@ -1363,10 +1957,21 @@ export async function runRemoteStop(options: RemoteOptions): Promise<ExitCode> {
       )
     );
   } else if (closed.ok) {
-    logger.success(`Closed the ${state.provider} session. The CommandMate server is still running.`);
+    // A session that was never fully opened may have left no server behind.
+    logger.success(
+      `Closed the ${state.provider} session.` +
+        (state.opening ? '' : ' The CommandMate server is still running.')
+    );
   } else {
     logger.error(`Failed to close the ${state.provider} session${closed.error ? `: ${closed.error}` : '.'}`);
-    logger.info('The state file was kept so "commandmate remote stop" can be retried.');
+    // With another session's record in its place, a retry would close that one,
+    // and deleting the file would lose it.
+    if (isRemoteStateOnDisk(state)) {
+      logger.info('The state file was kept so "commandmate remote stop" can be retried.');
+      logger.info(describeWayOut(state.handle));
+    } else {
+      logger.error(describeUnrecordedSession(state.handle));
+    }
   }
 
   return closed.ok ? ExitCode.SUCCESS : ExitCode.STOP_FAILED;

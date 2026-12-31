@@ -91,10 +91,12 @@ UAT を起こす worktree は、run-lock を machine-lock に載せた #4288 PR1
 8. **見通しは実績の率で幅を出す。** 本文: [verify-queue.md](verify-queue.md#見通しを実績の率で幅を出す)
 9. **「使っていない」「同じ条件だ」「生きている」を、外れうる観測から推測して許可に使う設計は、同じ種類の 2 回目で形を変える。** 観測を足して塞ぐのをやめ、(a) 推測を人の確認に置き換える（#4430 → 人の確認で消すコマンド）、(b) 推測が外れても安全側に倒れる範囲にだけ使う（観測は「残す」「待つ」側にだけ効かせる）、(c) 生存・同一を示す専用の印を作る（#4463 の心拍、#4433 の env-clean の listeners: 兄弟・祖先から持ち主を推すのをやめ、起動した側〈今は `commandmate start --daemon`〉が残す記録と process group・leader の起動時刻で確かめたものだけ免除）、のどれかに設計を替える。外れたら合格になる・消える・打ち切る向きの推測は、ゲートと受入条件を弱めることになる
 10. **易しい bug の速い道**（人の承認 2026-11-21）。本文: [difficulty.md](difficulty.md#1-2b-易しい-bug-の速い道)
+11. レビュー・真因の調べ・審判を頼む前に、席ごとに `scripts/orchestrate/seat-involvement.mjs` で関わりを探す: [exit-codes.md](exit-codes.md#1-5-seat-involvement-の-exit-code)
 
 ## 7. WIP の上限とレーンの組み方
 
 - PM はレーンを足す前に未マージのブランチ数を数える（`node scripts/orchestrate/flow-wip.mjs check`。exit 60 なら上限で、新しいレーンを入れずマージを先にする。上限は `.commandmate/flow.yaml` の `wip.total`）
+- 計画を出す前と、レーンを起動する（依頼を送る）前に、全レーンの分を `node scripts/orchestrate/flow-preflight.mjs` で見て、出力（stderr に出る）を計画に貼る。0 以外なら始めない。`--override` は前の命令から写さず、付けずに流してから足す: [exit-codes.md](exit-codes.md#1-5-flow-preflight-の-exit-code)
 - 本文: [ci-merge.md 6-3 マージの流れを定期的に見る](ci-merge.md#6-3-マージの流れを定期的に見る)
 - 着手・再開・報告のたびに、残りの Issue を「書くファイル」で分け、重ならないものと設計（読むだけ）は別レーンで同時にリーダーへ渡す。直列にするのは同じファイルを書くものと、統合の後でないと書けないものだけ。目安は 3 レーン（PM が結果を確かめきれる数とリーダーのコンテキストが上限。WIP の上限も守る）。重い検証の待ちが詰まるときは、CPU を使わない設計・レビュー・調査を前に倒す。見込みは並列にした場合の完了時刻で報告する
 - 待ちの間の次の 1 本: 本文: [workers.md](workers.md#3-2-待ちの間の切り替え)

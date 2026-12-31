@@ -35,6 +35,7 @@ import {
 } from '@/components/sidebar/BranchStatusIndicator';
 import { useCommandPalette } from '@/contexts/CommandPaletteContext';
 import { truncateString } from '@/lib/utils';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import type { GitStatus } from '@/types/models';
 import { MOBILE_DRAWER_OPENER_PROPS } from './mobile-drawer-opener';
 
@@ -59,6 +60,11 @@ export interface MobileHeaderProps {
    * Ignored for every status but `ready`; omitting it renders what it did before.
    */
   statusUnclassified?: boolean;
+  /**
+   * Issue #5027: when `status` was last confirmed (epoch ms) while tmux does not
+   * answer. Omitted for a status that was just read, which draws no time.
+   */
+  statusHeldSince?: number;
   /** Git status for branch display (Issue #111) */
   gitStatus?: GitStatus;
   /** Optional callback for the top-left button that opens the sidebar (branch list) drawer */
@@ -120,6 +126,7 @@ export function MobileHeader({
   repositoryName,
   status,
   statusUnclassified,
+  statusHeldSince,
   gitStatus,
   onMenuClick,
 }: MobileHeaderProps) {
@@ -135,6 +142,14 @@ export function MobileHeader({
   // Issue #2810: StatusDot would label this dot "Ready", the one word the
   // "cannot tell" look exists to avoid, so the label is resolved here.
   const showUnclassified = resolveUnclassifiedDot(status, statusUnclassified);
+  const unclassifiedLabel = showUnclassified ? t(UNCLASSIFIED_STATUS_LABEL_KEY) : undefined;
+  const heldTime =
+    statusHeldSince === undefined
+      ? null
+      : t('heldStatus.short', { time: formatConfirmedTime(statusHeldSince) });
+  const dotLabel = heldTime
+    ? `${unclassifiedLabel ?? t(`status.${status}`)} (${heldTime}) · ${t('heldStatus.long')}`
+    : unclassifiedLabel;
 
   return (
     <header
@@ -168,10 +183,20 @@ export function MobileHeader({
             data-testid="status-indicator"
             status={status}
             size="sm"
-            label={showUnclassified ? t(UNCLASSIFIED_STATUS_LABEL_KEY) : undefined}
+            label={dotLabel}
             className={showUnclassified ? `mr-2 ${UNCLASSIFIED_STATUS_DOT_CLASS}` : 'mr-2'}
             data-unclassified={showUnclassified ? 'true' : undefined}
           />
+          {/* Issue #5027: the name beside it gives way, never the buttons at
+              the edges. Hidden from screen readers: the dot's label says it. */}
+          {heldTime && (
+            <span
+              aria-hidden="true"
+              className="mr-2 flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
+            >
+              {heldTime}
+            </span>
+          )}
 
           {/* Worktree name and repository */}
           <div className="flex flex-col items-center min-w-0">
@@ -179,32 +204,39 @@ export function MobileHeader({
               role="heading"
               data-testid="worktree-name"
               title={worktreeName}
-              className="text-sm font-medium text-foreground truncate text-center leading-tight"
+              // Issue #5027: a centred column item is as wide as its text, so
+              // beside the time it needs a cap to truncate at all.
+              className={`text-sm font-medium text-foreground truncate text-center leading-tight${heldTime ? ' max-w-full' : ''}`}
             >
               {worktreeName}
             </h1>
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
+            <div className={`flex items-center gap-1 text-xs text-muted-foreground${heldTime ? ' min-w-0 max-w-full' : ''}`}>
               {repositoryName && (
-                <span className="truncate max-w-[100px] text-center">
+                <span className={`truncate max-w-[100px] text-center${heldTime ? ' min-w-0' : ''}`}>
                   {repositoryName}
                 </span>
               )}
               {gitStatus && gitStatus.currentBranch !== '(unknown)' && (
                 <>
-                  {repositoryName && <span className="text-muted-foreground/50">/</span>}
+                  {repositoryName && <span className={`text-muted-foreground/50${heldTime ? ' flex-shrink-0' : ''}`}>/</span>}
                   <span
-                    className="truncate max-w-[80px] font-mono"
+                    className={`truncate max-w-[80px] font-mono${heldTime ? ' min-w-0' : ''}`}
                     title={gitStatus.currentBranch}
                     data-testid="mobile-branch-name"
                   >
                     {truncateString(gitStatus.currentBranch, MOBILE_BRANCH_MAX_LENGTH)}
                   </span>
                   {gitStatus.isDirty && (
-                    <span className="text-warning" title={tWorktree('git.uncommittedChanges')}>*</span>
+                    <span
+                      className={`text-warning${heldTime ? ' flex-shrink-0' : ''}`}
+                      title={tWorktree('git.uncommittedChanges')}
+                    >
+                      *
+                    </span>
                   )}
                   {gitStatus.statusUnknown && (
                     <span
-                      className="text-muted-foreground"
+                      className={`text-muted-foreground${heldTime ? ' flex-shrink-0' : ''}`}
                       title={tWorktree('git.statusUnknown')}
                       data-testid="mobile-git-status-unknown"
                     >

@@ -29,6 +29,15 @@ export const MIGRATION_BACKUP_GENERATIONS = 3;
 /** Set to `1` to start without the copy (e.g. not enough free disk space). */
 export const SKIP_MIGRATION_BACKUP_ENV = 'CM_DB_SKIP_MIGRATION_BACKUP';
 
+/** `code` of the error of {@link createPreMigrationBackup}: the copy could not be made (Issue #5002). */
+export const BACKUP_FAILED_CODE = 'CM_DB_BACKUP_FAILED';
+
+/** The same, when the copy was made and failed its integrity check. */
+export const BACKUP_DAMAGED_CODE = 'CM_DB_BACKUP_DAMAGED';
+
+/** The same, when the copy is at another version: another process migrated meanwhile. */
+export const BACKUP_CHANGED_CODE = 'CM_DB_BACKUP_CHANGED';
+
 const TEMP_SUFFIX = '.partial';
 
 /** `<db file name><suffix>` in the copy directory holds the last fully migrated version. */
@@ -135,6 +144,26 @@ function backupDirFor(dbName: string): { dir: string; dbFileName: string } {
   return { dir: path.join(path.dirname(dbPath), MIGRATION_BACKUP_DIR_NAME), dbFileName: path.basename(dbPath) };
 }
 
+/** The folder that holds a completed copy of `dbPath` taken at `fromVersion`, or null (Issue #5002). */
+export function findMigrationBackupDir(dbPath: string, fromVersion: number): string | null {
+  const { dir, dbFileName } = backupDirFor(dbPath);
+  const taken = listMigrationBackups(dir, dbFileName).some((copy) => parseVersions(copy)?.from === fromVersion);
+  return taken ? dir : null;
+}
+
+/**
+ * Whether the error that stopped a copy says it could not be written: a failed
+ * file operation, a full disk, or a file SQLite could not open (Issue #5002).
+ *
+ * Only then does starting without the copy help. A damaged or locked database
+ * would be migrated with nothing to go back to.
+ */
+export function isCopyNotWritten(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { code, syscall } = error as { code?: unknown; syscall?: unknown };
+  return typeof syscall === 'string' || code === 'SQLITE_FULL' || code === 'SQLITE_CANTOPEN';
+}
+
 function lastCompleteVersionPath(dir: string, dbFileName: string): string {
   return path.join(dir, `${dbFileName}${LAST_COMPLETE_VERSION_SUFFIX}`);
 }
@@ -190,7 +219,7 @@ function verifyCopy(copyPath: string, expectedVersion: number): void {
   try {
     const integrity = copy.pragma('integrity_check', { simple: true });
     if (integrity !== 'ok') {
-      throw new Error(`integrity_check returned ${String(integrity)}`);
+      throw Object.assign(new Error(`integrity_check returned ${String(integrity)}`), { code: BACKUP_DAMAGED_CODE });
     }
     let version = 0;
     try {
@@ -203,7 +232,9 @@ function verifyCopy(copyPath: string, expectedVersion: number): void {
     }
     if (version !== expectedVersion) {
       // Another process migrated between our version read and the copy (#1360).
-      throw new Error(`copy is at schema v${version}, expected v${expectedVersion}`);
+      throw Object.assign(new Error(`copy is at schema v${version}, expected v${expectedVersion}`), {
+        code: BACKUP_CHANGED_CODE,
+      });
     }
   } finally {
     copy.close();
@@ -214,8 +245,10 @@ function verifyCopy(copyPath: string, expectedVersion: number): void {
  * Take and verify the pre-migration copy, then prune old generations.
  *
  * @throws Error when the copy cannot be made or verified. The caller must not
- *   start migrating then; the message names the directory, the reason and the
- *   `CM_DB_SKIP_MIGRATION_BACKUP=1` escape hatch.
+ *   start migrating then; the message names the directory and the reason, and
+ *   the `CM_DB_SKIP_MIGRATION_BACKUP=1` escape hatch when the copy could not be
+ *   written. `code` is one of the three `BACKUP_*_CODE` values and `cause` is
+ *   the original error (Issue #5002).
  */
 export function createPreMigrationBackup(
   db: Database.Database,
@@ -249,10 +282,19 @@ export function createPreMigrationBackup(
       // best effort: a leftover *.partial is never counted as a completed copy
     }
     const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Could not back up the database before migrating it (v${fromVersion} -> v${toVersion}). ` +
-      `No migration was run. Backup directory: ${dir}. Reason: ${reason}. ` +
-      `To start without the backup (e.g. when disk space is short), set ${SKIP_MIGRATION_BACKUP_ENV}=1.`
+    const skipAdvice = isCopyNotWritten(error)
+      ? ` To start without the backup (e.g. when disk space is short), set ${SKIP_MIGRATION_BACKUP_ENV}=1.`
+      : '';
+    const originalCode = (error as { code?: unknown } | null | undefined)?.code;
+    const code =
+      originalCode === BACKUP_DAMAGED_CODE || originalCode === BACKUP_CHANGED_CODE ? originalCode : BACKUP_FAILED_CODE;
+    throw Object.assign(
+      new Error(
+        `Could not back up the database before migrating it (v${fromVersion} -> v${toVersion}). ` +
+        `No migration was run. Backup directory: ${dir}. Reason: ${reason}.${skipAdvice}`,
+        { cause: error }
+      ),
+      { code }
     );
   }
 

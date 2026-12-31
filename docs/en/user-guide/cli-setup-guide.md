@@ -276,6 +276,16 @@ commandmate start --dev
 commandmate start --port 3001
 ```
 
+### Startup Outcomes (Issue #5002)
+
+`commandmate start --daemon`, `commandmate` with no arguments, the restart in `commandmate update`, `scripts/start.sh --daemon` and `scripts/build-and-start.sh --daemon` wait up to 5 minutes for the server they started to listen (for `update`, up to 5 minutes for the first HTTP answer and 30 seconds after it; the scripts also check liveness about 4 seconds after the start).
+
+- **Usable**: the port is listening and the process is alive: success (0). The scripts also check liveness after about 4 seconds.
+- **Exited**: the process ended before the port opened: failure. The last 20 lines of the server log are shown as the reason, and `start --daemon`, the no-argument command and `update` exit with 3; the scripts exit with 1. The server's own exit code is 78 when it cannot use its database or a setting is wrong, or when it is started without authentication and a `remote` session is left open or its record cannot be read (2 when a certificate file is missing, unreadable or too large), and 1 when another process is using the port or the database, but the CLI's 3 and the scripts' 1 stay the same ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
+- **Still starting**: after 5 minutes without a listener, it does not say success or `ready`; it says it is still starting and not confirmed to be usable, and exits with 0 (the server is left running). `update` exits with 3 on timeout. The scripts print the same wording, exit with 0 and keep the PID file.
+
+While waiting, a notice is printed once after 10 seconds and every 60 seconds after that. Ctrl+C while waiting differs by entry point: in the CLI (`start --daemon`, the no-argument command, `update`) it only stops waiting and the server keeps running; in the scripts the server also stops. On a machine without `lsof`, or where its answer is not certain, the scripts only check liveness after about 4 seconds and report success with a note that the listening port was not verified. `commandmate remote` also waits up to 5 minutes, but if the server exits, does not open within 5 minutes, or you press Ctrl+C before publishing starts, it publishes nothing, stops the server it started and exits 3 (see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)). With PM2 it does not wait for the listener; check the state with `pm2 status`.
+
 ### Checking Server Status
 
 ```bash
@@ -361,6 +371,8 @@ commandmate start [options]
 | `--allowed-ips <cidrs>` | Allowed IP addresses/CIDR ranges (comma-separated, Issue #331) |
 | `--trust-proxy` | Trust the `X-Forwarded-For` header from a reverse proxy |
 
+When you start without authentication and a `commandmate remote` session left open points at the same port, the session is closed before the server is started. If it cannot be confirmed as closed, or a record cannot be read, the server is not started and the command exits 3 (Issue #5021; for what to do next, see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)).
+
 #### Parallel Worktree Development (Issue #136)
 
 Run an independent server per worktree.
@@ -390,6 +402,10 @@ commandmate stop [options]
 |--------|-------------|
 | `-f, --force` | Force stop (SIGKILL) |
 | `-i, --issue <number>` | Stop the server for a specific issue worktree (Issue #136) |
+
+If a `commandmate remote` session is left open, it is closed first and then the server is stopped (Issue #5021). If the session cannot be confirmed as closed, the server is still stopped and the command exits 4. If a page is still open on your phone, it may take about 30 seconds (counted from the limits of the waits, not measured).
+
+When it exits 4, the `commandmate start` in `commandmate stop && commandmate start` does not run. Clean up the session first. For how `--issue` behaves and how to clean up, see [`commandmate remote`](./cli-operations-guide.md#commandmate-remote).
 
 ### commandmate status
 
@@ -579,6 +595,8 @@ node -v  # v22+ required
 
 ### Database Errors
 
+First check the server log for the reason ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)). The steps below delete not only your records but also the copies taken before migrations (`~/.commandmate/data/db-backups/`).
+
 ```bash
 # Reset database (data will be deleted)
 rm -rf ~/.commandmate/data
@@ -588,6 +606,8 @@ commandmate init --force
 ---
 
 ## Upgrading
+
+**If you upgrade from v0.65.0 or earlier and have ever used `commandmate remote`, do not use any of the ways below (`commandmate update`, manual, or git clone). Follow the steps in [Caveats](#caveats) instead.**
 
 If CommandMate is installed globally (`npm install -g commandmate`), a single `commandmate update` upgrades it.
 
@@ -602,7 +622,7 @@ In a global install, it runs the following steps:
 3. Stop the server if it is running
 4. Run `npm install -g commandmate@latest`
 5. Verify that the installed version matches the latest version
-6. Restart the server it stopped and wait for it to respond (up to 30 seconds)
+6. Restart the server it stopped and wait for it to respond (up to 5 minutes while there is no HTTP answer, 30 seconds from the first answer)
 
 If the server was not running beforehand, it is not started for you.
 If you are already up to date, if your local version is newer, or if either version is a prerelease, the update is skipped.
@@ -638,6 +658,18 @@ Without `--yes` in an environment that has no TTY (CI, scripts), nothing is upda
 - **Permission errors (EACCES)**: do not re-run with `sudo`. Fix the npm global directory permissions as described in [Permission Error (EACCES)](#permission-error-eacces), then run `commandmate update` again.
 - **When authentication is enabled**: the post-restart check degrades to "the server responds" and finishes with a warning instead of a strict readiness check. Set `CM_AUTH_TOKEN` for the strict check (IP restrictions and self-signed certificates degrade it the same way).
 - **If the update fails**: the command prints a rollback command for the version you had before (`npm install -g commandmate@<previous-version>`). If the server cannot be stopped, the update aborts without changing anything.
+- **If you upgrade from v0.65.0 or earlier and have ever used `commandmate remote`**: do not use `commandmate update` or the update button on the page. Upgrade in this order instead. A session is not closed by itself when it expires, and the earlier version updates without checking for one. (If you have never used it, `commandmate update` works as usual.)
+  1. Stop **every** server. Check that `commandmate stop` (`commandmate stop --issue <number>` for an `--issue` server) exits with code `0` (if it exits with `4`, tell the reasons apart as in step 3 of "Going Back to an Earlier Version" below). Stop PM2 and systemd in their own way, one in the foreground with Ctrl+C in its terminal, and one started from a checkout with `node bin/commandmate.js stop` in the directory you started it from.
+  2. If you use a global install, install the new version with `npm install -g commandmate@latest`. Do not start it yet.
+  3. After checking that `commandmate --version` says `0.66.0` or later, run `commandmate remote stop` (for a session opened with Tailscale, first connect Tailscale with the same account and name as when you opened it). If it says `Failed to close`, clean it up with "What is not cleaned up" in [`commandmate remote`](./cli-operations-guide.md#commandmate-remote). When it closes a session it also says `The CommandMate server is still running.`, but if you stopped it in 1, it is not.
+  4. If you have ever opened a session from a checkout, run `git pull`, `npm install` and `npm run build:all`, in this order, in the directory you opened it from (usually the top of the checkout). After checking that `node bin/commandmate.js --version` says `0.66.0` or later, run `node bin/commandmate.js remote stop` there. Do not start it yet. Anywhere else, or with a globally installed CLI, the record is not found. If it says `Failed to close`, do as in 3.
+  5. **Whatever 3 and 4 said**, check as in step 3 of "What is not cleaned up" that no session is left open. When you ran `commandmate remote` again, the earlier version did not close the previous session; it only replaced the record. Another session may be open even after `Closed the ... session.` For Cloudflare, look in `ps -axww -o pid=,command=` for anything whose `--pidfile` ends with `.commandmate/cloudflared.pid`. If one is a session you opened, stop only that number with `kill <number>`, and look until it is gone (stop one opened with `sudo` or by another user as that user). For Tailscale, look with each account you opened a session with.
+  6. Once you know that none is left, start the server the way you usually do (for example `commandmate start --daemon`). Do not start while you cannot confirm it. The new version may not find a session that is left, and a server without authentication may be reached from outside.
+- **If upgrading from v0.65.0 or earlier to v0.66.0 or later exits with code `3`**: `commandmate update` of the earlier version waits only 30 seconds for a response and does not notice if the server ends in the meantime. When it prints `サーバは起動しましたが応答を確認できませんでした` (the server started but its response could not be confirmed), or `The server started but did not answer in time.` if you run it with `npx`, the new version is installed and the server is in one of two states. **Before you start it again**, tell them apart with `commandmate status` and the server log (`~/.commandmate/logs/server.log`).
+  - **It is running** (`Status:  Running`): it is still starting. If you upgraded from v0.64.0 or earlier, the database migration may still be going on (a v0.66.0 or later server does not open its port until the migration is done). Do not stop it; wait until the page opens. It may still end while you wait, so if the page does not open, check `commandmate status` again.
+  - **It is not running** (`Status:  Not running` or `Stopped`): it ended with a reason. Read the end of the log, fix the cause, then start it ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)). If there is no log file (when you upgraded from v0.46.0 or earlier), run `commandmate start --daemon` after you have checked that the server is not running. If it cannot start, the reason is shown in the terminal.
+
+  If you upgrade from v0.64.0 or earlier and have many records, use the steps in "Upgrading Manually" below: the CLI of the new version waits up to 5 minutes.
 
 ### Upgrading Manually (fallback)
 
@@ -671,9 +703,24 @@ commandmate --version
 
 ### Going Back to an Earlier Version (database version 75)
 
+**Whichever version you go back to, stop everything with the current version in this order before you install the earlier one.** Replacing the package while a server is running may crash it.
+
+1. Stop each `--issue` server with `commandmate stop --issue <number>` and check that it exits with code `0`
+2. Stop every server you did not start with `commandmate start --daemon`: PM2 and systemd in their own way, and one in the foreground (`commandmate start`, `npm start`) with Ctrl+C in its terminal. For one started from a checkout (also by `remote` in that checkout), run `node bin/commandmate.js stop` in the directory you started it from. If one is left, the `commandmate stop` below may exit with `4`. One on another port keeps running even when it exits with `0`, so be sure to stop it here
+3. Run `commandmate stop` and check that it exits with code `0`. If it does not, do not go on unless a line below says you can. If it exits with `4`, here or in step 1, the reason on the screen decides
+   - A line with `something is answering on`: something without a record is running on the configured port. Look at the command after `PID` on that line. If it is CommandMate, stop it as in step 2 (if none of those fits, `kill <PID>`). If it is not CommandMate and no other reason is shown, you can go on (use another port when you start)
+   - A line with `Failed to stop`: the server could not be stopped. Do not go on until it has stopped
+   - A line with `session` (not one that ends with `is no longer open.`, which says it was closed): a remote session (`commandmate remote`) may still be open. Clean it up before you go on, following the message on the screen and "What is not cleaned up" in [`commandmate remote`](./cli-operations-guide.md#commandmate-remote)
+4. If you have ever opened a session from a checkout, run `node bin/commandmate.js remote stop` in the directory you opened it from (usually the top of the checkout), after checking that `node bin/commandmate.js --version` says `0.66.0` or later. If the checkout is v0.65.0 or earlier, first bring it up to the new version with `git pull`, `npm install` and `npm run build:all`. If it says `Failed to close`, clean it up with "What is not cleaned up"
+5. If you have ever used `commandmate remote`, **whatever 3 and 4 said**, check as in step 3 of "What is not cleaned up" in [`commandmate remote`](./cli-operations-guide.md#commandmate-remote) that no session is left open. `commandmate stop` and `remote stop` close only the one session that still has a record. For Cloudflare, look in `ps -axww -o pid=,command=` for anything whose `--pidfile` ends with `.commandmate/cloudflared.pid`. If one is a session you opened, stop only that number with `kill <number>`, and look until it is gone (stop one opened with `sudo` or by another user as that user). For Tailscale, look with each account you opened a session with. Do not go on while you cannot confirm it
+
+Clean up sessions first because v0.65.0 and earlier start without checking for one. A server started without authentication on the same port can then be reached from outside. The earlier CLI also cannot close every session: it cannot read the record of a Cloudflare session that was interrupted while it was being opened, before its URL was known, so it says `No remote session is recorded` and exits with `0`.
+
+**To go back to v0.65.0**, then just install it with `npm install -g commandmate@0.65.0` and start it with `commandmate start --daemon` (`commandmate update` cannot go back). Its database is also version 75, so there is nothing to take back. **To go back to v0.64.0 or earlier**, go on with the steps below to take the database back too.
+
 Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate cannot use a version 75 database. Before you install the earlier version, stop **all** servers that run from the same install or use a database you are taking back (including `--issue` servers). Then, one database at a time, take each database you will use with the earlier version back to a version it can open, with (a) or (b) below. v0.62.0 through v0.64.0 can open up to version 74, and v0.51.1 through v0.61.3 up to version 72. A database you cannot take back that far cannot be used with that version.
 
-> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there.
+> **If you started the earlier version without doing that**: the server starts and the page opens, but data such as the worktree list does not load (the API returns 500). Because the start looks successful, check the server log for `This database (schema v75) was created by a newer version of CommandMate`. The database is not changed and your records are still there. This is up to the version you started, and v0.51.1 through v0.64.0 above behave this way. A version that checks the database before it opens its port does not start: it ends with the reason and the next step in the log ([how to read the log](./troubleshooting.md#server-ends-because-it-cannot-use-its-database)).
 >
 > | How you started it | Log | How to stop it |
 > |---|---|---|

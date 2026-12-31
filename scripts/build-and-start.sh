@@ -250,7 +250,8 @@ TOLD=$(CM_LIVE_CHECKOUT_TOLD="$TOLD" check_live_checkout) || exit 1
 
 # Initialize database
 echo "=== Initializing database ==="
-npm run db:init
+# Issue #5002: a database that cannot be used stops here, unchanged, before the build.
+npm run db:init || exit 1
 echo ""
 
 # Check for daemon mode
@@ -306,6 +307,8 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
     # Start server in background with nohup
     # [S4-005] Create the log owner-only up front (0600, as the CLI does), not 0640 after the fact
     [ -e "$LOG_FILE" ] || (umask 077; : > "$LOG_FILE")
+    START_SECONDS=$SECONDS
+    LOG_OFFSET=$(start_log_offset "$LOG_FILE")
     nohup npm start >> "$LOG_FILE" 2>&1 &
     SERVER_PID=$!
     echo $SERVER_PID > "$PID_FILE" && chmod 600 "$PID_FILE"  # [S4-003]
@@ -314,18 +317,12 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
     sleep 1
     chmod 600 "$LOG_FILE" 2>/dev/null || true  # [S4-005] same 0600 as the CLI daemon log
 
-    # Wait a moment and check if server started
-    sleep 3
-    if kill -0 "$SERVER_PID" 2>/dev/null; then
-        echo "✓ Server started successfully (PID: $SERVER_PID)"
-        echo "  Log file: $LOG_FILE"
-        echo "  PID file: $PID_FILE"
-        echo ""
-        echo "To view logs:  tail -f $LOG_FILE"
+    # Watch the server: listening, ended (reason printed), or still starting at the cap.
+    START_RESULT=0
+    wait_for_server_start "$SERVER_PID" "$PORT" "$LOG_FILE" "$PID_FILE" "$LOG_OFFSET" "$START_SECONDS" no || START_RESULT=$?
+    if [ "$START_RESULT" -eq 0 ]; then
         echo "To stop:       CM_PORT=$PORT ./scripts/stop-server.sh"
-    else
-        echo "✗ Server failed to start. Check logs: $LOG_FILE"
-        rm -f "$PID_FILE"
+    elif [ "$START_RESULT" -ne 2 ]; then
         exit 1
     fi
 else

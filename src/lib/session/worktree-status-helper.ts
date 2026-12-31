@@ -42,6 +42,15 @@ import {
 import { forgetSessionSurface, publishSessionSurface } from './cli-session';
 import { resolveCaptureSpec } from '@/lib/cli-tools/capture-spec';
 import { probeToolSessionLiveness } from '@/lib/cli-tools/session-liveness';
+import {
+  confirmStatus,
+  forgetEndedSession,
+  forgetReplacedSession,
+  heldStatus,
+  readDisplayLiveness,
+  recheckSession,
+  type SessionListReading,
+} from '@/lib/cli-tools/session-display-snapshot';
 import { getLastServerResponseTimestamp, buildCompositeKey } from '@/lib/polling/auto-yes-manager';
 import { GLOBAL_SESSION_WORKTREE_ID } from '@/lib/session/global-session-constants';
 import { isApiAnswerableStructuredWait, peekPromptWaiting } from '@/lib/session/prompt-waiting-composition';
@@ -97,6 +106,10 @@ const logger = createLogger('lib/session/worktree-status-helper');
  * (and, for claude, only after `isSessionHealthy` agrees), so a worktree with
  * nothing running costs zero captures however many tools exist.
  *
+ * Since Issue #5027 the two reads of a session share a screen, taken or cached,
+ * so these count what was asked for; tmux is reached at most that often, except
+ * when the screen could not settle the liveness and one more is taken.
+ *
  * Passed in and mutated rather than returned, so that adding instrumentation
  * does not change `WorktreeSessionStatus` — which is published verbatim to
  * every client of `GET /api/worktrees`.
@@ -104,16 +117,15 @@ const logger = createLogger('lib/session/worktree-status-helper');
 export interface StatusDetectionMetrics {
   /** Probes constructed: one per CLI tool primary, plus one per alias instance. */
   probeCount: number;
-  /** `capture-pane` calls actually issued (throwing ones included). */
+  /** Screens asked for to read a status from (throwing ones included). */
   captureCount: number;
   /**
-   * Liveness probes actually issued — one `capture-pane` each.
+   * Liveness probes made.
    *
    * Issue #2070 widened this from "claude primaries/aliases only": the check it
-   * counts is no longer claude's alone, so a worktree with a running codex now
-   * costs the same two round trips a running claude has always cost. It is
-   * still one probe per RUNNING session and zero for a worktree with nothing
-   * running, which is the property this counter exists to make visible.
+   * counts is no longer claude's alone. It is still one probe per RUNNING
+   * session and zero for a worktree with nothing running, which is the property
+   * this counter exists to make visible.
    */
   healthCheckCount: number;
 }
@@ -210,7 +222,9 @@ export interface CliToolSessionStatus {
    * **The key is omitted rather than set to null when nothing is known**, for
    * the reason {@link model} gives: these objects are compared with `toEqual` in
    * existing suites, and a session that is not running (or whose capture threw)
-   * has no frame to have read. Same per-instance rule too — see
+   * has no frame to have read. One status has the key without a frame (Issue
+   * #5027): the session is on the list, its liveness could not be read, and no
+   * earlier status is held. Same per-instance rule too — see
    * {@link mergeSessionStatus}.
    */
   statusEvidence?: StatusEvidence;
@@ -223,7 +237,8 @@ export interface CliToolSessionStatus {
    * REASON column.
    *
    * Deliberately the SCRAPER's reason, not a `hook_` one: the reason is read
-   * from `detectSessionStatus` alone, and labelling a scraper verdict with a
+   * from `detectSessionStatus` alone (but for the status without a frame that
+   * {@link statusEvidence} names, which is `default`), and labelling a scraper verdict with a
    * structured reason would misreport which layer decided. The merged reason is
    * on `CurrentOutputResponse.sessionStatusReason`. Since Issue #3377 the
    * agent's turn is folded into `isProcessing` (through `mergeStructuredStatus`,
@@ -248,7 +263,8 @@ export interface CliToolSessionStatus {
    * NOT `statusEvidence === 'none'`: an idle composer whose idle rule declined
    * to vouch for it is `'none'` and classified (Issue #2011).
    *
-   * **Present, and `true`, only for an unclassified frame; omitted otherwise** —
+   * **Present, and `true`, only for an unclassified frame and for the status
+   * without one that {@link statusEvidence} names; omitted otherwise** —
    * the key-omission rule {@link model} follows, for its reason (existing suites
    * compare these objects with `toEqual`), so every classified status object is
    * byte-identical to its pre-#2775 self. Unlike the four #1926 fields it
@@ -305,6 +321,13 @@ export interface CliToolSessionStatus {
    * instances of a tool do not start together.
    */
   startingSince?: number;
+  /**
+   * Epoch ms this status was confirmed, when tmux does not answer and it is the
+   * last confirmed one rather than a reading (Issue #5027). The key is there only
+   * then. For showing: an operation must not go by a status that has it.
+   * {@link mergeSessionStatus} keeps the older of two.
+   */
+  heldSince?: number;
 }
 
 /** Aggregated session status result for a worktree */
@@ -355,8 +378,8 @@ function mergeWaitingKind(a: WaitingKind | null, b: WaitingKind | null): Waiting
   return WAITING_KIND_PRIORITY[a] >= WAITING_KIND_PRIORITY[b] ? a : b;
 }
 
-/** The earlier of two starts — the aggregate reports the longest-running wait. */
-function mergeWaitingSince(a: number | null, b: number | null): number | null {
+/** The earlier of two times: the longest-running wait, the oldest held status. */
+function earlierOf(a: number | null, b: number | null): number | null {
   if (a === null) return b;
   if (b === null) return a;
   return Math.min(a, b);
@@ -384,19 +407,24 @@ function mergeWaitingSince(a: number | null, b: number | null): number | null {
  * and the dot drawn from it cannot overstate it — `isUnclassifiedCliStatus`
  * only draws "cannot tell" when the fold is otherwise `ready`, so a running or
  * waiting sibling still wins. Omitted, as per instance, when false.
+ *
+ * `heldSince` (#5027) folds to the older time: the aggregate is no fresher than
+ * the oldest status in it.
  */
 function mergeSessionStatus(
   a: CliToolSessionStatus,
   b: CliToolSessionStatus,
 ): CliToolSessionStatus {
+  const heldSince = earlierOf(a.heldSince ?? null, b.heldSince ?? null);
   return {
     isRunning: a.isRunning || b.isRunning,
     isWaitingForResponse: a.isWaitingForResponse || b.isWaitingForResponse,
     isProcessing: a.isProcessing || b.isProcessing,
     waitingKind: mergeWaitingKind(a.waitingKind, b.waitingKind),
-    waitingSince: mergeWaitingSince(a.waitingSince, b.waitingSince),
+    waitingSince: earlierOf(a.waitingSince, b.waitingSince),
     awaitingInstruction: a.awaitingInstruction || b.awaitingInstruction,
     ...(a.isUnclassified || b.isUnclassified ? { isUnclassified: true } : {}),
+    ...(heldSince !== null ? { heldSince } : {}),
   };
 }
 
@@ -557,11 +585,13 @@ interface InstanceFrameState {
   // Issue #1926: what the frame said and whether it said it positively. Both
   // stay null when there was no frame to read — the session is not running, or
   // the capture threw — and the keys are then omitted from the result, which is
-  // the same rule `model` follows and for the same reason.
+  // the same rule `model` follows and for the same reason. One case without a
+  // frame sets these two and `isUnclassified` (Issue #5027): the session is on
+  // the list, its liveness could not be read, and no earlier status is held.
   statusEvidence: StatusEvidence | null;
   sessionStatusReason: string | null;
-  // Issue #2775: whether no rule could read the frame. False when there was no
-  // frame to read, like the two above, and published only when true.
+  // Issue #2775: whether no rule could read the frame. Without a frame it is
+  // false, but for the case above, and it is published only when true.
   isUnclassified: boolean;
   // Issue #3798: the frame as the waiting episodes read it (whether only a
   // person can end the wait, and which prompt it shows). Null when there was no
@@ -816,12 +846,67 @@ function buildInstanceSessionStatus(
 }
 
 /**
+ * The status when tmux did not answer and nothing is held (Issue #5027). It only
+ * reads: nothing was seen, so no wait, question or last known status may end.
+ */
+function unreadInstanceStatus(
+  frame: InstanceFrameState,
+  { worktreeId, cliToolId, instanceId }: Omit<InstanceProbeContext, 'db'>,
+  isRunning: boolean,
+): CliToolSessionStatus {
+  return buildInstanceSessionStatus(frame, {
+    worktreeId,
+    cliToolId,
+    instanceId,
+    isRunning,
+    exitedReason: null,
+    waitingSince: frame.isWaitingForResponse
+      ? getWaitingEpisode(worktreeId, cliToolId, instanceId)?.since ?? null
+      : null,
+    ...getResolvedAgentModelInfo(worktreeId, cliToolId, instanceId),
+    lastKnown: isRunning ? getLastKnownStatus(buildCompositeKey(worktreeId, cliToolId, instanceId)) : null,
+    eventSource: isRunning ? describeEventSourceFor(worktreeId, cliToolId, instanceId) : null,
+  });
+}
+
+/**
+ * End what is held of a session whose name another one has now (Issue #5027).
+ *
+ * @returns The start for what this probe goes on to read of the new session. The
+ *   old one, which the store then refuses, when a wait opened meanwhile
+ */
+function leaveReplacedSession(
+  { worktreeId, cliToolId, instanceId }: Omit<InstanceProbeContext, 'db'>,
+  sessionName: string,
+  start: ObservationStart,
+): ObservationStart {
+  const { action } = observeWaiting({
+    worktreeId,
+    cliToolId,
+    instanceId,
+    observer: 'status-probe',
+    start,
+    reading: { kind: 'gone' },
+    frameCapturedAt: 0,
+  });
+  forgetLastKnownStatus(buildCompositeKey(worktreeId, cliToolId, instanceId));
+  forgetSessionSurface(sessionName);
+  return action === 'closed' ? startWaitingObservation(worktreeId, cliToolId, instanceId) : start;
+}
+
+/**
  * Detect the session status of a single (cliTool, instance) session.
  *
  * Issue #875: extracted from the per-CLI loop so both primary instances
  * (instanceId === cliToolId) and alias instances can be detected through one
  * code path. The capture / messages / pending-prompt cleanup are all scoped to
  * the given instanceId, so each instance's status is independent.
+ *
+ * Issue #5027: with a `listReading`, a list, a liveness or a screen that tmux
+ * gave no answer for is not read as "gone". The last confirmed status is
+ * returned while it may be shown, and in either case the probe stops there:
+ * everything that ends a wait, answers a question, forgets the last known status
+ * or writes to the session comes after a real answer.
  */
 async function detectInstanceSessionStatus(
   worktreeId: string,
@@ -834,11 +919,12 @@ async function detectInstanceSessionStatus(
   markPendingPromptsAsAnswered: typeof MarkPendingFn,
   metrics?: StatusDetectionMetrics,
   observationStart?: ObservationStart,
+  listReading?: SessionListReading,
 ): Promise<CliToolSessionStatus> {
   // Issue #3798: fixed before the first `await` (by the route, before it listed
   // the sessions, when it passed one), so a wait that opened or closed while
   // this probe waited is not undone by what the probe read.
-  const start = observationStart ?? startWaitingObservation(worktreeId, cliToolId, instanceId);
+  let start = observationStart ?? startWaitingObservation(worktreeId, cliToolId, instanceId);
   // Issue #405: Use Set.has() instead of individual hasSession() calls
   const sessionExists = sessionNameSet.has(sessionName);
   let isRunning = sessionExists;
@@ -863,14 +949,6 @@ async function detectInstanceSessionStatus(
   // the pane of a launch that has not typed its command yet IS a bare shell
   // prompt — the very frame the probe reads as "the tool exited".
   const startingSince = getSessionStartingSince(worktreeId, cliToolId, instanceId);
-  if (isRunning && startingSince === null) {
-    if (metrics) metrics.healthCheckCount++;
-    const liveness = await probeToolSessionLiveness(sessionName, cliToolId);
-    if (!liveness.alive) {
-      isRunning = false;
-      exitedReason = liveness.reason;
-    }
-  }
 
   // Check status based on terminal state
   const frame: InstanceFrameState = {
@@ -884,9 +962,57 @@ async function detectInstanceSessionStatus(
     isUnclassified: false,
     reading: null,
   };
+
+  // Issue #5027: a launch shows itself, not what was confirmed before it.
+  const held = (): CliToolSessionStatus | null =>
+    listReading !== undefined && startingSince === null
+      ? heldStatus<CliToolSessionStatus>(sessionName, listReading)
+      : null;
+  const instance = { worktreeId, cliToolId, instanceId };
+  if (listReading !== undefined) {
+    if (!listReading.answered) return held() ?? unreadInstanceStatus(frame, instance, false);
+    if (!sessionExists) {
+      forgetEndedSession(sessionName, listReading);
+    } else if (forgetReplacedSession(sessionName, listReading)) {
+      start = leaveReplacedSession(instance, sessionName, start);
+    }
+  }
+
+  let ownFrameAt: number | null = null;
+  if (isRunning && startingSince === null) {
+    if (metrics) metrics.healthCheckCount++;
+    const { verdict: liveness, ownFrameAt: takenAt } =
+      listReading !== undefined
+        ? await readDisplayLiveness(sessionName, cliToolId, listReading)
+        : { verdict: await probeToolSessionLiveness(sessionName, cliToolId), ownFrameAt: null };
+    ownFrameAt = takenAt;
+    if (!liveness.alive) {
+      if (listReading !== undefined) {
+        if (liveness.unreadable) {
+          const kept = held();
+          if (kept !== null) return kept;
+          // The list said that the session is there; what it does is not known.
+          // The reason says so where there is no word for it: `commandmate ls`
+          // prints `ready`, which alone would read as "finished".
+          frame.isUnclassified = true;
+          frame.statusEvidence = 'none';
+          frame.sessionStatusReason = STATUS_REASON.DEFAULT;
+          return unreadInstanceStatus(frame, instance, true);
+        }
+        forgetEndedSession(sessionName, listReading);
+      }
+      isRunning = false;
+      exitedReason = liveness.reason;
+    }
+  }
+
   // Issue #3798: when the frame read below was fetched; 0 until there is one.
   let frameTime: CapturedFrameTime = { frameCapturedAt: 0, frameFetchedAfterStart: false };
+  // Issue #5027: what came of the capture, and whether all of the frame was read.
+  let screen: 'none' | 'failed' | 'empty' | 'captured' = 'none';
+  let fullyRead = false;
   if (isRunning) {
+    screen = 'failed';
     try {
       // Issue #1933: the per-tool ladder that used to live here — and that made
       // this module import two CLI-tool implementations for two pane heights —
@@ -895,21 +1021,45 @@ async function detectInstanceSessionStatus(
       // status poll does not instantiate all seven tools for one number.
       const captureLines = resolveCaptureSpec(cliToolId).statusLines;
       // Issue #2060: counted BEFORE the await, so a capture that throws is still
-      // counted as a tmux round-trip that was paid for.
+      // counted. It is what was asked for: one the cache answers does not go to tmux.
       if (metrics) metrics.captureCount++;
       const captured = await captureObservedFrame(() =>
         captureSessionOutput(worktreeId, cliToolId, captureLines, instanceId),
       );
       const output = captured.frame;
       frameTime = captured.frameTime;
+      // Issue #5027: from the cache, but put there by this very probe, after its
+      // start. Without this a wait that opens in the millisecond the last one
+      // closed in would be missed.
+      if (ownFrameAt !== null && frameTime.frameCapturedAt === ownFrameAt) {
+        frameTime = { ...frameTime, frameFetchedAfterStart: true };
+      }
+      // Issue #5027: exactly `''` is what a timed-out capture leaves. A blank pane
+      // is not that: tmux prints a newline for each of its rows.
+      screen = output === '' ? 'empty' : 'captured';
+      if (screen === 'empty') {
+        const kept = held();
+        if (kept !== null) return kept;
+      }
       const ctx: InstanceProbeContext = { db, worktreeId, cliToolId, instanceId };
       const { compositeKey, statusResult } = readFrameVerdict(frame, ctx, output);
       foldAgentEventsIntoFrame(frame, ctx, output, statusResult, compositeKey);
-      sweepStalePendingPrompts(ctx, statusResult, getMessages, markPendingPromptsAsAnswered);
+      // Issue #5027: no question on a screen nobody read does not mean answered.
+      if (listReading === undefined || screen === 'captured') {
+        sweepStalePendingPrompts(ctx, statusResult, getMessages, markPendingPromptsAsAnswered);
+      }
+      fullyRead = screen === 'captured';
     } catch {
       // If capture fails, assume processing
       frame.isProcessing = true;
     }
+  }
+
+  if (listReading !== undefined && (screen === 'failed' || screen === 'empty')) {
+    const since = screen === 'failed' ? await recheckSession(sessionName, listReading) : 'not-known-to-have-changed';
+    if (since === 'replaced') leaveReplacedSession(instance, sessionName, start);
+    // A session that has ended goes on below, where its wait ends.
+    if (since !== 'ended') return held() ?? unreadInstanceStatus(frame, instance, true);
   }
 
   // Issue #1786: the single place the waiting edge is observed. #1788 (WS push)
@@ -1011,7 +1161,7 @@ async function detectInstanceSessionStatus(
     });
   }
 
-  return buildInstanceSessionStatus(frame, {
+  const status = buildInstanceSessionStatus(frame, {
     worktreeId,
     cliToolId,
     instanceId,
@@ -1023,6 +1173,10 @@ async function detectInstanceSessionStatus(
     lastKnown,
     eventSource,
   });
+  if (listReading !== undefined && fullyRead) {
+    confirmStatus(sessionName, listReading, status, { frameCapturedAt: frameTime.frameCapturedAt, startingSince });
+  }
+  return status;
 }
 
 /**
@@ -1078,6 +1232,9 @@ function describeEventSourceFor(
  * @param observationStarts - The waiting episodes' starts, fixed by the route
  *   before it listed the sessions (Issue #3798,
  *   `startWorktreeWaitingObservations`). Absent, each probe fixes its own.
+ * @param listReading - How the asking for `sessionNameSet` went (Issue #5027),
+ *   begun by the route before it listed the sessions. Absent, tmux not answering
+ *   reads as it did before, and no status is kept or held.
  * @returns Aggregated session status for the worktree
  */
 export async function detectWorktreeSessionStatus(
@@ -1089,6 +1246,7 @@ export async function detectWorktreeSessionStatus(
   getAgentInstances: typeof GetAgentInstancesFn,
   metrics?: StatusDetectionMetrics,
   observationStarts?: WorktreeObservationStarts,
+  listReading?: SessionListReading,
 ): Promise<WorktreeSessionStatus> {
   // Issue #649: Skip status detection for global assistant sessions.
   // Global sessions are not real worktrees and should not appear in the sidebar.
@@ -1143,6 +1301,7 @@ export async function detectWorktreeSessionStatus(
         markPendingPromptsAsAnswered,
         metrics,
         observationStarts?.startFor(probe.cliToolId, probe.instanceId),
+        listReading,
       );
       return { ...probe, status };
     })

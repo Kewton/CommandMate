@@ -12,10 +12,12 @@
  *
  * The three edges:
  *
- *  1. **A turn ended.** {@link onRelayTurnCompleted}, called from the two places
- *     that record a finished reply — the structured-history gate (the agent's
- *     own transcript; both the Stop hook and the poller reach it) and the
- *     poller's own scrape, for the tools that keep no transcript.
+ *  1. **A turn ended.** {@link onRelayTurnCompleted}, called from the three
+ *     places that record a finished reply — the structured-history gate (the
+ *     agent's own transcript; both the Stop hook and the poller reach it), the
+ *     poller's own scrape, for the tools that keep no transcript, and OpenCode
+ *     V2's history writer (`opencode-v2/history`; both the ordinary sync and
+ *     the recovery after a disconnect).
  *  2. **A session stopped on a dialog.** The waiting edge, subscribed to here
  *     rather than polled: `waiting-episode-state` already makes the crossing
  *     observable exactly once, and a fourth surface keeping its own "was it

@@ -14,6 +14,11 @@ registerIsolatedAgentHooksDir('claude-session-foreign-2865');
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: vi.fn(),
   getSessionWorkingDirectory: vi.fn(),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   createSession: vi.fn(),
   sendKeys: vi.fn(),
   capturePane: vi.fn(),

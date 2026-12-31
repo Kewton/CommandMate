@@ -252,7 +252,7 @@ async function resolveWorktreeAliasRedirect(url: string): Promise<WorktreeRedire
 // All WebSocket upgrades are handled by ws-server.ts (our own upgrade listener).
 (app as unknown as { setupWebSocketHandler?: () => void }).setupWebSocketHandler = () => {};
 
-app.prepare().then(() => {
+app.prepare().then(async () => {
   // Request handler for both HTTP and HTTPS.
   //
   // Issue #2489: a factory rather than a single handler, because the ONE thing a
@@ -651,6 +651,56 @@ app.prepare().then(() => {
     } catch (error) {
       console.error('Error initializing worktrees:', error);
     }
+  }
+
+  // Issue #5002: open and migrate the database before EITHER listener, and stop
+  // with a reason when it cannot be used. A server that listens without its
+  // database looks started while every API call fails. Before the Auto-Yes record
+  // below too: that one is consumed by reading it, so a start that stops here
+  // leaves it for the next one. The signal handlers stay at the end, so a signal
+  // that arrives during this step ends the process without rewriting the record.
+  //
+  // Dynamic import for the same reason as the reconcilers above: a static one
+  // adds to server.ts's eval-time graph, which perturbs Next's AsyncLocalStorage
+  // bootstrap under `tsx server.ts`. Do not hoist this.
+  try {
+    const { openStartupDatabase } = await import('./src/lib/server/startup-db');
+    const opened = await openStartupDatabase({ host: hostname, port });
+    if (!opened.ok) {
+      console.error(opened.message);
+      process.exit(opened.exitCode);
+      return;
+    }
+  } catch (error) {
+    console.error('The startup stopped before opening the port, on an unexpected error:', error);
+    process.exit(1);
+    return;
+  }
+
+  // Issue #5021: do not open a port that an earlier `commandmate remote` may still
+  // publish, unless it asks for a token. Before the Auto-Yes record below for the
+  // same reason as the database: a start that stops here leaves it for the next
+  // one. A check that cannot be loaded or fails has not said that the port is
+  // safe, so the port stays closed then too. Dynamic import as above.
+  try {
+    const { checkStartupExposure } = await import('./src/lib/server/startup-exposure');
+    const exposure = await checkStartupExposure({ port });
+    if (!exposure.ok) {
+      console.error(exposure.message);
+      process.exit(exposure.exitCode);
+      return;
+    }
+  } catch (error) {
+    // Only under test: a test that reached for real session records has to fail,
+    // not to see a refused start. By name, because the module that has the class
+    // may be what could not be loaded.
+    if (error instanceof Error && error.name === 'RemoteTestPathError') throw error;
+    console.error(
+      'The startup stopped before opening the port: could not check for an open remote session:',
+      error
+    );
+    process.exit(78);
+    return;
   }
 
   // Issue #3730: say which Auto-Yes grants the previous process's graceful

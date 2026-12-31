@@ -66,6 +66,8 @@ function parseTmuxArgv(via: string, argv: string[]): TmuxInvocation {
 function renderFormat(format: string, name: string, path: string): string {
   const values: Record<string, string> = {
     session_name: name,
+    session_id: '$1',
+    pid: '4242',
     session_path: path,
     session_windows: '1',
     session_attached: '0',
@@ -132,7 +134,7 @@ class FakeTmuxServer {
       (invocation) =>
         invocation.subcommand === 'display-message' &&
         invocation.target === name &&
-        invocation.argv.includes('#{session_path}')
+        invocation.argv.some((arg) => arg.includes('#{session_path}'))
     );
   }
 

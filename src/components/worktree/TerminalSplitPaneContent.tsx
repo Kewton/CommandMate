@@ -285,6 +285,12 @@ export interface TerminalSplitPaneContentProps extends TerminalSplitPaneCoreProp
    */
   cliStatusUnclassified?: boolean;
   /**
+   * Issue #5027: when `cliStatus` was last confirmed (epoch ms) while tmux does
+   * not answer. Passed straight to `TerminalSplitPane`; undefined for a status
+   * that was just read.
+   */
+  cliStatusHeldSince?: number;
+  /**
    * Issue #2042: published when this split's agent changes what it says about
    * its own session (persona / cost / context), so the surfaces above — the
    * desktop header's instance pills — can show it too.
@@ -339,6 +345,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   onMessageSent,
   cliStatus = 'idle',
   cliStatusUnclassified = false,
+  cliStatusHeldSince,
   autoYes,
   autoYesBlockedByContract = false,
   autoYesReleasedByRestart = false,
@@ -1617,6 +1624,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       status={cliStatus}
       // Issue #2775: the "cannot tell" ring for a `ready` nothing read.
       statusUnclassified={cliStatusUnclassified}
+      statusHeldSince={cliStatusHeldSince}
       // Issue #1783: the model the agent reported, shown beside the alias.
       // Issue #2042 prefixes the persona when the agent named one.
       agentModel={paneAgentModel}

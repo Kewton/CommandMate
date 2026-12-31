@@ -242,7 +242,7 @@ describe('I3: OpenCode V2 send order — stop → auto-yes off → init → mode
       ['commandmatedev', 'instances', 'wt-1', '--json'],
       ['commandmatedev', 'auto-yes', 'wt-1', '--disable', '--instance', 'opencode-v2'],
       ['commandmatedev', 'instances', 'wt-1', '--json', '--require-roles'],
-      ['commandmatedev', 'send', 'wt-1', INIT_MESSAGE, '--instance', 'opencode-v2'],
+      ['commandmatedev', 'send', 'wt-1', INIT_MESSAGE, '--instance', 'opencode-v2', '--allow-extra-session'],
       ['commandmatedev', 'capture', 'wt-1', '--instance', 'opencode-v2', '--json'],
       ['commandmatedev', 'capture', 'wt-1', '--instance', 'opencode-v2', '--json'],
       ['commandmatedev', 'capture', 'wt-1', '--instance', 'opencode-v2', '--json'],

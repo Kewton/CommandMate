@@ -37,6 +37,11 @@ vi.mock('@/lib/tmux/tmux', () => ({
   capturePane: vi.fn(async () => state.screen),
   killSession: vi.fn().mockResolvedValue(true),
   getSessionWorkingDirectory: vi.fn().mockResolvedValue('/path/to/wt'),
+  // Issue #5027: the ownership check's one read, answered by the two fakes above.
+  readSessionIdentity: async (name: string) =>
+    (await hasSession(name))
+      ? { state: 'present', sessionId: '$1', serverPid: 4242, path: await getSessionWorkingDirectory(name) }
+      : { state: 'absent' },
   reconcileSessionGeometry: vi.fn().mockResolvedValue(false),
   exactTarget: (name: string) => `=${name}:`,
 }));
@@ -62,7 +67,7 @@ import { CopilotTool } from '@/lib/cli-tools/copilot';
 import { GeminiTool } from '@/lib/cli-tools/gemini';
 import { CODEX_UPDATE_DIALOG_ENV_VAR } from '@/config/codex-update-dialog-config';
 import { classifySendFailure } from '@/lib/session/send-attempt-state';
-import { sendKeys, sendSpecialKey } from '@/lib/tmux/tmux';
+import { getSessionWorkingDirectory, hasSession, sendKeys, sendSpecialKey } from '@/lib/tmux/tmux';
 import { buildCopilotFolderTrustFrame } from '@tests/fixtures/copilot-folder-trust-1080';
 
 const fixture = (rel: string): string => readFileSync(resolve(__dirname, '../../fixtures', rel), 'utf8');

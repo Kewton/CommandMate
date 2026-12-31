@@ -5,6 +5,7 @@
 
 import type { WaitOptions } from '../types';
 import type { ApiClient } from '../utils/api-client';
+import type { SelfResumePromise } from './wait-turn-boundary';
 
 /**
  * {@link pollWorktree}'s options: {@link WaitOptions} plus the Auto-Yes grace
@@ -93,6 +94,13 @@ export interface PollState {
    */
   autoYesAnsweringSince: number | null;
   /**
+   * The self-resume promise still standing at the last poll, or null
+   * (Issue #4879). Taken on the poll that reads it, not when the hold starts: a
+   * dialog can replace the record it is on before any poll gets as far as the
+   * hold.
+   */
+  selfResumePromise: SelfResumePromise | null;
+  /**
    * The self-resume hold in progress: the `stop` it is about, and when this wait
    * first held on it (CLI clock). Null when none is (Issue #2614).
    */
@@ -107,6 +115,12 @@ export interface PollState {
    * {@link releaseOrphanTurn}.
    */
   orphanTurnHold: { openedAt: number; since: number } | null;
+  /**
+   * Epoch ms (CLI clock) of the first answer in the current unbroken run of "the
+   * session's state cannot be read", or null when the last read worked
+   * (Issue #5027).
+   */
+  unreadableSince: number | null;
 }
 
 /**
