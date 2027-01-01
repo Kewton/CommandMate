@@ -507,9 +507,12 @@ describe('a sidecar with no `item` key reads as `item: null`', () => {
 });
 
 describe('items are compared whole', () => {
-  it('an item that only starts like this one is another item', () => {
-    const at = tree(rawConfig('writes', 'd2'));
-    fs.writeFileSync(at.sidecar, oldSidecar({ item: 'd20' }));
+  it.each([
+    ['d20', 'd2'],
+    ['d2', 'd20'],
+  ])('an item that only starts like this one is another item (sidecar %s, config %s)', (inTree, ofConfig) => {
+    const at = tree(rawConfig('writes', ofConfig));
+    fs.writeFileSync(at.sidecar, oldSidecar({ item: inTree }));
     const before = snapshot(at.sidecar);
     const run = generate(at, ['--worktree', at.wt]);
     expect(run.status).toBe(1);
@@ -519,7 +522,7 @@ describe('items are compared whole', () => {
     const lines = ownLines(run.stderr).map((line) => line.split(at.sidecar).join(''));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('別の item');
-    expect(lines[0]).toContain('d20');
+    expect(lines[0]).toContain(inTree);
   });
 });
 
