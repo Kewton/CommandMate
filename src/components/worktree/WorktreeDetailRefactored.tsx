@@ -390,6 +390,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     isReconnecting,
     isSelectionListActive,
     isPagerActive,
+    promptScreenUnreadable,
     promptAnswerable,
     promptAutoYesEnterSent,
     promptAutoYesDecision,
@@ -1400,6 +1401,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                 onSwitchToDirectInput={activeSessionRunning ? handleStuckSwitchToDirectInput : undefined}
                 answerable={promptAnswerable}
                 autoYesEnterSent={promptAutoYesEnterSent}
+                screenUnreadable={promptScreenUnreadable}
               />
             )}
 

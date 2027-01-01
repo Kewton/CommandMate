@@ -66,7 +66,8 @@ import {
   UNCLASSIFIED_STATUS_LABEL_KEY,
   resolveUnclassifiedDot,
 } from '@/components/sidebar/BranchStatusIndicator';
-import { isUnclassifiedCliStatus } from '@/types/sidebar';
+import { isUnclassifiedCliStatus, toBranchItem } from '@/types/sidebar';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { Kbd } from '@/components/ui/Kbd';
 import { isAnyModalOpen } from '@/lib/new-task/modal-open';
 import { useToast } from '@/components/common/Toast';
@@ -204,6 +205,10 @@ function worktreeStatus(wt: Worktree): StatusDotStatus {
  * `isUnclassifiedCliStatus`. `resolveUnclassifiedDot` then keeps the sidebar's
  * precedence: waiting > running > cannot tell > ready. A waiting or a working
  * agent elsewhere in the worktree is a reading, and a reading outranks it.
+ *
+ * Issue #5036: while tmux does not answer, the bare time the branch row shows
+ * (`toBranchItem`'s oldest) is written left of the dot, and the dot's label says
+ * what it is the time of. `className` places whichever of the two comes first.
  */
 function WorktreeStatusDot({ worktree, className }: { worktree: Worktree; className?: string }) {
   const tCommon = useTranslations('common');
@@ -212,14 +217,34 @@ function WorktreeStatusDot({ worktree, className }: { worktree: Worktree; classN
     status,
     Object.values(worktree.sessionStatusByCli ?? {}).some((entry) => isUnclassifiedCliStatus(entry))
   );
+  const heldSince = toBranchItem(worktree).heldSince;
+  const word = unclassified ? tCommon(UNCLASSIFIED_STATUS_LABEL_KEY) : undefined;
+  const time = heldSince === undefined ? null : formatConfirmedTime(heldSince);
+  const label =
+    time === null
+      ? word
+      : `${word ?? tCommon(`status.${status}`)} (${tCommon('heldStatus.short', { time })}) · ${tCommon('heldStatus.long')}`;
   return (
-    <StatusDot
-      status={status}
-      size="sm"
-      label={unclassified ? tCommon(UNCLASSIFIED_STATUS_LABEL_KEY) : undefined}
-      className={cn(className, unclassified && UNCLASSIFIED_STATUS_DOT_CLASS)}
-      data-unclassified={unclassified ? 'true' : undefined}
-    />
+    <>
+      {time !== null && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            'flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted',
+            className
+          )}
+        >
+          {time}
+        </span>
+      )}
+      <StatusDot
+        status={status}
+        size="sm"
+        label={label}
+        className={cn(time === null && className, unclassified && UNCLASSIFIED_STATUS_DOT_CLASS)}
+        data-unclassified={unclassified ? 'true' : undefined}
+      />
+    </>
   );
 }
 
