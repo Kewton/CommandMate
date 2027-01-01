@@ -59,6 +59,8 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 const SCRIPT = path.join(REPO_ROOT, 'scripts/run-related-unit-tests.mjs');
 const FIRST = ['--list-first', '--base', 'base'];
 const SELFCHECK = ['--list-selfcheck', '--base', 'base'];
+/** root reads a file whatever its mode says: a row that makes one unreadable by mode 000 cannot be built. */
+const AS_ROOT = process.getuid?.() === 0;
 
 // Most of these start real processes; the limit is said here, not left to the setup file.
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -406,7 +408,6 @@ describe('#5076 A5: 一覧を作れない時は、stdout に何も出さず 0 �
     ['git の外', 2, /list-first: git rev-parse failed/, () => ({ root: tempDir('cm-list-first-5076-nogit-') })],
     ['guards が 0 本', 2, /list-first: found no guards/, () => { git(repo, 'rm', '-q', GUARD); commit(repo); }],
     ['木を歩く試験が 0 本', 2, /list-first: found no tree-walking tests/, () => { git(repo, 'rm', '-q', WALKER); commit(repo); }],
-    ['補助が読めない', 2, /list-first: .*ignored-data\.json/, unreadableHelper],
     ['src に未追跡が在る', 3, /list-first: .*コミットしてから/, () => put(repo, 'src/new.ts', 'void 0;\n')],
     ['tests に未コミットの変更', 3, /list-first: .*コミットしてから/, () => put(repo, GUARD, '// dirty\n')],
     ['無視されたコードが在る', 3, /list-first: .*git add -f/, () => put(repo, 'scripts/ignored-x.mjs', 'void 0;\n')],
@@ -440,7 +441,14 @@ describe('#5076 A5: 一覧を作れない時は、stdout に何も出さず 0 �
     expect(answer.stderr).not.toContain('first base=');
   });
 
-  it('先に赤: 読めない補助は --list-selfcheck も exit 2', async () => {
+  it.skipIf(AS_ROOT)('先に赤: 補助が読めない なら exit 2', async () => {
+    unreadableHelper();
+    const answer = await ask(FIRST);
+    refused(answer, 2, /list-first: .*ignored-data\.json/);
+    expect(answer.stderr).not.toContain('first base=');
+  });
+
+  it.skipIf(AS_ROOT)('先に赤: 読めない補助は --list-selfcheck も exit 2', async () => {
     unreadableHelper();
     refused(await ask(SELFCHECK), 2, /list-selfcheck: .*ignored-data\.json/);
   });
@@ -478,7 +486,7 @@ describe('#5076 本物の子プロセス（先に赤）', () => {
     expect(done.stderr).toContain('list-first: ');
   });
 
-  it('途中の例外（読めない補助）: exit 2 で stdout は空', () => {
+  it.skipIf(AS_ROOT)('途中の例外（読めない補助）: exit 2 で stdout は空', () => {
     put(repo, REACHES['one-hop'], "import data from './h/ignored-data.json';\nvoid data;\n");
     commit(repo);
     put(repo, 'tests/unit/reach/h/ignored-data.json', '{}\n');

@@ -18,6 +18,8 @@
  * Usage: node scripts/run-related-unit-tests.mjs --base <ref>
  *        node scripts/run-related-unit-tests.mjs --list-selfcheck --base <ref>
  *          prints the tests a worker's self-check runs, and runs none (Issue #4868)
+ *        node scripts/run-related-unit-tests.mjs --list-first --base <ref>
+ *          prints the short list of tests to run first, and runs none (Issue #5076)
  */
 import fs from 'fs';
 import path from 'path';
@@ -916,6 +918,12 @@ function writeBaseline(argv, { root, log, now, readCache, readStore, readBaselin
  * union of four sets: the gate's related set, every guard, the text-scan tests
  * whose text names something the diff touched, and the tests that walk the tree.
  * The gate (`--base <ref>`) shares the functions above and is not changed by it.
+ *
+ * Issue #5076: `--list-first --base <ref>` prints a short list from the same parts
+ * (changed tests, guards, tree walkers, the tests naming a changed file's path),
+ * without vitest's API. Both mouths also follow a test's imports inside tests/ to
+ * the file that names the path: choosing by the test's own text missed tests that
+ * read a script through a helper (#4923).
  */
 
 /** Where an untracked, uncommitted or ignored file changes what the self-check reads. */
@@ -1047,6 +1055,108 @@ function readUnitTests(root) {
  */
 export function findTreeWalkTests({ root, texts = readUnitTests(root) }) {
   return [...texts].filter(([, text]) => WALK_CALL.test(text) && WALK_ROOT.test(text)).map(([file]) => file).sort();
+}
+
+/**
+ * The imports the walk through tests/ follows (#5076): `from`, a side-effect
+ * `import`, `import()`, `require()` and `vi.importActual()` of a `./`, `../` or
+ * `@tests/` specifier, type-only ones included. Read from the text, so one written
+ * in a string counts too: following too much only lengthens the list.
+ */
+const HELPER_SPECIFIER = /\b(?:from|import|require|importActual)\s*(?:<[^()\n]*>)?\s*\(?\s*(['"`])((?:\.{1,2}\/|@tests\/)[^'"`\n]*)\1/g;
+
+const HELPER_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
+
+/** What `stat` answers for a specifier that leads to no file. */
+const NO_SUCH_FILE = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ERR_INVALID_ARG_VALUE']);
+
+/** @param {string[]} paths @returns {(text: string) => boolean} does the text hold one of them? */
+const pathNamer = (paths) => (text) => paths.some((file) => text.includes(file));
+
+/**
+ * The file under tests/ that `specifier`, written in `from`, leads to; null when
+ * it leaves tests/ or there is none.
+ *
+ * @param {string} root
+ * @param {string} from path relative to root
+ * @param {string} specifier
+ * @returns {string | null}
+ */
+function resolveHelper(root, from, specifier) {
+  const spec = specifier.replace(/[?#].*$/, '');
+  const target = (spec.startsWith('@tests/') ? `tests/${spec.slice('@tests/'.length)}` : path.posix.join(path.posix.dirname(from), spec)).replace(/\/+$/, '');
+  if (target !== 'tests' && !target.startsWith('tests/')) return null;
+  // `./x.js` written for x.ts.
+  const stem = target.replace(/\.[cm]?jsx?$/, '');
+  const candidates = [
+    target,
+    ...HELPER_EXTENSIONS.map((ext) => `${target}${ext}`),
+    ...(stem === target ? [] : HELPER_EXTENSIONS.map((ext) => `${stem}${ext}`)),
+    ...HELPER_EXTENSIONS.map((ext) => `${target}/index${ext}`),
+  ];
+  for (const file of candidates) {
+    try {
+      if (fs.statSync(path.join(root, file)).isFile()) return file;
+    } catch (error) {
+      const e = /** @type {NodeJS.ErrnoException} */ (error);
+      if (!NO_SUCH_FILE.has(e.code ?? '')) throw new SelfcheckStop(2, [`cannot read ${file}: ${e.message}`]);
+    }
+  }
+  return null;
+}
+
+/**
+ * The tests that reach, by imports inside tests/ as far as they go, a file whose
+ * text holds one of `paths` (#5076). The test's own text is not asked here, and
+ * neither its parent directory nor an export name is a word: only the path.
+ * Every file is read once a call. A file that is there and cannot be read stops
+ * the list: skipping it would pass a short list for a whole one.
+ *
+ * @param {{ root: string, paths: string[], texts?: Map<string, string> }} options
+ * @returns {string[]} sorted paths relative to root
+ */
+export function findTestsNamingViaHelpers({ root, paths, texts = readUnitTests(root) }) {
+  const names = pathNamer(paths);
+  /** @type {Map<string, { named: boolean, imports: string[] }>} */
+  const seenFiles = new Map();
+  /** @param {string} file */
+  const look = (file) => {
+    const known = seenFiles.get(file);
+    if (known) return known;
+    let text = texts.get(file);
+    if (text === undefined) {
+      try {
+        text = fs.readFileSync(path.join(root, file), 'utf-8');
+      } catch (error) {
+        throw new SelfcheckStop(2, [`cannot read ${file}: ${/** @type {Error} */ (error).message}`]);
+      }
+    }
+    /** @type {Set<string>} */
+    const imports = new Set();
+    for (const match of text.matchAll(HELPER_SPECIFIER)) {
+      const target = resolveHelper(root, file, match[2]);
+      if (target !== null) imports.add(target);
+    }
+    const found = { named: names(text), imports: [...imports] };
+    seenFiles.set(file, found);
+    return found;
+  };
+  /** @param {string} test */
+  const reaches = (test) => {
+    // A file is queued once: a cycle of imports ends.
+    const queued = new Set([test]);
+    const queue = [test];
+    for (let i = 0; i < queue.length; i++) {
+      for (const next of look(queue[i]).imports) {
+        if (queued.has(next)) continue;
+        if (look(next).named) return true;
+        queued.add(next);
+        queue.push(next);
+      }
+    }
+    return false;
+  };
+  return [...texts.keys()].filter(reaches).sort();
 }
 
 /**
@@ -1199,12 +1309,13 @@ function recordedSeconds(root, files) {
 }
 
 /**
+ * What both list mouths ask before they read a thing: at the root, and nothing
+ * under SELFCHECK_WATCHED that the diff would not show.
+ *
  * @param {string} root
- * @param {string} base
- * @param {{ collectSet?: typeof collectRelatedSet, findTextScanTests?: typeof findTextScanTests }} deps
- * @returns {Promise<{ files: string[], notes: string[] }>}
+ * @returns {ReturnType<typeof selfcheckState>}
  */
-async function buildSelfcheckList(root, base, deps) {
+function committedState(root) {
   const top = selfcheckGit(root, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
   if (fs.realpathSync(top) !== fs.realpathSync(root)) {
     throw new SelfcheckStop(2, [`run it at the root of the repository (${top})`]);
@@ -1223,7 +1334,53 @@ async function buildSelfcheckList(root, base, deps) {
     );
   }
   if (stops.length > 0) throw new SelfcheckStop(3, stops);
+  return state;
+}
 
+/**
+ * The sets no diff leaves empty: an empty one means it was not read.
+ *
+ * @param {[string, string[]][]} sets
+ */
+function requireSets(sets) {
+  for (const [what, set] of sets) {
+    if (set.length === 0) throw new SelfcheckStop(2, [`found no ${what} under tests/unit`]);
+  }
+}
+
+/**
+ * The end of both builds: paths a list can hand on, what stderr says besides the
+ * summary, and a worktree that did not change while it was read.
+ *
+ * @param {string} root
+ * @param {ReturnType<typeof selfcheckState>} state what committedState answered
+ * @param {string[]} files
+ * @param {string} summary
+ * @returns {string[]} the lines for stderr
+ */
+function closeList(root, state, files, summary) {
+  // The caller hands the list to xargs, which splits on these.
+  const unsafe = files.filter((file) => /[\s'"\\]/.test(file));
+  if (unsafe.length > 0) throw new SelfcheckStop(2, [`a path xargs would split: ${firstFew(unsafe)}`]);
+  const notes = [];
+  if (state.outside.length > 0) {
+    notes.push(`note: ${state.outside.length} uncommitted path(s) outside src/, tests/, scripts/: ${firstFew(state.outside)}`);
+  }
+  notes.push(summary);
+  if (selfcheckState(root).key !== state.key) {
+    throw new SelfcheckStop(3, ['HEAD or the uncommitted files changed while the list was made — コミットしてから流し直す']);
+  }
+  return notes;
+}
+
+/**
+ * @param {string} root
+ * @param {string} base
+ * @param {ListDeps} deps
+ * @returns {Promise<{ lines: string[], notes: string[] }>}
+ */
+async function buildSelfcheckList(root, base, deps) {
+  const state = committedState(root);
   // Resolved once: another worktree's fetch can move `base` while this runs.
   const { mergeBase, files: changed } = collectChangedFiles({ cwd: root, base });
   const { mode, considered } = classifyChanges(changed);
@@ -1236,35 +1393,57 @@ async function buildSelfcheckList(root, base, deps) {
   const guards = [...texts.keys()].filter((file) => file.startsWith(SELFCHECK_GUARDS));
   const scanners = (deps.findTextScanTests ?? findTextScanTests)({ root });
   const walkers = findTreeWalkTests({ root, texts });
-  for (const [what, set] of /** @type {[string, string[]][]} */ ([['guards', guards], ['text-scan tests', scanners], ['tree-walking tests', walkers]])) {
-    if (set.length === 0) throw new SelfcheckStop(2, [`found no ${what} under tests/unit`]);
-  }
+  requireSets([['guards', guards], ['text-scan tests', scanners], ['tree-walking tests', walkers]]);
 
   const paths = selfcheckDiffPaths(root, mergeBase);
   const names = diffNamer(paths, await addedExportNames({ root, mergeBase, files: paths }));
   const named = scanners.filter((file) => names(texts.get(file) ?? ''));
+  const chosen = new Set([...related, ...guards, ...named, ...walkers]);
+  // #5076: only what a helper leads to and nothing above chose.
+  const via = (deps.findTestsNamingViaHelpers ?? findTestsNamingViaHelpers)({ root, paths, texts }).filter((file) => !chosen.has(file));
 
-  const others = new Set([...related, ...guards, ...named]);
+  const others = new Set([...related, ...guards, ...named, ...via]);
   const files = [...new Set([...others, ...walkers])].sort();
-  // The caller hands the list to xargs, which splits on these.
-  const unsafe = files.filter((file) => /[\s'"\\]/.test(file));
-  if (unsafe.length > 0) throw new SelfcheckStop(2, [`a path xargs would split: ${firstFew(unsafe)}`]);
 
   const inList = new Set(files);
   const docs = [...texts.keys()].filter((file) => file.startsWith(SELFCHECK_DOCS) && !inList.has(file)).length;
-  const notes = [];
-  if (state.outside.length > 0) {
-    notes.push(`note: ${state.outside.length} uncommitted path(s) outside src/, tests/, scripts/: ${firstFew(state.outside)}`);
-  }
-  notes.push(
-    `selfcheck base=${base} merge-base=${mergeBase.slice(0, 12)} head=${state.head.slice(0, 12)} related=${related.length} guards=${guards.length} named=${named.length} walk=${walkers.length} walk-only=${walkers.filter((file) => !others.has(file)).length} union=${files.length} docs-extra=${docs} test-files=${files.length + docs} serial=${recordedSeconds(root, files)}`
-  );
-
-  if (selfcheckState(root).key !== state.key) {
-    throw new SelfcheckStop(3, ['HEAD or the uncommitted files changed while the list was made — コミットしてから流し直す']);
-  }
-  return { files, notes };
+  const summary = `selfcheck base=${base} merge-base=${mergeBase.slice(0, 12)} head=${state.head.slice(0, 12)} related=${related.length} guards=${guards.length} named=${named.length} walk=${walkers.length} walk-only=${walkers.filter((file) => !others.has(file)).length} union=${files.length} docs-extra=${docs} test-files=${files.length + docs} serial=${recordedSeconds(root, files)} via=${via.length}`;
+  return { lines: [...files, SELFCHECK_LAST_LINE], notes: closeList(root, state, files, summary) };
 }
+
+/**
+ * The short list (#5076): the tests of the diff that are still there, every
+ * guard, the tree walkers, and the tests that name a changed path in their own
+ * text or through a helper. No vitest API and no related set, so it takes
+ * seconds; no parent directory and no export name, so it stays short.
+ *
+ * @param {string} root
+ * @param {string} base
+ * @param {ListDeps} deps
+ * @returns {Promise<{ lines: string[], notes: string[] }>}
+ */
+async function buildFirstList(root, base, deps) {
+  const state = committedState(root);
+  const { mergeBase } = collectChangedFiles({ cwd: root, base });
+  const texts = readUnitTests(root);
+  const guards = [...texts.keys()].filter((file) => file.startsWith(SELFCHECK_GUARDS));
+  const walkers = findTreeWalkTests({ root, texts });
+  requireSets([['guards', guards], ['tree-walking tests', walkers]]);
+
+  const paths = selfcheckDiffPaths(root, mergeBase);
+  const changed = paths.filter((file) => texts.has(file));
+  const names = pathNamer(paths);
+  const named = [...texts].filter(([, text]) => names(text)).map(([file]) => file);
+  const chosen = new Set([...changed, ...guards, ...walkers, ...named]);
+  const via = (deps.findTestsNamingViaHelpers ?? findTestsNamingViaHelpers)({ root, paths, texts }).filter((file) => !chosen.has(file));
+  const files = [...new Set([...chosen, ...via])].sort();
+
+  const summary = `first base=${base} merge-base=${mergeBase.slice(0, 12)} head=${state.head.slice(0, 12)} changed=${changed.length} guards=${guards.length} walk=${walkers.length} named=${named.length} via=${via.length} files=${files.length}`;
+  return { lines: files, notes: closeList(root, state, files, summary) };
+}
+
+/** The list mouths, by their argument without the dashes. */
+const LIST_BUILDERS = { 'list-selfcheck': buildSelfcheckList, 'list-first': buildFirstList };
 
 /**
  * From here on this process fails unless the returned function was called. node
@@ -1275,15 +1454,16 @@ async function buildSelfcheckList(root, base, deps) {
  * It ends the process itself, so a later `exit` listener cannot set 0 again, and
  * keeps a code that is not 0 (3 stays 3).
  *
+ * @param {string} mouth the list mouth that was called, for the line it writes
  * @returns {() => void}
  */
-function failUnlessListed() {
+function failUnlessListed(mouth) {
   let listed = false;
   process.once('exit', () => {
     if (listed) return;
     if (!process.exitCode) {
       try {
-        fs.writeSync(2, `${LOG_PREFIX} list-selfcheck: ended before the list was written\n`);
+        fs.writeSync(2, `${LOG_PREFIX} ${mouth}: ended before the list was written\n`);
       } catch {
         // stderr is gone: the exit code still says it
       }
@@ -1296,30 +1476,36 @@ function failUnlessListed() {
 }
 
 /**
- * `--list-selfcheck --base <ref>` (#4868): the self-check's test files on stdout,
- * everything else on stderr. Runs no test and writes no record.
+ * `--list-selfcheck --base <ref>` (#4868) and `--list-first --base <ref>` (#5076):
+ * the mouth's test files on stdout, one a line, everything else on stderr. Runs
+ * no test and writes no record.
  *
- * exit 0: the whole list was written, every guard in it, and its last line is
- *   SELFCHECK_LAST_LINE.
- * exit 2: usage, not at the root, git or the related set failed, an empty set, or
- *   the write failed (only then can a part of the list be on stdout).
+ * exit 0: the whole list was written, every guard in it. The last line of
+ *   `--list-selfcheck` is SELFCHECK_LAST_LINE; `--list-first` has none.
+ * exit 2: usage, not at the root, git or the related set failed, an empty set, a
+ *   file that cannot be read, or the write failed (only then can a part of the
+ *   list be on stdout).
  * exit 3: something under src/, tests/, scripts/ is not committed, or the
  *   worktree changed while the list was made.
  *
- * @param {string[]} argv
- * @param {{
+ * @typedef {{
  *   root?: string,
  *   collectSet?: typeof collectRelatedSet,
  *   findTextScanTests?: typeof findTextScanTests,
+ *   findTestsNamingViaHelpers?: typeof findTestsNamingViaHelpers,
  *   writeList?: (text: string) => void,
  *   watchExit?: typeof failUnlessListed,
- * }} deps
+ * }} ListDeps
+ *
+ * @param {string[]} argv
+ * @param {ListDeps} deps
  * @returns {Promise<number>}
  */
-async function listSelfcheck(argv, deps) {
-  const listed = (deps.watchExit ?? failUnlessListed)();
+async function listTests(argv, deps) {
+  const name = /** @type {keyof typeof LIST_BUILDERS} */ (argv[0].slice(2));
+  const listed = (deps.watchExit ?? failUnlessListed)(name);
   if (argv.length !== 3 || argv[1] !== '--base' || !argv[2] || argv[2].startsWith('-')) {
-    console.error('Usage: node scripts/run-related-unit-tests.mjs --list-selfcheck --base <ref>');
+    console.error(`Usage: node scripts/run-related-unit-tests.mjs ${argv[0]} --base <ref>`);
     return 2;
   }
   // vitest's API may print while it loads the config; stdout is the list alone.
@@ -1328,9 +1514,9 @@ async function listSelfcheck(argv, deps) {
     (/** @type {any[]} */ ...args) => /** @type {any} */ (process.stderr).write(...args)
   );
   try {
-    const { files, notes } = await buildSelfcheckList(deps.root ?? process.cwd(), argv[2], deps);
+    const { lines, notes } = await LIST_BUILDERS[name](deps.root ?? process.cwd(), argv[2], deps);
     try {
-      (deps.writeList ?? writeAllToStdout)(`${[...files, SELFCHECK_LAST_LINE].join('\n')}\n`);
+      (deps.writeList ?? writeAllToStdout)(`${lines.join('\n')}\n`);
     } catch (error) {
       throw new SelfcheckStop(2, [`could not write the list: ${/** @type {Error} */ (error).message}`]);
     }
@@ -1339,8 +1525,8 @@ async function listSelfcheck(argv, deps) {
     for (const note of notes) console.error(`${LOG_PREFIX} ${note}`);
     return 0;
   } catch (error) {
-    const lines = error instanceof SelfcheckStop ? error.lines : [/** @type {Error} */ (error).message || String(error)];
-    for (const line of lines) console.error(`${LOG_PREFIX} list-selfcheck: ${line}`);
+    const said = error instanceof SelfcheckStop ? error.lines : [/** @type {Error} */ (error).message || String(error)];
+    for (const line of said) console.error(`${LOG_PREFIX} ${name}: ${line}`);
     return error instanceof SelfcheckStop ? error.code : 2;
   } finally {
     process.stdout.write = stdoutWrite;
@@ -1365,6 +1551,7 @@ async function listSelfcheck(argv, deps) {
  *   tmpBase?: string,
  *   collectChangedFiles?: typeof collectChangedFiles,
  *   findTextScanTests?: typeof findTextScanTests,
+ *   findTestsNamingViaHelpers?: typeof findTestsNamingViaHelpers,
  *   collectSet?: typeof collectRelatedSet,
  *   runGroup?: typeof runGroupProcess,
  *   readCache?: typeof readDurationCache,
@@ -1405,8 +1592,8 @@ export async function main(argv, deps = {}) {
     return writeBaseline(argv.slice(1), { root, log, now: deps.now ?? (() => new Date()), readCache, readStore, readBaseline });
   }
 
-  if (Array.isArray(argv) && argv[0] === '--list-selfcheck') {
-    return listSelfcheck(argv, deps);
+  if (Array.isArray(argv) && (argv[0] === '--list-selfcheck' || argv[0] === '--list-first')) {
+    return listTests(argv, deps);
   }
 
   if (!(Array.isArray(argv) && argv.length === 2 && argv[0] === '--base' && argv[1])) {

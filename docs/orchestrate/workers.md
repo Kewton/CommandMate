@@ -400,3 +400,15 @@ S12 の手当て 3（人の承認 2026-11-27）。
 
 `task MISSING` が出たら、その Issue は送れていない。exit 40〜44 は下の「モデルの確認結果」、それ以外は `send-<issue>[.a<n>].err` を読み、3-1 の「冷間起動の失敗」に従って再送する。exit 1 で `send-init-*.err` に `composer NOT CLEAN` があれば、再送の前に人が入力欄を確かめて消す（再送の停止で kill され消える。#4476、workers.md の launch-worker の exit の表）。
 
+
+## 3-3 実装の返しの後に先に流す試験の一覧
+
+#5076。実装の返しを受けたら、レビューの前に、変えた作業木の直下で短い一覧を作る（コミットしてから。未コミットが在ると exit 3。試験は流さない）。
+
+```bash
+F=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-first --base origin/develop > "$F" && [ -s "$F" ]
+```
+
+- 一覧の試験は 1 ファイルずつ流す（`npx vitest run <試験のファイル>`）。途中の赤で止めずに最後まで流し、赤はまとめて直す
+- 中身は、変えた試験・`tests/unit/guards/` の全部・木を走査する試験・変えたファイルの道を名指す試験（`tests/` の補助のファイル越しも）。変えた補助を import するだけで道の字が無い試験は入らない
+- 自己確認の一覧（`--list-selfcheck`）の代わりにはならない
