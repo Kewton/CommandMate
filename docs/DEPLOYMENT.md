@@ -236,7 +236,7 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 
 `--daemon` は `nohup npm start` をバックグラウンドで起動し、PID を `logs/server.pid`（`chmod 600`）に、ログを `logs/server.log` に書きます。停止は `./scripts/stop-server.sh` です（`CM_PORT` を付けて起動したなら、起動の表示のとおり `CM_PORT=<ポート> ./scripts/stop-server.sh`）。
 
-> **Note（検証の終わっていない作業、Issue #5054）**: 作業（task）の登録から正式な検証が終わるまでの間にサーバーを作り直すと、その検証の `env-clean` が不合格になります。`restart-nobuild.sh` と `/rebuild` は、サーバーを止める前に `./scripts/check-open-tasks.sh` で DB を読むだけの確認をし、走っている検証か、これから検証する登録済みの task が在れば、作業木と task を名指しして止まります。手で作り直す時も、止める前にこの台本を流してください（ポートを指定するなら `CM_PORT=<ポート>` を付けます）。検証が不合格で終わった task は 1 行で知らせて進みます。この DB を使っているサーバーが無いと確かめられた時（落ちた後の復旧など）は、名指しして進みます。それ以外の時は、DB が読めないか、サーバーがその DB を開いていると確かめられなければ、「無い」とは言わずに止まります。承知で進める時は、出力の `CM_REBUILD_OVER_TASKS=<値>` をそのまま付けます（使った事は出力に残ります）。`stop.sh` / `stop-server.sh` / `build-and-start.sh` / `restart.sh` と、`commandmate update`・画面の更新ボタンは、この確認をしません。
+> **Note（検証の終わっていない作業、Issue #5054）**: 作業（task）の登録から正式な検証が終わるまでの間にサーバーを作り直すと、その検証の `env-clean` が不合格になります。`restart-nobuild.sh` と `/rebuild` は、サーバーを止める前に `./scripts/check-open-tasks.sh` で DB を読むだけの確認をし、走っている検証か、これから検証する登録済みの task が在れば、作業木と task を名指しして止まります。手で作り直す時も、止める前にこの台本を流してください（ポートを指定するなら `CM_PORT=<ポート>` を付けます）。検証が不合格で終わった task は、知らせて（取り消しの `curl` も出して）進みます。この DB を使っているサーバーが無いと確かめられた時（落ちた後の復旧など）は、名指しして進みます。それ以外の時は、DB が読めないか、サーバーがその DB を開いていると確かめられなければ、「無い」とは言わずに止まります。承知で進める時は、出力の `CM_REBUILD_OVER_TASKS=<値>` をそのまま付けます（使った事は出力に残ります）。`stop.sh` / `stop-server.sh` / `build-and-start.sh` / `restart.sh` と、`commandmate update`・画面の更新ボタンは、この確認をしません。
 >
 > この確認で防げないもの: 別の DB の task、ほかの利用者の process、合格で終わった task を作り直しの後に同じ基準で検証し直す形。PM2 の `commandmate` が、この作業木の設定と別のポート・別の DB で動いている時（`stop.sh` / `restart.sh` はそれを操作しますが、確認が見るのはこの作業木の設定のポートと DB です）。
 

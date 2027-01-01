@@ -11,7 +11,7 @@
  * | a running verification                                 | stop           | named, go on   |
  * | an open task with a baseline, not superseded           | stop           | named, go on   |
  * | a pending task without one, made in the last 60 s      | stop           | named, go on   |
- * | a failed / not_started task with one, not superseded   | one line       | one line       |
+ * | a failed / not_started task with one, not superseded   | told           | told           |
  * | anything else                                          | nothing        | nothing        |
  * | the database cannot be read                            | stop           | said, go on    |
  */
