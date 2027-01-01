@@ -58,6 +58,7 @@ import { GET as CAPABILITIES } from '@/app/api/capabilities/route';
 import { clearAllAutoYesStates } from '@/lib/polling/auto-yes-manager';
 import { clearAutoYesPolicyCache } from '@/lib/polling/auto-yes-policy';
 import { describeNotAnswering } from '../../../../src/cli/commands/auto-yes';
+import { formatRestartReleaseNotice } from '../../../../src/cli/commands/wait-notices';
 
 const WT = 'wt-cli-3823';
 const HOUR_MS = 3_600_000;
@@ -166,6 +167,19 @@ describe('[#3823] describeNotAnswering', () => {
     expect(line).toMatch(/^Warning: /);
     expect(line).toContain('(a-later-reason)');
     expect(line).not.toContain('does not support');
+  });
+});
+
+describe('[#3823] formatRestartReleaseNotice', () => {
+  it('says what happened and how to turn it on again, and promises no answer', () => {
+    const data = {
+      cliToolId: 'gemini',
+      autoYes: { enabled: false, expiresAt: null, stopReason: 'server-restart' },
+    } as unknown as Parameters<typeof formatRestartReleaseNotice>[1];
+    expect(formatRestartReleaseNotice(WT, data)).toBe(
+      `  auto-yes was released by a server restart on ${WT} (it is not turned back on automatically); ` +
+        `re-enable it with \`commandmate auto-yes ${WT} --enable --instance gemini\` if this session should still have it on.`
+    );
   });
 });
 

@@ -46,6 +46,7 @@ const server = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; method: string; body: unknown }>,
   /** What arming answers with; null = on for the asked-for duration. */
   autoYes: null as unknown,
+  autoYesStatus: 200,
   /** Overrides the list payload's worktrees. */
   worktrees: null as unknown[] | null,
 }));
@@ -107,6 +108,7 @@ beforeEach(() => {
   server.calls = [];
   server.send = { status: 201, body: SENT_MESSAGE };
   server.autoYes = null;
+  server.autoYesStatus = 200;
   server.worktrees = null;
   vi.stubGlobal(
     'fetch',
@@ -120,6 +122,7 @@ beforeEach(() => {
       if (url.endsWith('/auto-yes')) {
         return jsonResponse(
           server.autoYes ?? { enabled: true, expiresAt: Date.now() + Number(body?.duration ?? 3600000), pollingStarted: true },
+          server.autoYesStatus,
         );
       }
       if (url.endsWith('/send')) {
@@ -210,6 +213,7 @@ const LANGUAGES = [
     durations: HOURS.map((hours) => `${hours}時間 有効にする`),
     active: 'このエージェントで有効（残り 1:00:00）。変更しません。',
     unknown: 'Auto-Yes の状態を確認できませんでした（有効になっている可能性があります）。',
+    notTurnedOn: 'Auto-Yes を有効にできなかったため、送っていません。',
     scope: 'この依頼だけでなく、期限まで このエージェントに効きます。',
     promises: /自動で答え|自動応答|おまかせ|慎重/,
     risk: '自動応答により、意図しない操作',
@@ -226,6 +230,7 @@ const LANGUAGES = [
     durations: HOURS.map((hours) => (hours === 1 ? 'Turn on for 1 hour' : `Turn on for ${hours} hours`)),
     active: 'On for this agent, 1:00:00 left. Left as it is.',
     unknown: 'Could not confirm the Auto-Yes state; it may be on for this agent.',
+    notTurnedOn: 'Auto-Yes could not be turned on, so nothing was sent.',
     scope: 'Applies to this agent until it expires, not only to this request.',
     promises: /are answered|answered automatically|Automatic responses|Careful|Recommended/i,
     risk: 'Automatic responses may result in unintended operations',
@@ -234,7 +239,7 @@ const LANGUAGES = [
 
 describe.each(LANGUAGES)(
   '[#3823] NewTaskDialog in $language',
-  ({ language, notices, keep, keepUnknown, durations, active, unknown, scope, promises, risk }) => {
+  ({ language, notices, keep, keepUnknown, durations, active, unknown, notTurnedOn, scope, promises, risk }) => {
     beforeEach(() => {
       // The time left is one of the words; only the clock stands still.
       vi.useFakeTimers({ toFake: ['Date'] });
@@ -282,6 +287,20 @@ describe.each(LANGUAGES)(
         fireEvent.click(screen.getByTestId('new-task-send'));
         await screen.findByTestId('new-task-auto-yes-unknown');
         expect(wordsOf(field())).toEqual([...head, keepUnknown, ...durations, unknown]);
+      });
+
+      it('when it could not be turned on: these words in the notice and the field, and no others', async () => {
+        const textarea = await openOn(tool);
+        // The route's own answer to a failure, which the notice repeats under its sentence.
+        server.autoYes = { error: 'Failed to set auto-yes state' };
+        server.autoYesStatus = 500;
+        pickOneHour();
+        fireEvent.change(textarea, { target: { value: 'go' } });
+        fireEvent.click(screen.getByTestId('new-task-send'));
+        const notice = await screen.findByTestId('new-task-error');
+        expect(wordsOf(notice)).toEqual([notTurnedOn, 'Failed to set auto-yes state']);
+        expect(wordsOf(field())).toEqual([...head, keep, ...durations]);
+        expect(server.calls.filter((call) => call.url.endsWith('/send'))).toEqual([]);
       });
     });
 

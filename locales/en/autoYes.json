@@ -11,7 +11,7 @@
     "vibe-local": "Auto-Yes does not answer the confirmations of this tool (not supported). vibe-local is started with the setting that runs without confirming (`-y`)"
   },
   "releasedByRestart": "Released by restart",
-  "releasedByRestartTitle": "A server restart turned Auto Yes off (it is not turned back on automatically). Turn it on again if this session should keep answering. Shown until the original grant would have expired, or until you toggle it.",
+  "releasedByRestartTitle": "A server restart turned Auto Yes off (it is not turned back on automatically). Turn it on again if you still want it on. Shown until the original grant would have expired, or until you toggle it.",
   "enableTitle": "Enable Auto Yes mode?",
   "enableTitleWithTool": "Enable Auto Yes mode? ({toolName})",
   "featureDescription": "Feature description",

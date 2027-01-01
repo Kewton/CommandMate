@@ -286,7 +286,7 @@ export function formatRestartReleaseNotice(
   const target = instanceId ?? data.cliToolId;
   const command = `commandmate auto-yes ${worktreeId} --enable${target ? ` --instance ${target}` : ''}`;
   return `  auto-yes was released by a server restart on ${worktreeId} (it is not turned back on ` +
-    `automatically); re-enable it with \`${command}\` if this session should keep answering.`;
+    `automatically); re-enable it with \`${command}\` if this session should still have it on.`;
 }
 
 /**

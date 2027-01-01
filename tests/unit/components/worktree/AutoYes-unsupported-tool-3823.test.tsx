@@ -179,7 +179,7 @@ const LANGUAGES: readonly Language[] = [
       target: 'Auto Yes target',
       left: 'Time remaining',
       released: [
-        '[title] A server restart turned Auto Yes off (it is not turned back on automatically). Turn it on again if this session should keep answering. Shown until the original grant would have expired, or until you toggle it.',
+        '[title] A server restart turned Auto Yes off (it is not turned back on automatically). Turn it on again if you still want it on. Shown until the original grant would have expired, or until you toggle it.',
         'Released by restart',
       ],
     },
@@ -190,6 +190,17 @@ const LANGUAGES: readonly Language[] = [
       `* Auto Yes applies only to the currently selected ${name} session. It does not affect other CLI tools.`,
   },
 ];
+
+/** A stop pattern the dialog refuses, and the one sentence it then adds: English in both languages. */
+const REFUSED_PATTERNS = [
+  { why: 'too long', pattern: 'a'.repeat(501), error: 'Pattern must be 500 characters or less' },
+  {
+    why: 'slow',
+    pattern: '(a+)+$',
+    error: 'Pattern may cause performance issues (catastrophic backtracking detected)',
+  },
+  { why: 'broken', pattern: '[b-a]', error: 'Invalid regular expression syntax' },
+] as const;
 
 const READ_ATTRIBUTES = ['title', 'aria-label', 'placeholder'] as const;
 
@@ -292,6 +303,20 @@ describe.each(LANGUAGES)(
           ...words.stopLabel,
           ...words.tips,
           ...words.bottom,
+        ]);
+      });
+
+      it.each(REFUSED_PATTERNS)('the dialog with a $why stop pattern: these words and no others', ({ pattern, error }) => {
+        const dialog = openDialog(tool);
+        fireEvent.change(within(dialog).getByTestId('stop-pattern-input'), { target: { value: pattern } });
+        const [description, placeholder, ...rest] = words.bottom;
+        expect(wordsOf(dialog)).toEqual([
+          ...words.top(tool, name),
+          ...words.stopLabel,
+          description,
+          placeholder,
+          error,
+          ...rest,
         ]);
       });
 
