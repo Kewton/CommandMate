@@ -28,6 +28,7 @@ import {
   extractInstanceId,
   type AutoYesState,
 } from '@/lib/polling/auto-yes-manager';
+import type { AutoYesInstanceSummary } from '@/types/auto-yes';
 import { AUTO_YES_ANSWER_MODES, isAutoYesAnswerMode, type AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import { autoYesAnswerModeOf } from '@/lib/auto-yes-state';
 import { recheckPendingDecisions } from '@/lib/hooks/pending-decision-recheck';
@@ -47,6 +48,7 @@ import {
   type AutoYesDuration,
   type AutoYesStopReason,
 } from '@/config/auto-yes-config';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { createLogger } from '@/lib/logger';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
 import type { Worktree } from '@/types/models';
@@ -134,6 +136,13 @@ interface AutoYesResponse {
    */
   blockedByContract?: boolean;
   /**
+   * Issue #3823: the state is enabled and its tool is one Auto-Yes does not
+   * support, so nothing is answered. On every shape that names a tool: the
+   * single-target ones, the 409s that carry a live grant, and the map entries.
+   * Omitted otherwise, so every other tool answers exactly what it did.
+   */
+  notAnswering?: AutoYesInstanceSummary['notAnswering'];
+  /**
    * Issue #3730: why a DISABLED state is off, when that is worth saying —
    * today only `server-restart` (the grant was live when the previous process
    * shut down). Omitted otherwise, so every other answer is the shape it was;
@@ -150,6 +159,11 @@ interface AutoYesResponse {
  */
 function publishedStopReason(state: AutoYesState | null): AutoYesStopReason | undefined {
   return state && !state.enabled && state.stopReason === 'server-restart' ? state.stopReason : undefined;
+}
+
+/** Issue #3823: {@link AutoYesResponse.notAnswering} for one tool's state, or undefined. */
+function notAnsweringOf(state: AutoYesState | null, cliToolId: CLIToolType): AutoYesResponse['notAnswering'] {
+  return state?.enabled && isAutoYesUnsupported(cliToolId) ? 'tool-not-supported' : undefined;
 }
 
 /**
@@ -182,6 +196,8 @@ function buildAutoYesResponse(
     response.instanceId = target.instanceId;
     response.resolvedBy = target.resolvedBy;
     response.conflict = target.conflict ?? null;
+    const notAnswering = notAnsweringOf(state, target.cliToolId);
+    if (notAnswering !== undefined) response.notAnswering = notAnswering;
   }
   if (pendingDecisions !== undefined) {
     response.pendingDecisions = pendingDecisions;
@@ -319,6 +335,8 @@ export async function GET(
       if (entry.enabled && isSessionAutoYesBlockedByContract(id, agentId, instanceId)) {
         entry.blockedByContract = true;
       }
+      const notAnswering = notAnsweringOf(state, agentId);
+      if (notAnswering !== undefined) entry.notAnswering = notAnswering;
       instanceStates[instanceId] = entry;
       if (state?.enabled) answerModeByInstance[instanceId] = autoYesAnswerModeOf(state);
       else delete answerModeByInstance[instanceId];

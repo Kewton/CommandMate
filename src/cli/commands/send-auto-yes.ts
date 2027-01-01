@@ -7,7 +7,7 @@ import type { SendOptions } from '../types';
 import type { AutoYesContractPolicy, AutoYesSetResult } from '../types/api-responses';
 import { ApiClient, ApiError } from '../utils/api-client';
 import { parseDurationToMs, AUTO_YES_DURATION_FLAG_RANGE, DEFAULT_DURATION_FLAG } from '../config/duration-constants';
-import { describeAnswerMode, describeContractPolicy } from './auto-yes';
+import { describeAnswerMode, describeContractPolicy, describeNotAnswering } from './auto-yes';
 import type { RelayEndpointArg } from './relays';
 
 /**
@@ -94,6 +94,12 @@ export async function enableAutoYes(
     autoYesBody,
   );
   console.error('Auto-yes enabled.');
+  // Issue #3823: in place of the mode and the contract, which say what is answered.
+  const notAnswering = describeNotAnswering(result);
+  if (notAnswering !== null) {
+    console.error(notAnswering);
+    return result;
+  }
   // Issue #3863: the mode the server put it on with.
   const modeLine = describeAnswerMode(result?.answerMode, options.autoYesAnswerMode !== undefined);
   if (modeLine !== null) console.error(modeLine);

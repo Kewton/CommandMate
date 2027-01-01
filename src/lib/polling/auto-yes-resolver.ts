@@ -2,6 +2,8 @@
  * Auto Yes Resolver - Determines automatic answer for prompt data
  *
  * Base rules (unchanged since Issue #479):
+ * - Issue #3823: a tool Auto-Yes does not support -> null, before the prompt is
+ *   looked at; withheld as `tool-not-supported`
  * - yes/no prompt -> 'y'
  * - multiple_choice with `multiSelect: true`, or option labels that wear a
  *   checkbox (Issue #3397) -> null (Issue #2755: the number ticks a box, the
@@ -32,11 +34,13 @@
  */
 
 import { executeRegexWithTimeout, validateStopPattern } from '@/config/auto-yes-config';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import type { PromptData, PromptType } from '@/types/models';
 import {
   ALLOW_ONCE_UNIDENTIFIED_SUPPRESSION_REASON,
   POLICY_LOOKUP_FAILED_SUPPRESSION_REASON,
   RECOMMENDED_OPTION_UNIDENTIFIED_SUPPRESSION_REASON,
+  TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
   type AutoYesSuppressionReason,
 } from './auto-yes-suppression-reason';
 import { isMultiSelectPrompt } from '@/lib/prompt-answer-semantic';
@@ -162,6 +166,12 @@ function resolveBaseAnswer(
   cliToolId: CLIToolType | undefined,
   question: AutoYesQuestionAnswering | undefined,
 ): BaseAnswer {
+  // Issue #3823: before the prompt's type is looked at, so a prompt the rules
+  // below answer with nothing (a checkbox list) is withheld for this reason too.
+  if (isAutoYesUnsupported(cliToolId)) {
+    return { answer: null, withheldBy: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON };
+  }
+
   if (promptData.type === 'yes_no') {
     return { answer: 'y' };
   }

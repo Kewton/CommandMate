@@ -105,7 +105,11 @@ export const AUTO_YES_DIALOG_GATE_MODES: readonly AutoYesDialogGateMode[] = ['en
  * The rest are `legacy` because nobody has measured them:
  *
  * - `gemini` and `vibe-local` have no tool module at all
- *   (`createGenericStatusDetector`), so there is nothing to ask.
+ *   (`createGenericStatusDetector`), so there is nothing to ask. Auto-Yes does
+ *   not answer them (Issue #3823, `config/auto-yes-support`), and that is NOT
+ *   decided here: with no rules a mode changes nothing, and
+ *   {@link evaluateDialogPresence} reads these rows for History and for a
+ *   person's answer, which both still work.
  * - `antigravity` has a module, but its permission menu was measured only well
  *   enough to answer it (#999: an ASCII `>` cursor, a `↑/↓ Navigate` footer and
  *   no `press enter to confirm`), and the repository holds no live agy capture

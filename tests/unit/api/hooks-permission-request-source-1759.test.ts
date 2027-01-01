@@ -69,6 +69,8 @@ vi.mock('@/lib/db/db-instance', () => {
   };
 });
 
+// Issue #3823: the stub below borrows vibe-local's slot, which gets no allow otherwise.
+vi.mock('@/config/auto-yes-support', () => ({ isAutoYesUnsupported: () => false }));
 vi.mock('@/lib/polling/auto-yes-policy', () => ({
   getSessionAutoYesPolicy: () => null,
   invalidateSessionAutoYesPolicy: () => {},

@@ -9,6 +9,7 @@ import {
   isAllowedDuration,
   type AutoYesDuration,
 } from '@/config/auto-yes-config';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { sameTarget, type NewTaskTarget } from '@/lib/new-task/recent-targets';
 import { describeTargetState } from '@/lib/new-task/new-task-targets';
 import type { NewTaskSendResult } from '@/lib/new-task/send-new-task';
@@ -264,6 +265,7 @@ export function ModelField({
 }
 
 export function AutoYesField({
+  cliTool,
   armedAutoYes,
   autoYesChoice,
   autoYesUnknown,
@@ -271,6 +273,8 @@ export function AutoYesField({
   answerMode,
   onAnswerModeChange,
 }: {
+  /** Issue #3823: the target's tool id; one Auto-Yes does not support says so here. */
+  cliTool: string | undefined;
   armedAutoYes: { expiresAt: number } | null;
   autoYesChoice: AutoYesDuration | null;
   autoYesUnknown: boolean;
@@ -281,11 +285,17 @@ export function AutoYesField({
 }) {
   const t = useTranslations('common');
   const tAutoYes = useTranslations('autoYes');
+  const unsupported = isAutoYesUnsupported(cliTool);
   return (
     <div>
       <label htmlFor="new-task-auto-yes" className={LABEL_CLASS}>
         {t('newTask.autoYesLabel')}
       </label>
+      {unsupported && (
+        <p className="mb-1 text-xs text-warning-foreground" data-testid="new-task-auto-yes-unsupported">
+          {tAutoYes(`unsupportedNotice.${cliTool}`)}
+        </p>
+      )}
       {armedAutoYes ? (
         <p className="text-sm text-foreground" data-testid="new-task-auto-yes-active">
           {t('newTask.autoYesActive', { remaining: formatTimeRemaining(armedAutoYes.expiresAt) })}
@@ -317,8 +327,8 @@ export function AutoYesField({
               {t('newTask.autoYesUnknown')}
             </p>
           )}
-          <p className="mt-1 text-xs text-muted-foreground">{t('newTask.autoYesScope')}</p>
-          {autoYesChoice !== null && (
+          {!unsupported && <p className="mt-1 text-xs text-muted-foreground">{t('newTask.autoYesScope')}</p>}
+          {autoYesChoice !== null && !unsupported && (
             <>
               <div className="mt-2">
                 <AutoYesAnswerModeOptions

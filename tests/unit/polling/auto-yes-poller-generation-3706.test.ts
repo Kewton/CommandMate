@@ -753,10 +753,10 @@ describe('[#3706] re-review P2-1: the response poller restart re-reads the sessi
   });
 });
 
-/** gemini answers a numbered list by typing the digit, then Enter after a wait. */
-const GEMINI_LIST_A = 'Select an option:\n\u276F 1. Yes\n  2. No';
-const GEMINI_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n\u276F 2. No';
-const GEMINI_LIST_B = 'Select an option:\n\u276F 1. Apply the patch\n  2. Skip it';
+/** Command Code answers a list its rules do not know by typing the digit, then Enter after a wait. */
+const BARE_LIST_A = 'Select an option:\n\u276F 1. Yes\n  2. No';
+const BARE_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n\u276F 2. No';
+const BARE_LIST_B = 'Select an option:\n\u276F 1. Apply the patch\n  2. Skip it';
 
 function enableTool(tool: CLIToolType, worktreeId = WT): void {
   setAutoYesEnabled(worktreeId, tool, true, ONE_HOUR);
@@ -782,12 +782,12 @@ async function stopTheAnswerThenShow(tool: CLIToolType, first: string, typed: st
 
 describe('[#3706] re-review P2-2: the stopped answer is held for that screen only', () => {
   it('a different list under the same question is answered', async () => {
-    await stopTheAnswerThenShow('gemini', GEMINI_LIST_A, '1', GEMINI_LIST_B);
+    await stopTheAnswerThenShow('command-code', BARE_LIST_A, '1', BARE_LIST_B);
     expect(keysSent.slice(0, 3)).toEqual(['1', '1', '<Enter>']);
   });
 
   it('negative: the same list with only its cursor moved is still held', async () => {
-    await stopTheAnswerThenShow('gemini', GEMINI_LIST_A, '1', GEMINI_LIST_A_CURSOR_MOVED);
+    await stopTheAnswerThenShow('command-code', BARE_LIST_A, '1', BARE_LIST_A_CURSOR_MOVED);
     expect(keysSent).toEqual(['1']);
   });
 });

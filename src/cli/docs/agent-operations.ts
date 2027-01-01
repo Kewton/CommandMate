@@ -66,6 +66,12 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     blocked  - armed, but the contract running on that instance sets
                autoYes.mode: off, so nothing is answered there either
                (Issue #3723; --json: autoYesByInstance.<id>.blockedByContract)
+    unsupported - armed, but Auto-Yes does not support that instance's tool
+               (gemini, vibe-local) and answers none of its confirmations
+               (Issue #3823; --json: autoYesByInstance.<id>.notAnswering)
+    not-answering - armed, but the server says Auto-Yes answers nothing there,
+               for a reason this CLI does not know (Issue #3823; the reason is
+               --json: autoYesByInstance.<id>.notAnswering)
     off(restart) - off, because the server restarted while the grant was live
                (Issue #3730; --json: autoYesStopReasonByInstance.<id>)
     -        - not known: the server predates #2512, or this row is not idle and
@@ -612,6 +618,13 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   (and send --auto-yes) print a 'Warning:' line on stderr and still exit 0:
   Auto-Yes is armed but answers nothing there. safe / allow-listed add one
   'Note:' line naming what is answered (Issue #3723).
+
+  gemini and vibe-local are not supported (Issue #3823): Auto-Yes can be turned
+  on there, and answers none of their confirmations whatever the answer mode,
+  the contract or CM_AUTOYES_DIALOG_GATE say. --enable and send --auto-yes print
+  a 'Warning:' line and exit 0, 'ls' and 'instances' read AUTO_YES 'unsupported',
+  and 'wait' exits 10 with reason=tool-not-supported. Answer gemini's with
+  respond. vibe-local is started with -y, which runs without confirming.
 
   A server restart turns every grant OFF and never turns one back on. After a
   graceful stop (SIGINT / SIGTERM, e.g. /rebuild or 'commandmate stop') each

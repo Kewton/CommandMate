@@ -10,6 +10,10 @@
  * again, once. The answer is typed only when that screen asks the same question
  * the same way, and from where the cursor is now. Otherwise nothing is typed, no
  * error is counted, and the next tick decides again on its own reading.
+ *
+ * gemini and vibe-local are not answered at all (Issue #3823): nothing is typed
+ * and nothing is read again, on this tick or the next. A person's answer to them
+ * still goes through the same sender, so their screens stay.
  */
 
 import type { AxisSpec, TableRow } from '@tests/helpers/table-test';
@@ -26,6 +30,8 @@ export type Path =
   /** The number and Enter. */
   | 'text-codex'
   | 'text-copilot'
+  /** A list Command Code's rules do not know, answered the general way. */
+  | 'text-command-code'
   | 'text-gemini'
   | 'text-vibe'
   /** `y` and Enter. */
@@ -72,6 +78,7 @@ export const PATHS: readonly Path[] = [
   'arrow-agy',
   'text-codex',
   'text-copilot',
+  'text-command-code',
   'text-gemini',
   'text-vibe',
   'yes-gemini',
@@ -79,6 +86,9 @@ export const PATHS: readonly Path[] = [
   'yes-command-code',
   'yes-agy',
 ];
+
+/** On a tool Auto-Yes does not support: a person's answer is typed, Auto-Yes's never. */
+export const UNSUPPORTED_PATHS: readonly Path[] = ['text-gemini', 'text-vibe', 'yes-gemini', 'yes-vibe'];
 
 export const CHANGES: readonly Change[] = [
   'same',
@@ -114,7 +124,7 @@ export const EXCLUDE = [
   },
   {
     when: (row: TableRow) =>
-      row.change === 'option-number' && !['digit', 'multi', 'text-gemini', 'text-vibe'].includes(String(row.path)),
+      row.change === 'option-number' && !['digit', 'multi', 'text-command-code', 'text-gemini', 'text-vibe'].includes(String(row.path)),
     reason: 'claude, agy, codex and copilot do not read a list with a number missing as a question',
   },
   {
@@ -126,7 +136,7 @@ export const EXCLUDE = [
   },
 ];
 
-/** The keys an unchanged screen gets. */
+/** The keys an unchanged screen gets; for {@link UNSUPPORTED_PATHS}, from a person only. */
 export const KEYS: Record<Path, string[]> = {
   digit: ['1'],
   // Boxes 1 and 3 on; from row 1 down over five rows to `Submit`; the Review page's own Enter.
@@ -135,6 +145,7 @@ export const KEYS: Record<Path, string[]> = {
   'arrow-agy': ['Enter'],
   'text-codex': ['1', 'Enter'],
   'text-copilot': ['1', 'Enter'],
+  'text-command-code': ['1', 'Enter'],
   'text-gemini': ['1', 'Enter'],
   'text-vibe': ['1', 'Enter'],
   'yes-gemini': ['y', 'Enter'],
@@ -163,6 +174,9 @@ export function expectedFor(row: TableRow): Observed {
   const path = row.path as Path;
   /** The checkbox question is not on a tick, so no tick follows it. */
   const next = (keys: string[]): string[] | '-' => (path === 'multi' ? '-' : keys);
+  if (UNSUPPORTED_PATHS.includes(path)) {
+    return withheld('-', ['contract', 'disabled', 'session'].includes(String(row.change)) ? '-' : []);
+  }
   switch (row.change as Change) {
     case 'same':
       return responded(KEYS[path]);
@@ -224,9 +238,12 @@ export const READ_EXCLUDE = [
 ];
 
 /** A number on a tool with measured dialog rules is also judged by them, on a reading of its own. */
-const READS_FOR_DIALOG_RULES: readonly Path[] = ['digit', 'arrow-claude', 'text-codex', 'text-copilot'];
+const READS_FOR_DIALOG_RULES: readonly Path[] = [
+  'digit', 'arrow-claude', 'text-codex', 'text-copilot', 'text-command-code',
+];
 
 export function expectedReads(row: TableRow): Reads {
   const path = row.path as Path;
+  if (UNSUPPORTED_PATHS.includes(path)) return { keys: [], captures: 0, between: 0 };
   return { keys: KEYS[path], captures: READS_FOR_DIALOG_RULES.includes(path) ? 2 : 1, between: 0 };
 }

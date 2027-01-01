@@ -125,7 +125,14 @@ export type AutoYesSuppressionReason =
    * is left to a human. Not a policy verdict; the poller
    * records it from the receipt gate.
    */
-  | 'no-hook-receipt';
+  | 'no-hook-receipt'
+  /**
+   * Issue #3823: the tool is one Auto-Yes does not support
+   * (`config/auto-yes-support`: gemini, vibe-local), so every confirmation of it
+   * is left to a human. Not a policy verdict, and nothing changes it: the answer
+   * mode, the contract and `CM_AUTOYES_DIALOG_GATE` are not asked.
+   */
+  | 'tool-not-supported';
 
 /**
  * Issue #3796: the reasons `resolveAutoAnswerWithPolicy` returns — the contract's
@@ -145,6 +152,8 @@ export const CONTRACT_SUPPRESSION_REASONS: ReadonlySet<AutoYesSuppressionReason>
   'allow-once-unidentified',
   // Issue #3863: likewise, over a question under the `recommended` answer mode.
   'recommended-option-unidentified',
+  // Issue #3823: likewise, for a tool Auto-Yes does not support.
+  'tool-not-supported',
 ]);
 
 /** Issue #3822: the reason recorded when the contract lookup failed. */
@@ -177,6 +186,8 @@ export const BASE_RULE_SUPPRESSION_REASONS: ReadonlySet<AutoYesSuppressionReason
   'allow-once-unidentified',
   // Issue #3863: a question whose recommended option could not be told.
   'recommended-option-unidentified',
+  // Issue #3823: the tool is not supported, whatever the prompt is.
+  'tool-not-supported',
 ]);
 
 /** Whether `reason` is the base rules' withholding rather than the contract's (Issue #3822). */
@@ -193,3 +204,6 @@ export const RECOMMENDED_OPTION_UNIDENTIFIED_SUPPRESSION_REASON =
 
 /** Issue #3767: the reason the poller records over an agy dialog with no matching hook receipt. */
 export const NO_HOOK_RECEIPT_SUPPRESSION_REASON = 'no-hook-receipt' satisfies AutoYesSuppressionReason;
+
+/** Issue #3823: the reason recorded for every confirmation of a tool Auto-Yes does not support. */
+export const TOOL_NOT_SUPPORTED_SUPPRESSION_REASON = 'tool-not-supported' satisfies AutoYesSuppressionReason;

@@ -7,7 +7,7 @@
  *
  *   G2  the gate under the lock (verify-run.sh after the lock's section: run_gate_handoff, lock_publish_group,
  *       rga_handoff_fail, lock_handoff_wait) is enumerated, nothing of it left out, and its rows answer as below
- *   G3  every loop of the enumeration (its 94 heads and continues) has a row whose run passes the loop's body twice
+ *   G3  every loop of the enumeration (its 97 heads and continues) has a row whose run passes the loop's body twice
  *   G4  the fault table's covers are made by one rule from its (entry × point) rows
  *   G6  the heavy table's columns: stale, reverse, other-record, tries, env, seam
  *   G7  the generated forms: the fields' input forms, the gc's raw rm, the displays (LOCK_HELD_BY, PRODUCT_LOCK_KIND):
@@ -188,8 +188,11 @@ export const HANDOFF_SAME_AS: Readonly<Record<string, string>> = {
 
 // ------------------------------------------------------------------------------------------- G3
 
-/** The loops of the enumeration (heads and continues), counted when PR-3b sent G3. */
-export const LOOP_COUNT = 94;
+/**
+ * The loops of the enumeration (heads and continues), counted when PR-3b sent G3 (94), and the 3 that #4923 added to
+ * lib.sh (tmux_await's while, tmux_client_left's while and continue).
+ */
+export const LOOP_COUNT = 97;
 /** A loop is exercised by a row that passes its body at least twice (a bound reached, or a stale entry skipped). */
 export const LOOP_MIN_BODY = 2;
 export interface LoopTicks {

@@ -457,6 +457,7 @@ export function NewTaskDialog() {
                 onChange={setModel}
               />
               <AutoYesField
+                cliTool={targetState?.instance.cliTool}
                 armedAutoYes={armedAutoYes}
                 autoYesChoice={autoYesChoice}
                 autoYesUnknown={autoYesUnknown}
