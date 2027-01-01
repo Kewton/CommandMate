@@ -6,8 +6,8 @@
  * the sender and the tmux module replaced by recorders: what is held is every
  * key it would have typed and the reason it left. The second holds the tick, the
  * permission request and the badge to one reading of the value. Outside them:
- * a `stop` that arrives after the answer was decided, how the value is read, and
- * the one notice about entries that are not.
+ * a `stop` that arrives after the answer was decided, how the value is read, the
+ * one notice about entries that are not, and the lines the guides give to copy.
  *
  * `stop` and its reason are strings here, and nothing new is imported: the file
  * must load, and its other rows pass, before either exists.
@@ -21,7 +21,9 @@
  * @vitest-environment node
  */
 
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
@@ -529,5 +531,99 @@ describe('[#3823] entries that are not read are told of once', () => {
     expect(text).toContain(named);
     expect(text.length).toBeLessThanOrEqual(NOTICE_MAX_CHARS);
     expect(CONTROL.test(text)).toBe(false);
+  });
+});
+
+describe('[#3823] the lines the guides give to copy', () => {
+  const ROOT = path.resolve(TESTS, '..');
+  const GUIDES = {
+    ja: { file: 'docs/user-guide/cli-operations-guide.md', heading: '### 自動で答えるのを止める' },
+    en: { file: 'docs/en/user-guide/cli-operations-guide.md', heading: '### Stopping Automatic Answers' },
+  } as const;
+  type Language = keyof typeof GUIDES;
+  /** What each form shows, in order: codex alone, then every tool but claude. */
+  const EXAMPLES: ReadonlyArray<readonly string[]> = [['codex'], ANSWERED_TOOLS.filter((tool) => tool !== 'claude')];
+
+  /** The section's lines that set the variable: as `.env` has them, and as a shell is given them. */
+  function examplesOf(language: Language): { envFile: string[]; shell: string[] } {
+    const { file, heading } = GUIDES[language];
+    const text = readFileSync(path.join(ROOT, file), 'utf8');
+    const start = text.indexOf(`\n${heading}`);
+    expect(start, `${file}: ${heading}`).toBeGreaterThan(-1);
+    const lines = text.slice(start, text.indexOf('\n### ', start + 1)).split('\n');
+    return {
+      envFile: lines.filter((line) => line.startsWith(`${GATE_ENV}=`)),
+      shell: lines.filter((line) => line.startsWith(`export ${GATE_ENV}=`)),
+    };
+  }
+
+  /**
+   * What a child of bash finds in the variable once `script` has run in `cwd`.
+   * None of this process's own `CM_*` go in: `load-env.sh` overwrites no variable
+   * that is there, so one left from here would be what is read.
+   */
+  function valueAfter(script: string, cwd: string): string | null {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CM_')));
+    const run = spawnSync('bash', ['-c', `${script}\nprintenv ${GATE_ENV}`], {
+      cwd,
+      env: { ...env, HOME: cwd } as unknown as NodeJS.ProcessEnv,
+      encoding: 'utf8',
+    });
+    expect(run.error).toBeUndefined();
+    expect(run.stderr).toBe('');
+    return run.status === 0 ? run.stdout.replace(/\n$/, '') : null;
+  }
+
+  function inTemporaryFolder<T>(read: (folder: string) => T): T {
+    const folder = mkdtempSync(path.join(tmpdir(), 'stop-setting-3823-'));
+    try {
+      return read(folder);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  /** `line` as the whole `.env`, read by the real `scripts/load-env.sh`. */
+  const readFromEnvFile = (line: string): string | null =>
+    inTemporaryFolder((folder) => {
+      mkdirSync(path.join(folder, 'scripts'));
+      copyFileSync(path.join(ROOT, 'scripts/load-env.sh'), path.join(folder, 'scripts/load-env.sh'));
+      writeFileSync(path.join(folder, '.env'), `${line}\n`);
+      return valueAfter('source scripts/load-env.sh', folder);
+    });
+  const readFromShell = (line: string): string | null => inTemporaryFolder((folder) => valueAfter(line, folder));
+
+  function stoppedUnder(value: string | null): string[] {
+    expect(value).not.toBeNull();
+    process.env[GATE_ENV] = value as string;
+    const prompt: PromptData = { type: 'yes_no', question: 'Continue?', options: ['yes', 'no'], status: 'pending' };
+    return ANSWERED_TOOLS.filter((tool) => resolveAutoAnswerWithPolicy(prompt, null, tool).suppressedBy === STOPPED);
+  }
+
+  it.each(['ja', 'en'] as const)('%s: a line copied into .env stops what it says it stops', (language) => {
+    const lines = examplesOf(language).envFile;
+    expect(lines).toHaveLength(EXAMPLES.length);
+    expect(lines.map((line) => stoppedUnder(readFromEnvFile(line)))).toEqual(EXAMPLES);
+  });
+
+  it.each(['ja', 'en'] as const)('%s: a line run in a shell stops what it says it stops', (language) => {
+    const lines = examplesOf(language).shell;
+    expect(lines).toHaveLength(EXAMPLES.length);
+    expect(lines.map((line) => stoppedUnder(readFromShell(line)))).toEqual(EXAMPLES);
+  });
+
+  it('both languages give the same lines', () => {
+    expect(examplesOf('en')).toEqual(examplesOf('ja'));
+  });
+
+  it('negative: quotes and a comment at the end of the line, in .env, stop nothing', () => {
+    // The lines the guides had first. A shell reads them as meant.
+    for (const line of [
+      `${GATE_ENV}=codex=stop              # stop codex only`,
+      `${GATE_ENV}='*=stop,claude=enforce' # stop every tool but claude`,
+      `${GATE_ENV}='*=stop,claude=enforce'`,
+    ]) {
+      expect(stoppedUnder(readFromEnvFile(line)), line).toEqual([]);
+    }
   });
 });

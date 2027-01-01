@@ -122,7 +122,8 @@ describe('useAutoYes reaches no server-only module (Issue #3748)', () => {
     // value, so the walk also starts at the client modules that carry Auto-Yes
     // on the browser side now — the answer panel's gate and the decision it
     // reads — and at the client-bundled module it used to import, to keep the
-    // size check below from passing on an empty walk.
+    // size check below from passing on an empty walk. The four reach 6 files
+    // now, one more than that check asks for.
     const files = new Set<string>();
     const bareFs: string[] = [];
     for (const entry of [
@@ -159,12 +160,13 @@ describe('no client file reaches the Auto-Yes resolver or its gate (Issue #3823)
   /**
    * `source` without its comment lines: `valueSpecifiers` reads an
    * `import … from '…'` quoted in a comment as one. A line that goes on after the
-   * comment's end is kept, so no import of the file's own is lost.
+   * comment's end is kept, and so is one that starts with `* as `, the second
+   * line of an `import` broken there, so no import of the file's own is lost.
    */
   function withoutCommentLines(source: string): string {
     return source
       .split('\n')
-      .filter((line) => !/^\s*(?:\/\/|(?:\/\*|\*(?!\/))(?!.*\*\/\s*\S))/.test(line))
+      .filter((line) => !/^\s*(?:\/\/|(?:\/\*|\*(?!\/|\s*as\s))(?!.*\*\/\s*\S))/.test(line))
       .join('\n');
   }
 
@@ -251,6 +253,8 @@ describe('no client file reaches the Auto-Yes resolver or its gate (Issue #3823)
       "/* why */ import { e } from './beside';",
       '/*',
       " * why */ import { f } from './after-the-end';",
+      'import',
+      "  * as g from './namespace-on-its-own-line';",
       '',
     ].join('\n');
     expect(valueSpecifiers(withoutCommentLines(source))).toEqual([
@@ -258,6 +262,7 @@ describe('no client file reaches the Auto-Yes resolver or its gate (Issue #3823)
       './under-a-line',
       './beside',
       './after-the-end',
+      './namespace-on-its-own-line',
     ]);
   });
 

@@ -545,7 +545,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   Up/Down + Enter: a number, --default, a label matching two options and an
   option off screen are refused. While the instance's Auto-Yes is on,
   antigravity-permission is refused (auto_yes_active): run auto-yes <id>
-  --disable first (the trust screen is answered either way). Retry with the
+  --disable first (the trust screen is answered either way). That holds for a
+  tool stopped with CM_AUTOYES_DIALOG_GATE too; respond without --expect-screen
+  answers it with Auto-Yes on. Retry with the
   same --operation-id and arguments to read the result instead of sending
   twice; other arguments under a used id are operation_id_conflict (41).
   answeredBy in the record is self-reported by the CLI. Residual race: keys typed at the pane
@@ -635,9 +637,15 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   line and exit 0, 'ls' and 'instances' read AUTO_YES 'stopped', and 'wait'
   exits 10 with reason=stopped-by-operator. Answer with respond. It takes
   effect, and is undone, when the server restarts; to stop at once use
-  --disable. A misspelt entry stops nothing: after a restart, check that the
-  server log has no auto-yes:dialog-gate-entries-ignored. The value legacy is
-  no longer accepted and is read as though it were not written.
+  --disable. A misspelt entry stops nothing, and neither does one with quotes
+  or an end-of-line comment in .env. So after a restart check that the tool is
+  reported as stopped: turn Auto-Yes on and look for the 'Warning:' line that
+  says it is stopped, or 'stopped' in ls. If neither appears, Auto-Yes starts
+  answering: --disable at once. The server log names entries it could not read
+  (auto-yes:dialog-gate-entries-ignored), but only once Auto-Yes first reads the
+  setting: a clean log right after a restart does not show that it is stopped.
+  The value legacy is no longer accepted and is read as though it were not
+  written.
 
   A server restart turns every grant OFF and never turns one back on. After a
   graceful stop (SIGINT / SIGTERM, e.g. /rebuild or 'commandmate stop') each

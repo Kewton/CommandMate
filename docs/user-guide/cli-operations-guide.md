@@ -1593,6 +1593,7 @@ commandmate respond <worktree-id> "Yes" --instance antigravity \
   `antigravity-model-picker`（effort を読めない）・`antigravity-slash-menu`・`unknown` は送る前に拒否します
 - **対象 instance の Auto-Yes が ON の間は、`antigravity-permission` に厳格モードで答えられません**（exit 40、`auto_yes_active`）。
   poller が同じ確認に自分で答えるため、競合して次の画面に Enter が届きうるからです。先に `commandmate auto-yes <worktree-id> --disable` で止めてください。
+  サーバーの設定（`CM_AUTOYES_DIALOG_GATE=…=stop`）で止めた道具でも、ON の間は同じです。
   `antigravity-trust` は Auto-Yes が答えない画面なので、ON のままでも答えられます
 - 信頼の確認は、kind に加えて**フォルダ（`approvalTarget`）が `--expect-target` と一致すること**が条件です。
   `--expect-target` を省くと何も送らず、画面のフォルダを `observedTarget` で返します。フォルダを読めない信頼の確認は拒否します
@@ -3386,22 +3387,43 @@ commandmate auto-yes <worktree-id> --enable --answer-mode careful  # 質問は�
 サーバーの環境変数 `CM_AUTOYES_DIALOG_GATE` に `<道具>=stop` を書くと、Auto-Yes はその道具の確認にも質問にも答えません。
 ON のままでも答えず、人の回答に任せます。
 
+書き方は、書く場所で違います。どちらも例を 2 つ載せるので、使う方を 1 行だけ書いてください。
+
+**`.env` に貼る形。** `.env` には引用符も行末の注釈も付けません。`scripts/start.sh`・`restart-nobuild.sh` はそれも値として読むので、付けると**止まりません**。
+
+```dotenv
+# codex だけ止める
+CM_AUTOYES_DIALOG_GATE=codex=stop
+# claude 以外を全部止める
+CM_AUTOYES_DIALOG_GATE=*=stop,claude=enforce
+```
+
+**サーバーを起動するシェルで `export` する形。** `*` を含む値は引用符で囲みます。
+
 ```bash
-CM_AUTOYES_DIALOG_GATE=codex=stop              # codex だけ止める
-CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce' # claude 以外を全部止める
+# codex だけ止める
+export CM_AUTOYES_DIALOG_GATE=codex=stop
+# claude 以外を全部止める
+export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
 ```
 
 - 値は `stop` と `enforce`（その道具のダイアログの規則が認めた確認だけに答える）の 2 つ。道具の名前の指定が `*` に勝ち、
-  同じ名前を 2 度書いたら後が勝ちます。名前も値も小文字です
+  同じ名前を 2 度書いたら後が勝ちます（`claude=enforce,*=stop` でも、claude は止まりません）。名前も値も小文字です
+- `opencode=stop` は `opencode-v2` を止めません。別の道具の名前なので、両方止めるなら両方書きます
 - **効くのはサーバーの再起動の後です。** 今すぐ止めるには `commandmate auto-yes <worktree-id> --disable` を使います
-- **書いて再起動した後、サーバーのログに `auto-yes:dialog-gate-entries-ignored` が出ていない事を確かめてください。**
-  打ち間違い（`claude=stpo`・`cluade=stop`・`claude=STOP`）は書いていない物として読まれ、**止まりません**。この知らせは、
-  Auto-Yes が初めてこの設定を読んだ時（起動の時ではありません）に、読めなかった項目の名前を挙げて 1 回だけ出ます
+- **書いて再起動した後、止まっていると出る事を確かめてください。** 止めた道具の Auto-Yes を ON にして、
+  `auto-yes --enable` が `Warning: Auto-Yes is stopped for <道具> …` を出すか、`ls` の `AUTO_YES` が `stopped` なら止まっています。
+  どちらも出なければ止まっておらず、ON にした Auto-Yes が答え始めるので、すぐ `--disable` してください
+- 打ち間違い（`claude=stpo`・`cluade=stop`・`claude=STOP`）は書いていない物として読まれ、**止まりません**。読めなかった項目の名前は、
+  サーバーのログに `auto-yes:dialog-gate-entries-ignored` として 1 回だけ出ます。この知らせは Auto-Yes が初めて設定を読んだ時に
+  出るので、**再起動の直後にログがきれいでも、止まった証拠にはなりません**
 - 止まっている間は、`ls` / `instances` の `AUTO_YES` が `stopped`、`auto-yes --enable` / `send --auto-yes` が `Warning:` を 1 行
   （exit は 0 のまま）、画面のトグルの横に「停止中（サーバーの設定）」、`wait` / `capture --json` / `prompt --json` の理由が
   `stopped-by-operator` になります
 - **止めないもの**: 人の回答（`respond`・画面の回答欄）、起動の間の信頼の確認に CommandMate が答える動き、
   道具そのものの許可の設定（確認なしで動かす設定で起動した道具は、`stop` でも確認なしで動きます）
+- **人の回答の例外**: agy の厳格な回答（`respond --expect-screen antigravity-permission`）は、止めた道具でも Auto-Yes が ON の間は
+  今までどおり `auto_yes_active` で断ります。先に `--disable` するか、`--expect-screen` を付けない `respond` か画面で答えてください
 
 **`legacy` は廃止しました。** 書いていない物として読まれ（`enforce` に読み替えるのではありません）、上の知らせが 1 回出ます。
 残っていても害はありません。関わるのは次の 2 組だけで、ほかの人は何もしなくて構いません。
@@ -3409,7 +3431,7 @@ CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce' # claude 以外を全部止める
 | 書いていた値 | 変わる事 | 代わり |
 |------|------|------|
 | claude・codex・copilot・opencode・opencode-v2 に `=legacy`（`*=legacy` を含む） | その道具の規則が認めない（根拠の無い）`(y/n)` と番号の一覧に、自動で答えなくなる | `(y/n)` は `commandmate respond` か画面で答える。**規則が認めない番号の一覧は `respond` も断ります（前からです）。端末で直に答えてください** |
-| `*=enforce` と `command-code=legacy` を並べて | command-code も `enforce` になり、質問と、根拠の無い `(y/n)` に自動で答えなくなる（許可の確認には答える） | `*` をやめ、`enforce` にしたい道具を名前で書く |
+| command-code に効く `enforce`（`*=enforce` か `command-code=enforce`）を、`legacy` で打ち消していた（`*=enforce` と `command-code=legacy` を並べる、または `*=enforce,*=legacy` のように同じ名前の `enforce` の後に書く） | command-code に `enforce` が効き、質問と、根拠の無い `(y/n)` に自動で答えなくなる（許可の確認には答える） | command-code に効く `enforce` をやめる（`*=enforce` なら、`enforce` にしたい道具を名前で書く） |
 
 ### 答え方のモード（おまかせ／慎重）（Issue #3863）
 

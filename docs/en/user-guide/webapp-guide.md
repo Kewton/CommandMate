@@ -273,8 +273,9 @@ of the agent**, not of how you set the toggle.
 
 On a tool the server's settings stop (the environment variable `CM_AUTOYES_DIALOG_GATE=<tool>=stop`), Auto Yes answers no
 confirmation even while ON (Issue #3823). While it is ON, **"Stopped (server setting)"** shows next to the toggle, in place of
-the answer mode and the contract's label. You answer the confirmations from the answer panel or on the terminal surface. The
-dialog shown before turning it ON does not say that the tool is stopped. To undo it, change the setting and restart the server
+the answer mode and the contract's label. You answer the confirmations from the answer panel or on the terminal surface. Neither
+the dialog shown before turning it ON nor the line in the new-task screen that says it is ON says that the tool is stopped.
+To undo it, change the setting and restart the server
 ([how to write it, and the retired `legacy`](./cli-operations-guide.md#stopping-automatic-answers-cm_autoyes_dialog_gate-issue-3823)).
 
 **Command Code cannot use hook approval, structurally.** It tells CommandMate that it is about to run

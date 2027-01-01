@@ -1346,7 +1346,8 @@ commandmate respond <worktree-id> "Yes" --instance antigravity \
   are refused before any key
 - **While the instance's Auto-Yes is on, `antigravity-permission` cannot be answered strictly** (exit 40,
   `auto_yes_active`): the poller answers the same dialog itself, and an Enter could land on the screen that follows.
-  Turn it off first with `commandmate auto-yes <worktree-id> --disable`. `antigravity-trust`, which Auto-Yes never
+  Turn it off first with `commandmate auto-yes <worktree-id> --disable`. While it is on, the same holds for a tool the
+  server's settings stop (`CM_AUTOYES_DIALOG_GATE=…=stop`). `antigravity-trust`, which Auto-Yes never
   answers, can be answered with Auto-Yes on
 - A trust screen also requires its **folder (`approvalTarget`) to equal `--expect-target`**. Without
   `--expect-target` nothing is sent and the folder on screen comes back as `observedTarget`. A trust screen whose
@@ -2555,22 +2556,45 @@ Enabled for an instance whose session is not running, Auto-Yes stays on until it
 Write `<tool>=stop` in the server's environment variable `CM_AUTOYES_DIALOG_GATE` and Auto-Yes answers none of
 that tool's confirmations or questions. It stays ON and leaves them to a person.
 
+How to write it depends on where. Each form below shows two examples: write only the one line you want.
+
+**To paste into `.env`.** Put no quotes and no comment at the end of the line in `.env`: `scripts/start.sh` and `restart-nobuild.sh` read them as part of the value, and then **nothing is stopped**.
+
+```dotenv
+# stop codex only
+CM_AUTOYES_DIALOG_GATE=codex=stop
+# stop every tool but claude
+CM_AUTOYES_DIALOG_GATE=*=stop,claude=enforce
+```
+
+**To `export` in the shell that starts the server.** A value with `*` in it needs the quotes.
+
 ```bash
-CM_AUTOYES_DIALOG_GATE=codex=stop              # stop codex only
-CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce' # stop every tool but claude
+# stop codex only
+export CM_AUTOYES_DIALOG_GATE=codex=stop
+# stop every tool but claude
+export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
 ```
 
 - The values are `stop` and `enforce` (answer only a confirmation the tool's own dialog rules vouch for). A tool's name
-  wins over `*`, and the later of two entries for one name wins. Names and values are lower case
+  wins over `*`, and the later of two entries for one name wins (`claude=enforce,*=stop` does not stop claude). Names and
+  values are lower case
+- `opencode=stop` does not stop `opencode-v2`. They are two tools' names: to stop both, write both
 - **It takes effect when the server restarts.** To stop right now, use `commandmate auto-yes <worktree-id> --disable`
-- **After writing it and restarting, check that the server log does not say `auto-yes:dialog-gate-entries-ignored`.**
-  A misspelling (`claude=stpo`, `cluade=stop`, `claude=STOP`) is read as though it were not written, so **nothing is stopped**.
-  The notice names the entries that could not be read, once, when Auto-Yes first reads the setting (not when the server starts)
+- **After writing it and restarting, check that the tool is reported as stopped.** Turn Auto-Yes on for it: it is stopped if
+  `auto-yes --enable` prints `Warning: Auto-Yes is stopped for <tool> …`, or `AUTO_YES` in `ls` reads `stopped`. If neither
+  appears it is not stopped, and the Auto-Yes you turned on starts answering: run `--disable` at once
+- A misspelling (`claude=stpo`, `cluade=stop`, `claude=STOP`) is read as though it were not written, so **nothing is stopped**.
+  The server log names the entries that could not be read, once, as `auto-yes:dialog-gate-entries-ignored`. That notice comes
+  when Auto-Yes first reads the setting, so **a clean log right after a restart does not show that the tool is stopped**
 - While a tool is stopped, `AUTO_YES` in `ls` / `instances` reads `stopped`, `auto-yes --enable` / `send --auto-yes` print one
   `Warning:` line (exit stays 0), the toggle on screen shows "Stopped (server setting)", and the reason in `wait` /
   `capture --json` / `prompt --json` is `stopped-by-operator`
 - **What it does not stop**: a person's answer (`respond`, the answer panel), CommandMate answering the trust confirmation
   during a launch, and the tool's own permission settings (a tool started to run without confirming still does)
+- **The one exception for a person's answer**: agy's strict answer (`respond --expect-screen antigravity-permission`) is refused
+  with `auto_yes_active` while Auto-Yes is ON, as before, for a stopped tool too. Run `--disable` first, or answer with a
+  `respond` without `--expect-screen`, or on screen
 
 **`legacy` is no longer accepted.** It is read as though it were not written (not turned into `enforce`), and the notice
 above appears once. Leaving it in does no harm. Only these two groups are affected; everyone else has nothing to do.
@@ -2578,7 +2602,7 @@ above appears once. Leaving it in does no harm. Only these two groups are affect
 | What was written | What changes | Instead |
 |------|------|------|
 | `=legacy` for claude, codex, copilot, opencode or opencode-v2 (`*=legacy` included) | A `(y/n)` or a numbered list the tool's rules do not vouch for is no longer answered automatically | Answer the `(y/n)` with `commandmate respond` or on screen. **`respond` refuses a numbered list the rules do not vouch for (as it did before): answer that one directly in the terminal** |
-| `*=enforce` together with `command-code=legacy` | command-code becomes `enforce` too: its questions, and a `(y/n)` its rules do not vouch for, are no longer answered automatically (its permission dialogs are) | Drop the `*` and name the tools you want on `enforce` |
+| An `enforce` that applies to command-code (`*=enforce` or `command-code=enforce`), cancelled with `legacy` (`*=enforce` together with `command-code=legacy`, or `legacy` after an `enforce` of the same name, as in `*=enforce,*=legacy`) | `enforce` applies to command-code: its questions, and a `(y/n)` its rules do not vouch for, are no longer answered automatically (its permission dialogs are) | Drop the `enforce` that applies to command-code (for `*=enforce`, name the tools you want on `enforce`) |
 
 ### Answer Modes: Recommended and Careful (Issue #3863)
 
