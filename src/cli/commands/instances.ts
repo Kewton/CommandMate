@@ -11,7 +11,6 @@
  */
 
 import { noteAntigravityNotice } from '../utils/antigravity-notice';
-import { notAnsweringCell } from './ls';
 import { Command } from 'commander';
 import { ExitCode, getErrorMessage, RoleExitCode } from '../types';
 import type { InstancesOptions } from '../types';
@@ -192,6 +191,15 @@ function roleColumns(role: InstanceRoleView | undefined): string[] {
   if (!role) return ['', '', ''];
   const atStart = role.launched === null ? 'unknown' : role.launched.roleName ?? 'none';
   return [atStart, describeNextRole(role.effectiveNext), role.restartPending];
+}
+
+/**
+ * The AUTO_YES word for each reason (Issue #3823). Shared with `ls`.
+ * `not-answering` for one this build does not know.
+ */
+export function notAnsweringCell(reason: string): string {
+  if (reason === 'tool-not-supported') return 'unsupported';
+  return reason === 'stopped-by-operator' ? 'stopped' : 'not-answering';
 }
 
 /** AUTO_YES on an armed row. Any reason the server gave comes before the contract (Issue #3823). */

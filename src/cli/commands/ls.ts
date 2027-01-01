@@ -4,6 +4,7 @@
  */
 
 import { Command } from 'commander';
+import { notAnsweringCell } from './instances';
 import type { LsOptions } from '../types';
 import type { WorktreeListResponse, WorktreeItem } from '../types/api-responses';
 import { ApiClient } from '../utils/api-client';
@@ -267,15 +268,6 @@ function isBlockedByContract(entry: AutoYesInstanceWire | undefined): boolean {
 function notAnsweringReason(entry: AutoYesInstanceWire | undefined): string | null {
   const reason: unknown = entry?.enabled === true ? entry.notAnswering : undefined;
   return typeof reason === 'string' ? reason : null;
-}
-
-/**
- * The AUTO_YES word for each reason (Issue #3823). Shared with `instances`.
- * `not-answering` for one this build does not know.
- */
-export function notAnsweringCell(reason: string): string {
-  if (reason === 'tool-not-supported') return 'unsupported';
-  return reason === 'stopped-by-operator' ? 'stopped' : 'not-answering';
 }
 
 /**
