@@ -96,8 +96,9 @@ type InstanceRow = {
   autoYesBlockedByContract?: true;
   /**
    * Issue #3823: Auto-Yes is armed but answers nothing on this instance,
-   * whatever the contract says — `tool-not-supported`. `AUTO_YES` reads
-   * `unsupported`. Present only then, for the reason above.
+   * whatever the contract says — `tool-not-supported`, for which `AUTO_YES`
+   * reads `unsupported`, or a later server's reason, for which it reads
+   * `not-answering`. Present only then, for the reason above.
    */
   autoYesNotAnswering?: string;
   /**
@@ -191,6 +192,14 @@ function roleColumns(role: InstanceRoleView | undefined): string[] {
   return [atStart, describeNextRole(role.effectiveNext), role.restartPending];
 }
 
+/** AUTO_YES on an armed row. Any reason the server gave comes before the contract (Issue #3823). */
+function armedCell(row: InstanceRow): string {
+  if (row.autoYesNotAnswering !== undefined) {
+    return row.autoYesNotAnswering === 'tool-not-supported' ? 'unsupported' : 'not-answering';
+  }
+  return row.autoYesBlockedByContract ? 'blocked' : 'yes';
+}
+
 /**
  * Format instance rows as a table for terminal display.
  * [DR1-08 consistency] Mirrors ls.ts's formatTable().
@@ -216,7 +225,7 @@ function formatInstancesTable(rows: InstanceRow[]): string {
     r.cliTool,
     r.running ? 'yes' : 'no',
     r.autoYes
-      ? (r.autoYesNotAnswering === 'tool-not-supported' ? 'unsupported' : r.autoYesBlockedByContract ? 'blocked' : 'yes')
+      ? armedCell(r)
       : (r.autoYesStopReason === 'server-restart' ? 'no(restart)' : 'no'),
     // Blank, not a placeholder: an unknown model is the ordinary state (the
     // session is stopped, the tool publishes none, the server restarted), and a

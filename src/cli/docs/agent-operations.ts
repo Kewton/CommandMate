@@ -69,6 +69,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     unsupported - armed, but Auto-Yes does not support that instance's tool
                (gemini, vibe-local) and answers none of its confirmations
                (Issue #3823; --json: autoYesByInstance.<id>.notAnswering)
+    not-answering - armed, but the server says Auto-Yes answers nothing there,
+               for a reason this CLI does not know (Issue #3823; the reason is
+               --json: autoYesByInstance.<id>.notAnswering)
     off(restart) - off, because the server restarted while the grant was live
                (Issue #3730; --json: autoYesStopReasonByInstance.<id>)
     -        - not known: the server predates #2512, or this row is not idle and

@@ -327,7 +327,7 @@ export function AutoYesField({
               {t('newTask.autoYesUnknown')}
             </p>
           )}
-          <p className="mt-1 text-xs text-muted-foreground">{t('newTask.autoYesScope')}</p>
+          {!unsupported && <p className="mt-1 text-xs text-muted-foreground">{t('newTask.autoYesScope')}</p>}
           {autoYesChoice !== null && !unsupported && (
             <>
               <div className="mt-2">

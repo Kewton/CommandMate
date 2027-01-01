@@ -193,6 +193,7 @@ commandmate ls --json \
 | `off(restart)` | `off` のうち、**サーバーの再起動で許可が外れた** instance（Issue #3730）。再起動で許可は戻りません。元の許可の期限まで、または `--enable` / `--disable` するまでこの表示になります。根拠は `--json` の `autoYesStopReasonByInstance.<instanceId>: "server-restart"`（武装中の `autoYesByInstance` とは別の欄） |
 | `blocked` | 武装しているが、その instance で実行中の契約が `autoYes.mode: off` を指定しているため**何にも答えない**（Issue #3723）。`off` と同じく人が答えないと進まない。根拠は `--json` の `autoYesByInstance.<instanceId>.blockedByContract: true` |
 | `unsupported` | 武装しているが、その instance の道具（gemini・vibe-local）に Auto-Yes が**対応していない**ため、確認に答えない（Issue #3823）。契約や設定では変わらない。残り時間としては数えない（`blocked` と同じ）。根拠は `--json` の `autoYesByInstance.<instanceId>.notAnswering: "tool-not-supported"` |
+| `not-answering` | 武装しているが、この CLI が**知らない理由**で、Auto-Yes は確認に答えないとサーバーが言っている（Issue #3823）。残り時間としては数えない。理由の字は `--json` の `autoYesByInstance.<instanceId>.notAnswering` |
 | `on` | 武装しているが期限が無い（サーバーが `expiresAt: null` を返した場合。通常のサーバーでは出ません） |
 | `-` | **判定できない**。#2512 より古いサーバー（`autoYesByInstance` が無い）／`idle` 以外の行で STATUS を説明する instance が 1 つも無い |
 | `03:12 (codex-2)` | 対象が既定エージェントのプライマリ以外の instance。括弧内はそのまま `--instance` に渡せる値 |
@@ -3626,6 +3627,7 @@ opencode     opencode opencode yes      no        claude-sonnet-4.6          ses
   `--json` では `autoYes: true` のまま `autoYesBlockedByContract: true` が付きます（該当しない行には付きません）
 - 有効でも、Auto-Yes が対応していない道具（gemini・vibe-local）なら `unsupported` と出ます（Issue #3823）。
   `--json` では `autoYes: true` のまま `autoYesNotAnswering: "tool-not-supported"` が付きます（該当しない行には付きません）
+- 有効でも、この CLI が知らない理由でサーバーが「答えない」と言っている instance は `not-answering` と出ます（Issue #3823）。理由の字は `--json` の `autoYesNotAnswering` です
 - サーバーの再起動で許可が外れた instance は `no(restart)` と出ます（Issue #3730）。`--json` では
   `autoYes: false` に `autoYesStopReason: "server-restart"` が付きます（該当しない行には付きません）。
   元の許可の期限まで、または `--enable` / `--disable` するまでの表示です

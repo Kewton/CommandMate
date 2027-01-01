@@ -183,6 +183,7 @@ configured and no subscription, is what the column exists for.
 | `off(restart)` | An `off` instance whose grant **a server restart released** (Issue #3730). A restart never turns a grant back on. It reads this way until the original grant's deadline, or until `--enable` / `--disable`. The reason is `autoYesStopReasonByInstance.<instanceId>: "server-restart"` in `--json` (a field of its own, beside the armed-only `autoYesByInstance`) |
 | `blocked` | Armed, but the contract running on that instance sets `autoYes.mode: off`, so it **answers nothing** (Issue #3723). Like `off`, a prompt waits for a human. The reason is `autoYesByInstance.<instanceId>.blockedByContract: true` in `--json` |
 | `unsupported` | Armed, but Auto-Yes **does not support** that instance's tool (gemini, vibe-local) and answers none of its confirmations (Issue #3823). No contract or setting changes it. Its time left is not counted, as with `blocked`. The reason is `autoYesByInstance.<instanceId>.notAnswering: "tool-not-supported"` in `--json` |
+| `not-answering` | Armed, but the server says Auto-Yes answers nothing there, for a reason **this CLI does not know** (Issue #3823). Its time left is not counted. The reason is `autoYesByInstance.<instanceId>.notAnswering` in `--json` |
 | `on` | Armed with no expiry the server named (`expiresAt: null`; the current server does not produce this shape) |
 | `-` | **Not known**: the server predates #2512 (no `autoYesByInstance`), or this row is not `idle` and no instance explains its STATUS |
 | `03:12 (codex-2)` | The cell is about an instance other than the default agent's primary. The id in parentheses is an `--instance` value verbatim |
@@ -2807,6 +2808,7 @@ a `RUNNING no` row can read `yes`.
   In `--json`, `autoYes` stays `true` and `autoYesBlockedByContract: true` is added (absent on every other row)
 - An armed instance of a tool Auto-Yes does not support (gemini, vibe-local) reads `unsupported` (Issue #3823).
   In `--json`, `autoYes` stays `true` and `autoYesNotAnswering: "tool-not-supported"` is added (absent on every other row)
+- An armed instance the server says is not answered, for a reason this CLI does not know, reads `not-answering` (Issue #3823). The reason is `autoYesNotAnswering` in `--json`
 - An instance whose grant a server restart released reads `no(restart)` (Issue #3730). In `--json`,
   `autoYes: false` gains `autoYesStopReason: "server-restart"` (absent on every other row). It reads
   so until the original grant's deadline, or until `--enable` / `--disable`

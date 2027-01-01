@@ -245,8 +245,8 @@ function remainingAutoYesMs(entry: AutoYesInstanceWire | undefined, now: number)
   if (!entry || entry.enabled !== true) return 0;
   // Issue #3723: armed, but the contract answers nothing — no Auto-Yes in effect.
   if (entry.blockedByContract === true) return 0;
-  // Issue #3823: nor on a tool Auto-Yes does not support.
-  if (isUnsupported(entry)) return 0;
+  // Issue #3823: nor where the server says it answers nothing, whatever the reason.
+  if (notAnsweringReason(entry) !== null) return 0;
   if (entry.expiresAt === null) return Number.POSITIVE_INFINITY;
   if (typeof entry.expiresAt !== 'number') return 0;
   return entry.expiresAt > now ? entry.expiresAt - now : 0;
@@ -257,9 +257,15 @@ function isBlockedByContract(entry: AutoYesInstanceWire | undefined): boolean {
   return entry?.enabled === true && entry.blockedByContract === true;
 }
 
-/** Armed, on a tool Auto-Yes does not support (Issue #3823). The server says so; the CLI does not judge the tool. */
-function isUnsupported(entry: AutoYesInstanceWire | undefined): boolean {
-  return entry?.enabled === true && entry.notAnswering === 'tool-not-supported';
+/**
+ * Why Auto-Yes answers nothing on an armed instance, as the server put it
+ * (Issue #3823); null when it gave no reason. The CLI does not judge the tool.
+ * Read as any string, not as the union: a later server may send a reason this
+ * build does not know, and dropping it would print a countdown over it.
+ */
+function notAnsweringReason(entry: AutoYesInstanceWire | undefined): string | null {
+  const reason: unknown = entry?.enabled === true ? entry.notAnswering : undefined;
+  return typeof reason === 'string' ? reason : null;
 }
 
 /**
@@ -348,9 +354,10 @@ function deriveAutoYesCell(wt: LsWorktreeItem, status: string, now: number): str
   // 0 above (see remainingAutoYesMs) and is named `blocked` here, so the cell
   // stops printing a time beside a prompt only a human will answer.
   // Issue #3823: `unsupported` likewise, and before `blocked` — no change to the
-  // contract would make Auto-Yes answer there.
+  // contract would make Auto-Yes answer there. `not-answering` is any other reason.
   const withoutAutoYes = (): string => {
-    if (isUnsupported(armedByInstance[pick])) return 'unsupported';
+    const reason = notAnsweringReason(armedByInstance[pick]);
+    if (reason !== null) return reason === 'tool-not-supported' ? 'unsupported' : 'not-answering';
     if (isBlockedByContract(armedByInstance[pick])) return 'blocked';
     return releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off';
   };
@@ -542,6 +549,10 @@ AUTO_YES column (Issue #2575):
     unsupported
                armed, but Auto-Yes does not support that instance's tool and
                answers none of its confirmations (Issue #3823).
+               --json: autoYesByInstance.<id>.notAnswering
+    not-answering
+               armed, but the server says Auto-Yes answers nothing there, for a
+               reason this CLI does not know (Issue #3823). The reason is
                --json: autoYesByInstance.<id>.notAnswering
     -          not known: the server predates the field, or this row is not idle
                and no instance explains its STATUS

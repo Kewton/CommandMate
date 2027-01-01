@@ -156,7 +156,7 @@ export function AutoYesConfirmDialog({
             </>
           )}
           <p className="mt-1">{t('autoDisableAfter', { duration: durationLabel(selectedDuration) })}</p>
-          {cliToolName && (
+          {cliToolName && !unsupported && (
             <p className="mt-2 text-muted-foreground">
               {t('appliesOnlyToCurrent', { toolName: cliToolName })}
             </p>
