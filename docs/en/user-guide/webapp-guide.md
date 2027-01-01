@@ -271,6 +271,12 @@ of the agent**, not of how you set the toggle.
 | **Screen-based (TUI numbered response)** | The confirmation dialog **is drawn on the terminal surface**, then a few seconds later it is answered automatically and disappears | **Command Code** |
 | **Not supported** (Issue #3823) | Auto Yes answers no confirmation. **"Not supported"** shows next to the toggle, ON or OFF. You answer Gemini's from the answer panel or on the terminal surface (including two Auto Yes used to answer: a trust confirmation that appears after the launch, and the choice of sign-in method). Vibe-Local is started with the setting that runs without confirming (`-y`) | Gemini / Vibe-Local |
 
+On a tool the server's settings stop (the environment variable `CM_AUTOYES_DIALOG_GATE=<tool>=stop`), Auto Yes answers no
+confirmation even while ON (Issue #3823). While it is ON, **"Stopped (server setting)"** shows next to the toggle, in place of
+the answer mode and the contract's label. You answer the confirmations from the answer panel or on the terminal surface. The
+dialog shown before turning it ON does not say that the tool is stopped. To undo it, change the setting and restart the server
+([how to write it, and the retired `legacy`](./cli-operations-guide.md#stopping-automatic-answers-cm_autoyes_dialog_gate-issue-3823)).
+
 **Command Code cannot use hook approval, structurally.** It tells CommandMate that it is about to run
 a tool only **after** the permission dialog has been answered — by then the dialog is gone, so the
 reply cannot be an approval. Command Code's Auto Yes therefore runs entirely on the route that reads

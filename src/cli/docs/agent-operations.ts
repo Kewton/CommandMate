@@ -69,6 +69,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     unsupported - armed, but Auto-Yes does not support that instance's tool
                (gemini, vibe-local) and answers none of its confirmations
                (Issue #3823; --json: autoYesByInstance.<id>.notAnswering)
+    stopped  - armed, but the server's settings stop Auto-Yes for that
+               instance's tool, so nothing is answered there (Issue #3823;
+               --json: autoYesByInstance.<id>.notAnswering)
     not-answering - armed, but the server says Auto-Yes answers nothing there,
                for a reason this CLI does not know (Issue #3823; the reason is
                --json: autoYesByInstance.<id>.notAnswering)
@@ -625,6 +628,16 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   a 'Warning:' line and exit 0, 'ls' and 'instances' read AUTO_YES 'unsupported',
   and 'wait' exits 10 with reason=tool-not-supported. Answer gemini's with
   respond. vibe-local is started with -y, which runs without confirming.
+
+  CM_AUTOYES_DIALOG_GATE=<tool>=stop (or *=stop) in the server's environment
+  stops Auto-Yes for a tool (Issue #3823): it stays on and answers none of its
+  confirmations or questions. --enable and send --auto-yes print a 'Warning:'
+  line and exit 0, 'ls' and 'instances' read AUTO_YES 'stopped', and 'wait'
+  exits 10 with reason=stopped-by-operator. Answer with respond. It takes
+  effect, and is undone, when the server restarts; to stop at once use
+  --disable. A misspelt entry stops nothing: after a restart, check that the
+  server log has no auto-yes:dialog-gate-entries-ignored. The value legacy is
+  no longer accepted and is read as though it were not written.
 
   A server restart turns every grant OFF and never turns one back on. After a
   graceful stop (SIGINT / SIGTERM, e.g. /rebuild or 'commandmate stop') each
