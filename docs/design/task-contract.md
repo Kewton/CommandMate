@@ -905,7 +905,8 @@ integration 側の `records a baseline from verify.gates: [env-clean] with both 
 | `not_started` | 検証ランが `not_started`（作業証跡ゼロ） |
 | `cancelled` | 明示的に中止された |
 
-検証ラン `error`（設定不備・spawn 失敗などで**判定に到達しなかった**）は task を `failed`
+検証ランが task を動かすのは、契約が求める全部のゲートを含む run だけである（§6、#4978）。
+その run の `error`（設定不備・spawn 失敗などで**判定に到達しなかった**）は task を `failed`
 に落とす。判定に到達しなかったタスクは「合格したタスク」ではないし、`verifying` に
 永久に留まらせるのは状態としての嘘である。理由は当該 run の `config` ゲートの
 `log_tail` に残る。
@@ -1010,8 +1011,17 @@ false のときは実際に効く内容に合わせて次の文が出る。
   `contract` のときだけ末尾に ` [contract]` を付ける——verify.yaml はディスクで
   引けるが契約の写しは `contract_json` の中にしか無いため、**印の無い行＝リポジトリの
   合格定義**と読めることが分離の可読性そのものになる。他の出所では出力は 1 bit も変えない
-- ラン開始時に task は `verifying` になり、終了時に §4 の表に従って終端状態へ遷移する。
-  `last_verification_run_id` と `finished_at` も同時に記録される。
+- **契約が求める全部のゲートを含む run だけ**、開始時に task が `verifying` になり、終了時に
+  §4 の表に従って終端状態へ遷移する。`last_verification_run_id` と `finished_at` も同時に
+  記録される。
+- 一部だけの run（`verify --gates`・`wait --require-work`・画面の「落ちたゲートだけ流し直す」）は、
+  どう終わっても task にイベントを 1 つも送らない（#4978）。一部の合格で `succeeded` に閉じると、
+  後の全部の不合格でも戻せないため。結果と `taskId` は run の記録に残り、scope・env-clean・
+  `requireCommit` は今までどおりその契約で裁定する。
+- 「全部」は名指しの有無ではなく集合で決める。契約に `verify.gates` があればその一覧
+  （名で書いた組み込みゲートは `success.*` が `false` でも数える）、無ければ宣言された全ゲートに、
+  `success.*` と `options.requireEnvClean` が求める組み込みゲートを足したもの。名指しの無い run は
+  いつも「全部」、名指しがあって選びを作れない run（設定が読めない・知らない名）は「全部」ではない。
 - したがって `wait --verify` は CLI 側の変更なしに契約の `verify.gates` で検証される。
 
 この直接更新は Phase 3-1 で状態機械経由に置換される暫定実装である。

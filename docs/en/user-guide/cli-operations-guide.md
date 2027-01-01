@@ -520,7 +520,8 @@ commandmate wait <worktree-id> --require-work        # Run only work-evidence af
 These raise the success condition of `wait` from "the agent stopped" to "**verification passed**".
 
 - `--verify`: run every gate (work-evidence plus the gates declared in `.commandmate/verify.yaml`)
-- `--require-work`: run only the work-evidence gate — a cheap pre-check before spending a full gate run
+- `--require-work`: run only the work-evidence gate — a cheap pre-check before spending a full gate run.
+  It is a run of only a part of what the contract asks for, so it does not move the task, pass or fail (unless work-evidence is all the contract asks for; see [`--gates` and the task status](#interaction-with-wait---verify))
 - Passing both is not an error. work-evidence is always part of the full set, so `--verify` subsumes it
 - Verification runs **only when completion was detected**. A prompt (10) or a timeout (124) is returned as-is, unverified
 - With multiple worktrees, completion detection is concurrent but verification is **serialized**, because the server caps concurrent runs
@@ -1475,7 +1476,7 @@ commandmate verify show <run-id>                       # Show one run (read-only
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--gates <id1,id2>` | Gate IDs to run (comma separated) | work-evidence + every declared gate |
+| `--gates <id1,id2>` | Gate IDs to run (comma separated). The task status moves only when everything the contract asks for was run; the result of a part stays in the run record | work-evidence + every declared gate |
 | `--instance <id>` | Agent instance ID to attach the run to | none (a worktree-level run) |
 | `--timeout <sec>` | Seconds before polling is abandoned, counted from before the start POST. The start POST and the run reads are included: one that does not answer is cut at the deadline, exit 124 (Issue #3983). So that a run finishing just before the deadline still reports its verdict, the last read is taken at the deadline itself (a read that starts within 2 s of the deadline may run until 2 s past it) | unlimited |
 | `--json` | Print the run and gate results to stdout as JSON | off |
@@ -1830,7 +1831,17 @@ commandmate wait <id> --on-prompt human --verify   # pass 0 / fail 20 / no work 
 commandmate task show "$TASK"                      # succeeded / failed / not_started
 ```
 
-An explicit `verify --gates` wins over the contract.
+An explicit `verify --gates` wins over the contract (the built-in gates the contract's `success.*` requires
+run even when you do not name them).
+
+**Only a run of every gate the contract asks for moves the task status** (Issue #4978). A run of a part —
+`verify --gates`, `wait --require-work`, or the web pane's "re-run only the failed gates" — leaves the task
+as it was however it ends (passed, failed, no work evidence, cancelled, no verdict). Its result stays in
+the run record (`verify show` / `verify history`) and the exit code. "Every gate" is the contract's
+`verify.gates` (every declared gate when it lists none) plus the built-in gates the contract or verify.yaml
+requires. As far as moving the task goes, a run that names all of them is the same as a run that names none
+(except when verify.yaml cannot be read: then only a run that names none moves the task). Re-running only the failed gates and passing
+leaves the task `failed`, so run without `--gates` to get it to `succeeded`.
 
 Contract files are excluded from a verification gate's change set, so they can be sent while sitting
 in the worktree, even uncommitted. See
