@@ -7,6 +7,9 @@
  * answers keep exactly the keys they had. A person's answer over
  * `/prompt-response` is unchanged for the two tools.
  *
+ * The same field says `stopped-by-operator` for a tool the operator stopped
+ * (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`), on the same answers.
+ *
  * Real routes over a real in-memory SQLite and the real Auto-Yes map.
  *
  * @vitest-environment node
@@ -87,15 +90,19 @@ vi.mock('@/lib/hooks/pending-decision-recheck', () => ({
 }));
 
 import { GET as getWorktrees } from '@/app/api/worktrees/route';
+import { GET as getCurrentOutput } from '@/app/api/worktrees/[id]/current-output/route';
 import { GET as getAutoYes, POST as postAutoYes } from '@/app/api/worktrees/[id]/auto-yes/route';
 import { POST as promptResponse } from '@/app/api/worktrees/[id]/prompt-response/route';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
-import { captureSessionOutputFresh } from '@/lib/session/cli-session';
+import { captureSessionOutput, captureSessionOutputFresh } from '@/lib/session/cli-session';
 import { sendKeys, sendSpecialKeys } from '@/lib/tmux/tmux';
 
 const WT = 'wt-3823';
 const HOUR_MS = 3_600_000;
 const NOT_SUPPORTED = 'tool-not-supported';
+const STOPPED = 'stopped-by-operator';
+const GATE_ENV = 'CM_AUTOYES_DIALOG_GATE';
+const originalGateEnv = process.env[GATE_ENV];
 
 const UNSUPPORTED = ['gemini', 'vibe-local'] as const;
 const OTHERS = ['claude', 'antigravity', 'command-code'] as const;
@@ -120,6 +127,7 @@ function saveWorktree(tool: CLIToolType): void {
 }
 
 beforeEach(async () => {
+  delete process.env[GATE_ENV];
   vi.clearAllMocks();
   clearAllAutoYesStates();
   clearAutoYesPolicyCache();
@@ -137,6 +145,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  if (originalGateEnv === undefined) delete process.env[GATE_ENV];
+  else process.env[GATE_ENV] = originalGateEnv;
   vi.restoreAllMocks();
   clearAllAutoYesStates();
   clearAutoYesPolicyCache();
@@ -305,5 +315,103 @@ describe.each(UNSUPPORTED)('[#3823] %s: a person still answers', (tool) => {
     expect(body).toMatchObject({ success: true, answer: '2' });
     const typed = [...vi.mocked(sendKeys).mock.calls, ...vi.mocked(sendSpecialKeys).mock.calls];
     expect(typed.length).toBeGreaterThan(0);
+  });
+});
+
+describe.each(OTHERS)('[#3823] %s, stopped by the operator', (tool) => {
+  describe.each(['own=stop', '*=stop'])('%s', (setting) => {
+    beforeEach(() => {
+      process.env[GATE_ENV] = setting.replace('own', tool);
+    });
+
+    it('the arming POST turns it on and says so', async () => {
+      const { status, body } = await post({ enabled: true, cliToolId: tool });
+
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ enabled: true, cliToolId: tool, pollingStarted: true, notAnswering: STOPPED });
+    });
+
+    it('GET for the tool, the whole-worktree maps and the worktree list', async () => {
+      const { expiresAt } = setAutoYesEnabled(WT, tool, true, HOUR_MS);
+      const entry = { enabled: true, expiresAt, notAnswering: STOPPED };
+
+      expect(await get(`?cliToolId=${tool}`)).toMatchObject({ enabled: true, notAnswering: STOPPED });
+      const whole = await get();
+      expect(whole.instances).toEqual({ [tool]: entry });
+      expect(whole.agents).toEqual({ [tool]: entry });
+      expect(await listed()).toEqual({ [tool]: entry });
+    });
+  });
+
+  it('the two 409s carry it with the live grant', async () => {
+    process.env[GATE_ENV] = `${tool}=stop`;
+    setAutoYesEnabled(WT, tool, true, HOUR_MS);
+
+    const already = await post({ enabled: true, cliToolId: tool, onlyIfOff: true });
+    const changed = await post({ enabled: false, cliToolId: tool }, '?expectedGrantId=another-grant');
+
+    expect(already).toMatchObject({ status: 409, body: { code: 'AUTO_YES_ALREADY_ENABLED', notAnswering: STOPPED } });
+    expect(changed).toMatchObject({ status: 409, body: { code: 'AUTO_YES_GRANT_CHANGED', notAnswering: STOPPED } });
+  });
+
+  it('is absent while off, and turning it off still works', async () => {
+    process.env[GATE_ENV] = `${tool}=stop`;
+    setAutoYesEnabled(WT, tool, true, HOUR_MS);
+
+    const { status, body } = await post({ enabled: false, cliToolId: tool });
+
+    expect(status).toBe(200);
+    expect(body).not.toHaveProperty('notAnswering');
+    expect(await get(`?cliToolId=${tool}`)).not.toHaveProperty('notAnswering');
+    expect((await get()).instances).toEqual({ [tool]: { enabled: false, expiresAt: null } });
+  });
+
+  it.each(['own=legacy', '*=legacy', '*=enforce', 'own=stpo', '*=stop,own=enforce'])('%s: nothing is said', async (setting) => {
+    process.env[GATE_ENV] = setting.replace('own', tool);
+    const { expiresAt } = setAutoYesEnabled(WT, tool, true, HOUR_MS);
+
+    expect(await get(`?cliToolId=${tool}`)).not.toHaveProperty('notAnswering');
+    expect((await get()).instances).toEqual({ [tool]: { enabled: true, expiresAt } });
+  });
+});
+
+describe('[#3823] what a stop does not say', () => {
+  it.each(UNSUPPORTED)('%s stays not supported under *=stop', async (tool) => {
+    process.env[GATE_ENV] = `*=stop,${tool}=stop`;
+    setAutoYesEnabled(WT, tool, true, HOUR_MS);
+
+    expect(await get(`?cliToolId=${tool}`)).toMatchObject({ notAnswering: NOT_SUPPORTED });
+  });
+
+  it('with one of two tools stopped only that one is marked', async () => {
+    process.env[GATE_ENV] = 'command-code=stop';
+    const claude = setAutoYesEnabled(WT, 'claude', true, HOUR_MS);
+    const commandCode = setAutoYesEnabled(WT, 'command-code', true, HOUR_MS);
+
+    expect((await get()).instances).toEqual({
+      claude: { enabled: true, expiresAt: claude.expiresAt },
+      'command-code': { enabled: true, expiresAt: commandCode.expiresAt, notAnswering: STOPPED },
+    });
+  });
+
+  // The read the screen repeats every few seconds. It says Auto-Yes is on and not
+  // why nothing is answered, so the screen keeps what the answers above told it
+  // (`AutoYes-stopped-3823.test.tsx` holds the screen to that).
+  it('/current-output says it is on, and leaves the reason to the answers above', async () => {
+    process.env[GATE_ENV] = 'claude=stop';
+    vi.spyOn(CLIToolManager.getInstance().getTool('claude'), 'isRunning').mockResolvedValue(true);
+    vi.mocked(captureSessionOutput).mockResolvedValue('> \n');
+    setAutoYesEnabled(WT, 'claude', true, HOUR_MS);
+
+    const response = await getCurrentOutput(
+      new NextRequest(`http://localhost:3000/api/worktrees/${WT}/current-output?cliTool=claude`),
+      params
+    );
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Json;
+    expect(body.autoYes).toMatchObject({ enabled: true });
+    expect(body.autoYes).not.toHaveProperty('notAnswering');
+    expect(body).not.toHaveProperty('notAnswering');
   });
 });

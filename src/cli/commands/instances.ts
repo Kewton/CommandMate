@@ -11,6 +11,7 @@
  */
 
 import { noteAntigravityNotice } from '../utils/antigravity-notice';
+import { notAnsweringCell } from './ls';
 import { Command } from 'commander';
 import { ExitCode, getErrorMessage, RoleExitCode } from '../types';
 import type { InstancesOptions } from '../types';
@@ -97,7 +98,8 @@ type InstanceRow = {
   /**
    * Issue #3823: Auto-Yes is armed but answers nothing on this instance,
    * whatever the contract says — `tool-not-supported`, for which `AUTO_YES`
-   * reads `unsupported`, or a later server's reason, for which it reads
+   * reads `unsupported`, `stopped-by-operator`, for which it reads `stopped`,
+   * or a later server's reason, for which it reads
    * `not-answering`. Present only then, for the reason above.
    */
   autoYesNotAnswering?: string;
@@ -194,9 +196,7 @@ function roleColumns(role: InstanceRoleView | undefined): string[] {
 
 /** AUTO_YES on an armed row. Any reason the server gave comes before the contract (Issue #3823). */
 function armedCell(row: InstanceRow): string {
-  if (row.autoYesNotAnswering !== undefined) {
-    return row.autoYesNotAnswering === 'tool-not-supported' ? 'unsupported' : 'not-answering';
-  }
+  if (row.autoYesNotAnswering !== undefined) return notAnsweringCell(row.autoYesNotAnswering);
   return row.autoYesBlockedByContract ? 'blocked' : 'yes';
 }
 

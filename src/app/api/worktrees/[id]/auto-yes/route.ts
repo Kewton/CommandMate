@@ -31,6 +31,7 @@ import {
 import type { AutoYesInstanceSummary } from '@/types/auto-yes';
 import { AUTO_YES_ANSWER_MODES, isAutoYesAnswerMode, type AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import { autoYesAnswerModeOf } from '@/lib/auto-yes-state';
+import { autoYesNotAnsweringReason } from '@/lib/polling/auto-yes-dialog-gate';
 import { recheckPendingDecisions } from '@/lib/hooks/pending-decision-recheck';
 import {
   getSessionContractPolicySummary,
@@ -48,7 +49,6 @@ import {
   type AutoYesDuration,
   type AutoYesStopReason,
 } from '@/config/auto-yes-config';
-import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { createLogger } from '@/lib/logger';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
 import type { Worktree } from '@/types/models';
@@ -136,8 +136,9 @@ interface AutoYesResponse {
    */
   blockedByContract?: boolean;
   /**
-   * Issue #3823: the state is enabled and its tool is one Auto-Yes does not
-   * support, so nothing is answered. On every shape that names a tool: the
+   * Issue #3823: the state is enabled and nothing is answered whatever the
+   * contract says: its tool is one Auto-Yes does not support, or the operator
+   * stopped it. On every shape that names a tool: the
    * single-target ones, the 409s that carry a live grant, and the map entries.
    * Omitted otherwise, so every other tool answers exactly what it did.
    */
@@ -163,7 +164,7 @@ function publishedStopReason(state: AutoYesState | null): AutoYesStopReason | un
 
 /** Issue #3823: {@link AutoYesResponse.notAnswering} for one tool's state, or undefined. */
 function notAnsweringOf(state: AutoYesState | null, cliToolId: CLIToolType): AutoYesResponse['notAnswering'] {
-  return state?.enabled && isAutoYesUnsupported(cliToolId) ? 'tool-not-supported' : undefined;
+  return state?.enabled ? autoYesNotAnsweringReason(cliToolId) : undefined;
 }
 
 /**

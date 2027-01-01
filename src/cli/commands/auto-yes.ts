@@ -131,9 +131,10 @@ function reportEnabled(worktreeId: string, result: AutoYesSetResult | undefined,
 }
 
 /**
- * Issue #3823: the stderr line saying the grant just armed answers nothing
- * because of its tool, or null. Read off the response, never worked out from the
- * tool's name: a server older than the field may still answer that tool.
+ * Issue #3823: the stderr line saying the grant just armed answers nothing,
+ * because of its tool or because the server's settings stop it, or null. Read
+ * off the response, never worked out from the tool's name: a server older than
+ * the field may still answer that tool.
  *
  * Shared with `send --auto-yes`. The exit code stays 0, as with a contract that
  * says `off` ({@link describeContractPolicy}).
@@ -143,6 +144,10 @@ export function describeNotAnswering(
 ): string | null {
   const reason = result?.notAnswering;
   if (typeof reason !== 'string') return null;
+  if (reason === 'stopped-by-operator') {
+    return `Warning: Auto-Yes is stopped for ${result?.cliToolId ?? 'this tool'} by the server's settings, so it is armed but answers none of its confirmations. ` +
+      'Any it shows is yours to answer (commandmate respond). To have Auto-Yes answer again, change CM_AUTOYES_DIALOG_GATE in the server\'s environment and restart the server.';
+  }
   if (reason !== 'tool-not-supported') {
     // A reason this build does not know (a newer server): name it, judge nothing.
     return `Warning: Auto-Yes is armed but will answer no prompt on this instance (${reason}).`;

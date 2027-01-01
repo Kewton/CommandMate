@@ -197,12 +197,12 @@ describe('[#2457] CM_AUTOYES_DIALOG_GATE stays an Auto-Yes override', () => {
   const AGENT_WROTE_A_LIST = ['Pick one?', '  1. a', '  2. b'].join('\n');
 
   it('does not turn the presence gate off', () => {
-    // An operator sets this because their unattended pipeline stopped answering
-    // prompts. They are saying nothing about what belongs in History, and the
-    // chat surface's contents must not depend on an Auto-Yes setting.
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=legacy';
+    // An operator sets this to have Auto-Yes answer nothing (#3823). They are
+    // saying nothing about what belongs in History, and the chat surface's
+    // contents must not depend on an Auto-Yes setting.
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=stop';
 
-    expect(evaluateAutoYesDialogGate('claude', 'multiple_choice', AGENT_WROTE_A_LIST).gated).toBe(false);
+    expect(evaluateAutoYesDialogGate('claude', 'multiple_choice', AGENT_WROTE_A_LIST).mode).toBe('stop');
     expect(evaluateDialogPresence('claude', 'multiple_choice', AGENT_WROTE_A_LIST)).toMatchObject({
       present: false,
       gated: true,

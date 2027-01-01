@@ -244,11 +244,11 @@ describe('[#3822] the dialog gate judges a yes/no prompt on an enforce tool', ()
     },
   );
 
-  it('negative: the kill switch puts a tool back to legacy for yes/no too', () => {
+  it('`legacy` written for the tool does not put the answer back: the (y/n) is refused (#3823)', () => {
     const verdict = evaluateAutoYesDialogGate('claude', 'yes_no', GENERIC_YES_NO, {
       [AUTO_YES_DIALOG_GATE_ENV_VAR]: 'claude=legacy',
     } as unknown as NodeJS.ProcessEnv);
-    expect(verdict).toMatchObject({ allowed: true, gated: false, mode: 'legacy' });
+    expect(verdict).toMatchObject({ allowed: false, dialog: null, mode: 'enforce', gated: true });
   });
 
   it('negative: the presence gate (History, /prompt-response) still reads a (y/n) as present', () => {

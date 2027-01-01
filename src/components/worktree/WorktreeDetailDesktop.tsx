@@ -702,6 +702,8 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
       const paneAutoYesExpiresAt = paneAutoYes?.expiresAt ?? null;
       // Issue #3723: armed, but this pane's contract says `autoYes.mode: off`.
       const paneAutoYesBlockedByContract = paneAutoYes?.blockedByContract === true;
+      // Issue #3823: armed, but the server answers nothing of this pane's tool.
+      const paneAutoYesNotAnswering = paneAutoYes?.notAnswering;
       // Issue #3730: OFF because the last server restart released this pane's grant.
       const paneAutoYesReleasedByRestart = isReleasedByRestart(paneAutoYes);
       // Issue #3863: this pane's answer mode; undefined when off or unknown.
@@ -767,6 +769,7 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
             onToggle: makeAutoYesToggleHandler(paneCli, paneInstanceId),
           }}
           autoYesBlockedByContract={paneAutoYesBlockedByContract}
+          autoYesNotAnswering={paneAutoYesNotAnswering}
           autoYesReleasedByRestart={paneAutoYesReleasedByRestart}
           // Issue #4481: every instance's state, so the pane's toggle drops the
           // refusal of an instance it does not show when that one changes.

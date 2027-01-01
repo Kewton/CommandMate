@@ -1508,7 +1508,8 @@ export interface AutoYesSetResult {
   contractPolicy?: AutoYesContractPolicy | null;
   /**
    * Issue #3823: why the grant answers nothing whatever the contract says —
-   * `tool-not-supported` for a tool Auto-Yes does not support. Absent
+   * `tool-not-supported` for a tool Auto-Yes does not support,
+   * `stopped-by-operator` for one the server's settings stop. Absent
    * otherwise, and from a server older than it, which says nothing either way.
    */
   notAnswering?: string;

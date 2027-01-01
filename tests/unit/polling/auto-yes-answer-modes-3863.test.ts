@@ -15,8 +15,8 @@
  *   question whatever the setting), and with option 2's number when option 2
  *   is the recommended one (the default is 1);
  * - under `careful` Command Code's question is withheld (its `legacy` gate let
- *   it through), and so is claude's under `CM_AUTOYES_DIALOG_GATE=claude=legacy`
- *   (the kill switch used to bring the answer back);
+ *   it through), and so is claude's under `CM_AUTOYES_DIALOG_GATE=claude=stop`
+ *   (#3823), for the operator's reason;
  * - the ledger's lines carry the mode.
  * Negative controls: a permission is answered alike under both modes; a
  * screen with no question is unchanged; the confirm page is still withheld.
@@ -426,12 +426,12 @@ describe('[#3863] careful: a question is left to a human', () => {
     );
   });
 
-  it('the kill switch (CM_AUTOYES_DIALOG_GATE=claude=legacy) does not bring the answer back', async () => {
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = 'claude=legacy';
+  it('CM_AUTOYES_DIALOG_GATE=claude=stop leaves it to a human too, for its own reason (#3823)', async () => {
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = 'claude=stop';
     enable('claude', 'careful');
     expect(await tick('claude', CLAUDE_QUESTION)).toBe('no_answer');
     expect(sendPromptAnswer).not.toHaveBeenCalled();
-    expect(getLastPolicySuppression(WT, 'claude')).toMatchObject({ reason: 'question-left-to-human' });
+    expect(getLastPolicySuppression(WT, 'claude')).toMatchObject({ reason: 'stopped-by-operator' });
   });
 
   it('an allow-listed contract naming multiple_choice does not bring it back either', async () => {

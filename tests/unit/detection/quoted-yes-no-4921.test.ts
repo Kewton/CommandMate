@@ -801,7 +801,11 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
         expect(row[3], nameOf(row)).toEqual(NO_LONGER_ANSWERED.includes(nameOf(row)) ? typedY : noAnswer);
       }
       expect(NO_LONGER_ANSWERED.filter(name => quoted.some(row => nameOf(row) === name))).toHaveLength(11);
-      for (const row of GATE_ROWS.filter(r => r[2] !== 'quoted')) expect(row[3], nameOf(row)).toEqual(row[4]);
+      // Except where `legacy` was what had it answered: #3823 retired that value.
+      const answeredByLegacy = (row: GateRow) => ['claude', 'codex'].includes(row[0]) && row[1].endsWith('=legacy');
+      const live = GATE_ROWS.filter(row => row[2] !== 'quoted');
+      expect(live.filter(answeredByLegacy)).toHaveLength(8);
+      for (const row of live) expect(row[3], nameOf(row)).toEqual(answeredByLegacy(row) ? typedY : row[4]);
     });
 
     it('before the fix: each live question was read as it is after it, whole', () => {

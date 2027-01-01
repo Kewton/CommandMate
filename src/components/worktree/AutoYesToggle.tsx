@@ -47,7 +47,7 @@ import { getCliToolDisplayNameSafe } from '@/lib/cli-tools/types';
 // Issue #756: AutoYesToggleParams moved to a non-TSX module (`@/types/auto-yes`)
 // so server-side type consumers compiled under tsconfig.server.json can import
 // it without TS6142. Re-exported here for backward compatibility.
-import type { AutoYesToggleParams } from '@/types/auto-yes';
+import type { AutoYesNotAnsweringReason, AutoYesToggleParams } from '@/types/auto-yes';
 import type { AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 export type { AutoYesToggleParams };
 
@@ -91,6 +91,14 @@ export interface AutoYesToggleProps {
    * do not know (the Sessions tile) render what they did.
    */
   blockedByContract?: boolean;
+  /**
+   * Issue #3823: why nothing is answered while ON whatever the contract says, as
+   * the server judged it. `stopped-by-operator` shows a label beside the switch in
+   * place of the answer mode and the contract's; `tool-not-supported` is said from
+   * the tool's name, OFF too. Undefined shows nothing (ON and answering, or a
+   * server older than the field).
+   */
+  notAnswering?: AutoYesNotAnsweringReason;
   /**
    * Issue #3730: OFF because the last server restart released the grant (the
    * server reports `stopReason: 'server-restart'` until the grant's own
@@ -230,6 +238,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   showToolName = true,
   onExpire,
   blockedByContract = false,
+  notAnswering,
   releasedByRestart = false,
   answerMode,
   worktreeId,
@@ -392,8 +401,13 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   const wrap = showRefusal ? ' flex-wrap' : '';
   // Issue #3823: the tool's id when Auto-Yes does not support it.
   const unsupported = isAutoYesUnsupported(cliToolName) ? cliToolName : undefined;
+  // Issue #3823: ON, and the server's settings stop the tool. The label is the widest of
+  // the row's, so the row does not wrap its words (one line, #2598): where it does not
+  // fit, the countdown after it scrolls out sideways, not the label.
+  const stopped = displayEnabled && !unsupported && notAnswering === 'stopped-by-operator';
+  const line = `flex${wrap}${stopped ? ' whitespace-nowrap' : ''} items-center`;
   return (
-    <div className={inline ? `flex${wrap} items-center gap-2` : `flex${wrap} items-center gap-3 px-4 py-2 bg-surface-2 border-b border-border`}>
+    <div className={inline ? `${line} gap-2` : `${line} gap-3 px-4 py-2 bg-surface-2 border-b border-border`}>
       {/* Toggle switch (Issue #1080: shared Radix ui/Switch) */}
       <Switch
         checked={displayEnabled}
@@ -407,6 +421,17 @@ export const AutoYesToggle = memo(function AutoYesToggle({
       {showToolName && cliToolName && (
         <span className="text-xs text-accent-600 dark:text-accent-400 font-medium" aria-label={t('targetLabel')}>
           ({getCliToolDisplayNameSafe(cliToolName, '')})
+        </span>
+      )}
+
+      {/* Issue #3823: ON, but the server's settings stop the tool; said instead of the mode and the contract */}
+      {stopped && (
+        <span
+          className="text-xs font-medium text-warning-foreground"
+          title={t('stoppedByOperatorTitle')}
+          data-testid="auto-yes-stopped-by-operator"
+        >
+          {t('stoppedByOperator')}
         </span>
       )}
 
@@ -429,7 +454,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
       )}
 
       {/* Issue #3863: how a question is answered while ON; unknown shows nothing */}
-      {displayEnabled && answerMode && !unsupported && (
+      {displayEnabled && answerMode && !unsupported && !stopped && (
         <span
           className="text-xs font-medium text-muted-foreground"
           title={t(`answerModeBadgeTitle.${answerMode}`)}
@@ -441,7 +466,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
       )}
 
       {/* Issue #3723: armed, but the contract keeps Auto-Yes from answering */}
-      {displayEnabled && blockedByContract && !unsupported && (
+      {displayEnabled && blockedByContract && !unsupported && !stopped && (
         <span
           className="text-xs font-medium text-warning-foreground"
           title={t('blockedByContractTitle')}

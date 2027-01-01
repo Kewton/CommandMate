@@ -141,6 +141,7 @@ const CONTRACT_POLICY_CAUSE = 'by contract policy';
  * (`recommended-option-unidentified`, Issue #3863),
  * and the poller's agy receipt-gate branch (`no-hook-receipt`, Issue #3767),
  * and the poller's unsupported-tool branch and the resolver's (`tool-not-supported`, Issue #3823),
+ * and every place that would answer for a tool the operator stopped (`stopped-by-operator`, Issue #3823),
  * and a contract lookup that failed on either of the policy paths
  * (`policy-lookup-failed`, Issue #3822).
  */
@@ -212,6 +213,9 @@ const SUPPRESSION_CAUSE: Record<AutoYesSuppressionReason, string> = {
   // text of the same shape. No setting changes it, so none is suggested.
   'tool-not-supported':
     'because Auto-Yes does not support this tool and answers none of its confirmations; answer it yourself (prompt --json, respond)',
+  // Issue #3823. `CM_AUTOYES_DIALOG_GATE=<tool>=stop` (or `*=stop`) on the server.
+  'stopped-by-operator':
+    "because the server's settings stop Auto-Yes for this tool (CM_AUTOYES_DIALOG_GATE=…=stop); answer it yourself (prompt --json, respond), or change that environment variable and restart the server to have Auto-Yes answer again",
 };
 
 /**
