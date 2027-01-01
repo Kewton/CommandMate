@@ -649,3 +649,355 @@ describe('T5: 変わらない事', () => {
     expect(pane.current().isLoading).toBe(false);
   });
 });
+
+// ============================================================================
+// H1-H15: one case for each sentence the tables above do not hold
+// ============================================================================
+
+const [TERMINAL_HOOK, HISTORY_HOOK] = HOOKS;
+
+const stopNotice = () =>
+  emit({ type: 'session_status_changed', worktreeId: WORKTREE_ID, isRunning: false });
+const invalidated = () =>
+  emit({
+    type: 'messages_invalidated',
+    worktreeId: WORKTREE_ID,
+    cliToolId: 'claude',
+    instanceId: 'claude',
+  });
+
+function returnToPage(): void {
+  setVisibility('visible');
+  act(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
+
+async function failThrice(pane: {
+  poll: (status: number, body: unknown) => Promise<void>;
+}): Promise<void> {
+  await pane.poll(500, OTHER);
+  await pane.poll(500, OTHER);
+  await pane.poll(500, OTHER);
+}
+
+async function reject(index: number): Promise<void> {
+  pending[index].reject(new TypeError('Failed to fetch'));
+  await flush();
+}
+
+describe('H1: 追い越されて捨てた返事は数えない', () => {
+  it.each(HOOKS)('H1 $name: 追い越されて捨てた 200 は数えない', async ({ mount, good }) => {
+    const pane = mount();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+    const old = pane.ask();
+    const latest = pane.ask();
+
+    await pane.answer(old, 200, good);
+    expect(pane.failing()).toBe(false);
+    await pane.answer(latest, 500, OTHER);
+    expect(pane.failing()).toBe(true);
+  });
+
+  it('H1 端末: 追い越された #3334 の 409 は、数えないし、戻しもしない', async () => {
+    const pane = mountTerminal();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+    const old = pane.ask();
+    const latest = pane.ask();
+
+    await pane.answer(old, 409, FOREIGN);
+    expect(pane.failing()).toBe(false);
+    await pane.answer(latest, 500, OTHER);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H2: 別の道具の画面', () => {
+  it('H2 端末: 別の道具の画面を答えた 200 は数えないし、戻しもしない', async () => {
+    const pane = mountTerminal();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+
+    await pane.poll(200, { ...SCREEN, cliToolId: 'codex' });
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H3: 見回り以外の画面でも 0 に戻る', () => {
+  const ARRIVALS = [
+    { name: '停止の知らせ', arrive: stopNotice },
+    { name: 'WebSocket の画面', arrive: pushScreen },
+  ];
+
+  it.each(ARRIVALS)('H3 端末: $name で数が 0 に戻り、印が消える', async ({ arrive }) => {
+    const pane = mountTerminal();
+    await failThrice(pane);
+    expect(pane.failing()).toBe(true);
+
+    arrive();
+
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(true);
+  });
+
+  it('H3 端末: 停止の知らせの前に出した問い合わせの失敗は数えない', async () => {
+    const pane = mountTerminal();
+    const old = [pane.ask(), pane.ask(), pane.ask()];
+
+    stopNotice();
+    for (const index of old) await pane.answer(index, 500, OTHER);
+
+    expect(pane.failing()).toBe(false);
+  });
+});
+
+describe('H4: 前の相手に出した問い合わせの 503 は、数も印も変えない', () => {
+  const SELF = { worktreeId: WORKTREE_ID, cliToolId: 'claude' as const };
+  const LEAVES: Array<{ what: string; steps: Array<Partial<UseTerminalPanePollingOptions>> }> = [
+    { what: 'worktree を替える', steps: [{ worktreeId: 'wt-other' }] },
+    { what: '道具を替える', steps: [{ cliToolId: 'codex' }] },
+    { what: 'instance を替える', steps: [{ instanceId: 'claude-2' }] },
+    { what: 'instance を替えて戻す', steps: [{ instanceId: 'claude-2' }, {}] },
+  ];
+
+  function leave(
+    pane: ReturnType<typeof mountTerminal>,
+    steps: Array<Partial<UseTerminalPanePollingOptions>>,
+  ): void {
+    for (const step of steps) pane.rerender({ ...SELF, ...step });
+  }
+
+  it.each(LEAVES)('H4 端末: $what / 数は変えない', async ({ steps }) => {
+    const pane = mountTerminal();
+    const old = pane.ask();
+    leave(pane, steps);
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+
+    await pane.answer(old, 503, UNREADABLE);
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(true);
+  });
+
+  it.each(LEAVES)('H4 端末: $what / 印は変えない', async ({ steps }) => {
+    const pane = mountTerminal();
+    const old = pane.ask();
+    leave(pane, steps);
+    await failThrice(pane);
+    expect(pane.failing()).toBe(true);
+
+    await pane.answer(old, 503, UNREADABLE);
+
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H5: 1 行の知らせ', () => {
+  it('H5 会話: message_updated の 1 行でも印は消えない', async () => {
+    const pane = mountHistory();
+    await failThrice(pane);
+
+    emit({
+      type: 'message_updated',
+      worktreeId: WORKTREE_ID,
+      message: { ...ROW, id: 'updated', content: 'updated row' },
+    });
+
+    expect(pane.current().messages.map((m) => m.id)).toStrictEqual(['updated']);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+/**
+ * A request that is not a poll's: it is not counted when the next turn comes,
+ * and it is counted when it fails.
+ */
+async function notATurnButAFailure(
+  pane: ReturnType<typeof mountTerminal> | ReturnType<typeof mountHistory>,
+  send: () => void,
+): Promise<void> {
+  await pane.answer(0, 500, OTHER); // One: the first request of the effect.
+  await flush(5_000); // The poll's request leaves and stays out.
+  send();
+  expect(pending).toHaveLength(3);
+
+  await pane.answer(2, 500, OTHER); // Two: the request under test.
+  expect(pane.failing()).toBe(false);
+  await flush(5_000); // The poll's request is still out: three.
+  expect(pane.failing()).toBe(true);
+}
+
+describe('H6・H7: 見回りでない問い合わせは「回」にしない（失敗で終われば数える）', () => {
+  it.each(HOOKS)('H6 $name: 画面に戻った時', async ({ mount }) => {
+    await notATurnButAFailure(mount(), returnToPage);
+  });
+
+  it.each([
+    { name: 'messages_invalidated', send: invalidated },
+    { name: '停止の知らせ', send: stopNotice },
+  ])('H7 会話: $name', async ({ send }) => {
+    await notATurnButAFailure(mountHistory(), send);
+  });
+});
+
+describe('H8: 後で読めた・503 が来た', () => {
+  const HEARD = [
+    { name: '#3334 の 409', status: 409, body: FOREIGN },
+    { name: '#5036 の 503', status: 503, body: UNREADABLE },
+  ];
+
+  it.each(HEARD)(
+    'H8 端末: 問い合わせの後に $name が来てからの失敗は数えない',
+    async ({ status, body }) => {
+      const pane = mountTerminal();
+      const old = [pane.ask(), pane.ask(), pane.ask()];
+
+      await pane.poll(status, body);
+      for (const index of old) await pane.answer(index, 500, OTHER);
+
+      expect(pane.failing()).toBe(false);
+    },
+  );
+
+  it('H8 端末: いまの相手の #5036 の 503 は、追い越されていても戻す', async () => {
+    const pane = mountTerminal();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+    const old = pane.ask();
+    const latest = pane.ask();
+
+    await pane.answer(old, 503, UNREADABLE);
+    await pane.answer(latest, 500, OTHER);
+
+    expect(pane.failing()).toBe(false);
+  });
+});
+
+describe('H9: 会話の limit・includeArchived の切り替え', () => {
+  it.each([
+    { what: 'limit', next: { limit: 50 } },
+    { what: 'includeArchived', next: { includeArchived: true } },
+  ])('H9 会話: $what の切り替えでは戻さない', async ({ next }) => {
+    const first = { worktreeId: WORKTREE_ID, cliToolId: 'claude' as const };
+    const pane = mountHistory();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+
+    pane.rerender({ ...first, ...next });
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(true);
+
+    pane.rerender(first);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H10: WebSocket の切り替わり', () => {
+  it.each(HOOKS)('H10 $name: WebSocket の切り替わりでは戻さない', async ({ mount }) => {
+    const first = { worktreeId: WORKTREE_ID, cliToolId: 'claude' as const };
+    const pane = mount();
+    await pane.poll(500, OTHER);
+    await pane.poll(500, OTHER);
+
+    realtime.value.connected = true;
+    pane.rerender(first);
+    expect(pane.failing()).toBe(false);
+    await pane.poll(500, OTHER);
+    expect(pane.failing()).toBe(true);
+
+    realtime.value.connected = false;
+    pane.rerender(first);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H11: 返事が無いまま印が出ても、問い合わせは変わらない', () => {
+  it.each([
+    { ...TERMINAL_HOOK, url: OUTPUT_URL },
+    { ...HISTORY_HOOK, url: MESSAGES_URL },
+  ])('H11 $name: 同じ間隔で同じ URL', async ({ mount, url }) => {
+    automatic = noReply;
+    const pane = mount();
+
+    await flush(30_000);
+
+    expect(pane.failing()).toBe(true);
+    expect(sent).toStrictEqual(at(url, [0, 5_000, 10_000, 15_000, 20_000, 25_000, 30_000]));
+  });
+});
+
+describe('H12: 印が出ている間も、捨て方は変わらない', () => {
+  it.each(HOOKS)('H12 $name: 追い越された 200 は捨てる', async ({ mount, good }) => {
+    const pane = mount();
+    await failThrice(pane);
+    const held = (): unknown => {
+      const value = pane.current() as unknown as Record<string, unknown>;
+      return value.terminal ?? value.messages;
+    };
+    const before = held();
+    const old = pane.ask();
+    pane.ask(); // Still out: it overtakes the one above.
+
+    await pane.answer(old, 200, good);
+
+    expect(held()).toBe(before);
+    expect(pane.failing()).toBe(true);
+  });
+});
+
+describe('H13: console.error の回数', () => {
+  it.each(HOOKS)('H13 $name: console.error の回数は今のまま', async ({ mount }) => {
+    const pane = mount();
+    const logged = () => vi.mocked(console.error).mock.calls.length;
+
+    await failThrice(pane); // Replies that are not 200.
+    expect(pane.failing()).toBe(true);
+    expect(logged()).toBe(0);
+
+    await reject(pane.ask());
+    expect(logged()).toBe(1);
+
+    const old = pane.ask();
+    pane.ask();
+    await reject(old); // Overtaken.
+    expect(logged()).toBe(1);
+
+    await pane.poll(200, undefined); // Not JSON.
+    expect(logged()).toBe(2);
+
+    await flush(15_000); // Turns that find no reply.
+    expect(logged()).toBe(2);
+  });
+});
+
+describe('H14・H15: hook の今の値', () => {
+  it('H14 会話: 最初の問い合わせの通信の失敗で isLoading が下りる（今のまま）', async () => {
+    const pane = mountHistory();
+
+    await reject(0);
+
+    expect(pane.current().isLoading).toBe(false);
+  });
+
+  it('H15 端末: #5036 の印は、続けて失敗しても今のまま', async () => {
+    const pane = mountTerminal();
+    await pane.poll(503, UNREADABLE);
+    const held = (pane.current() as unknown as { screenUnreadable: unknown }).screenUnreadable;
+    expect(held).toStrictEqual({ lastReadAt: null });
+
+    await failThrice(pane);
+
+    expect(pane.failing()).toBe(true);
+    expect((pane.current() as unknown as { screenUnreadable: unknown }).screenUnreadable).toBe(held);
+  });
+});

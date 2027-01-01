@@ -39,8 +39,12 @@ vi.mock('@/hooks/useSlashCommands', () => ({
     error: null, filter: '', setFilter: vi.fn(), refresh: vi.fn(),
   }),
 }));
+const composer = vi.hoisted(() => ({ props: {} as Record<string, unknown> }));
 vi.mock('@/components/worktree/MessageInput', () => ({
-  MessageInput: () => <div data-testid="message-input" />,
+  MessageInput: (props: Record<string, unknown>) => {
+    composer.props = props;
+    return <div data-testid="message-input" />;
+  },
 }));
 vi.mock('@/components/worktree/AutoYesToggle', () => ({ AutoYesToggle: () => null }));
 vi.mock('@/components/roles/SplitRoleStatus', () => ({ SplitRoleStatus: () => null }));
@@ -48,6 +52,13 @@ vi.mock('@/components/roles/SplitRoleStatus', () => ({ SplitRoleStatus: () => nu
 import { TerminalSplitPaneContent } from '@/components/worktree/TerminalSplitPaneContent';
 import { MobileTerminalTab } from '@/components/worktree/MobileTerminalTab';
 import { SessionTile } from '@/components/sessions/SessionTile';
+import { HistoryPane } from '@/components/worktree/HistoryPane';
+import { ChatTranscript } from '@/components/worktree/ChatTranscript';
+import {
+  WorktreeChatSendProvider,
+  useChatOptimisticSend,
+  type ChatOptimisticSendFn,
+} from '@/contexts/WorktreeChatSendContext';
 import {
   getMobileSurfaceModeStorageKey,
   getSplitSurfaceModeStorageKey,
@@ -143,8 +154,8 @@ const row: ChatMessage = {
   cliToolId: 'claude',
 };
 
-function showPane(terminal: TerminalCase, extra: Record<string, unknown> = {}): void {
-  const value = {
+function paneValue(terminal: TerminalCase, extra: Record<string, unknown> = {}) {
+  return {
     terminal: {
       output: terminal.output,
       realtimeSnippet: terminal.output,
@@ -171,17 +182,52 @@ function showPane(terminal: TerminalCase, extra: Record<string, unknown> = {}): 
     clearPrompt: vi.fn(),
     refresh: vi.fn(() => Promise.resolve()),
   };
-  paneMock.mockReturnValue(value);
 }
 
-function showHistory(history: HistoryCase): void {
-  const value = {
+function showPane(terminal: TerminalCase, extra: Record<string, unknown> = {}): void {
+  paneMock.mockReturnValue(paneValue(terminal, extra));
+}
+
+function historyValue(history: HistoryCase) {
+  return {
     messages: history.rows ? [row] : [],
     isLoading: history.isLoading,
     readFailing: history.failing,
     refresh: vi.fn(() => Promise.resolve()),
   };
-  historyMock.mockReturnValue(value);
+}
+
+function showHistory(history: HistoryCase): void {
+  historyMock.mockReturnValue(historyValue(history));
+}
+
+/**
+ * A hook's return value that a case can change under a mounted screen, as the
+ * real hook does: by state, so that the `memo`ised parts around it are drawn
+ * again only for what changed. What is not named in the change stays the same
+ * object.
+ */
+function live<T extends object>(
+  mock: typeof paneMock,
+  first: T,
+): (change: Partial<T>) => void {
+  const listeners = new Set<() => void>();
+  let value = first;
+  mock.mockImplementation(() => {
+    const [, setVersion] = React.useState(0);
+    React.useEffect(() => {
+      const listener = () => setVersion((version) => version + 1);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }, []);
+    return value;
+  });
+  return (change) => {
+    value = { ...value, ...change };
+    act(() => listeners.forEach((listener) => listener()));
+  };
 }
 
 // ---------------------------------------------------------------- the screens
@@ -190,9 +236,10 @@ type Face = 'terminal' | 'chat';
 const FACES: Face[] = ['terminal', 'chat'];
 const COLUMNS = ['開', '閉'] as const;
 
-function split() {
+function split(extra: { onRequestSessionEnd?: () => void } = {}) {
   return (
     <TerminalSplitPaneContent
+      {...extra}
       worktreeId={WORKTREE_ID}
       splitIndex={0}
       cliToolId="claude"
@@ -592,5 +639,518 @@ describe('T9: Sessions のタイルは印が在っても今の表示のまま', 
 
     expectLine(null);
     expect(screen.queryAllByTestId('chat-transcript-loading')).toHaveLength(1);
+  });
+});
+
+// ============================================================================
+// C1-C14: one case for each sentence the tables above do not hold
+// ============================================================================
+
+const [, OPENING, HELD_SCREEN, UNREAD] = TERMINALS;
+const [, SKELETON, EMPTY, HELD_ROWS] = HISTORIES;
+const READ_HISTORY = HISTORIES[0];
+const NOT_FAILING = { failing: false } as const;
+const UNREAD_MARK = { screenUnreadable: { lastReadAt: null } };
+
+/** The four screens an opened pane has: PC and phone, terminal and chat surface. */
+const SCREENS = [
+  { name: 'PC の端末の面', face: 'terminal' as Face, pc: true, render: () => renderPc('terminal', '開') },
+  { name: 'PC の会話の面', face: 'chat' as Face, pc: true, render: () => renderPc('chat', '閉') },
+  { name: 'スマホの端末の面', face: 'terminal' as Face, pc: false, render: () => renderPhone('terminal') },
+  { name: 'スマホの会話の面', face: 'chat' as Face, pc: false, render: () => renderPhone('chat') },
+];
+
+/** Where the one line sits, as the two screens place it. */
+function expectPlace(pc: boolean, notice: HTMLElement): void {
+  if (pc) {
+    expect(screen.getByTestId('split-footer-0').firstElementChild).toBe(notice);
+    return;
+  }
+  expect(screen.getByTestId('mobile-terminal-region').nextElementSibling).toBe(notice.parentElement);
+}
+
+describe('C1・C2: 置き場と見た目は #5036 の行と同じ', () => {
+  it.each(SCREENS)('C1: $name / 行は #5036 の行と同じ所', ({ pc, render: renderAt }) => {
+    showHistory(HELD_ROWS);
+
+    showPane(HELD_SCREEN);
+    const failing = renderAt();
+    expectPlace(pc, screen.getByTestId(NOTICE));
+    failing.unmount();
+
+    showPane(UNREAD);
+    renderAt();
+    expectPlace(pc, screen.getByTestId(UNREADABLE_NOTICE));
+  });
+
+  it.each(SCREENS)('C2: $name / 見た目は #5036 の行と同じ', ({ pc, render: renderAt }) => {
+    showHistory(HELD_ROWS);
+    const look = (testId: string) => {
+      const notice = screen.getByTestId(testId);
+      return { line: notice.className, wrapper: pc ? '' : notice.parentElement!.className };
+    };
+
+    showPane(UNREAD);
+    const unreadable = renderAt();
+    const expected = look(UNREADABLE_NOTICE);
+    unreadable.unmount();
+
+    showPane(HELD_SCREEN);
+    renderAt();
+    expect(look(NOTICE)).toStrictEqual(expected);
+  });
+});
+
+describe('C3: 端末だけの印では、会話の骨組みと「まだ無い」は今のまま', () => {
+  const CASES = [
+    { name: '会話 = 読込中で失敗前', history: { ...SKELETON, ...NOT_FAILING }, skeleton: 1, empty: 0 },
+    { name: '会話 = 空で失敗前', history: { ...EMPTY, ...NOT_FAILING }, skeleton: 0, empty: 1 },
+  ];
+
+  describe.each(CASES)('C3: $name', ({ history, skeleton, empty }) => {
+    beforeEach(() => {
+      showPane(OPENING);
+      showHistory(history);
+    });
+
+    it('PC の端末の面', () => {
+      renderPc('terminal', '開');
+
+      expectLine('screen');
+      expect(seen()).toStrictEqual({ ...NOTHING, columnSkeleton: skeleton, columnEmpty: empty });
+    });
+
+    it('PC の会話の面', () => {
+      renderPc('chat', '開');
+
+      expectLine('screen');
+      expect(seen()).toStrictEqual({
+        ...NOTHING,
+        columnSkeleton: skeleton,
+        chatSkeleton: skeleton,
+        columnEmpty: empty,
+        chatEmpty: empty,
+      });
+    });
+
+    it('スマホの会話の面', () => {
+      renderPhone('chat');
+
+      expectLine('screen');
+      expect(seen()).toStrictEqual({ ...NOTHING, chatSkeleton: skeleton, chatEmpty: empty });
+    });
+  });
+});
+
+describe('C4: 描いた後で印が出た・消えた・替わった時', () => {
+  const notYet = () => ({
+    pane: live(paneMock, paneValue({ ...OPENING, ...NOT_FAILING })),
+    history: live(historyMock, historyValue({ ...SKELETON, ...NOT_FAILING })),
+  });
+
+  it.each(['terminal', 'chat'] as Face[])('C4: PC / 面 %s', (face) => {
+    const change = notYet();
+    renderPc(face, '開');
+    const terminalLoading = face === 'terminal' ? 1 : 0;
+    const chatSkeleton = face === 'chat' ? 1 : 0;
+    const before = { ...NOTHING, attaching: 1, loading: terminalLoading, columnSkeleton: 1, chatSkeleton };
+    const now = (line: RowKind, over: Partial<Seen> = {}) => {
+      expectLine(line);
+      expect(seen()).toStrictEqual({ ...before, ...over });
+    };
+    now(null);
+
+    change.pane({ readFailing: true });
+    now('screen', { attaching: 0, loading: 0 });
+
+    change.history({ readFailing: true });
+    now('both', { attaching: 0, loading: 0, columnSkeleton: 0, chatSkeleton: 0 });
+
+    change.pane({ readFailing: false });
+    now('history', { columnSkeleton: 0, chatSkeleton: 0 });
+
+    change.history({ readFailing: false });
+    now(null);
+
+    change.pane(UNREAD_MARK);
+    now('unreadable');
+
+    change.pane({ screenUnreadable: null });
+    now(null);
+  });
+
+  it('C4: スマホの端末の面', () => {
+    const change = notYet();
+    renderPhone('terminal');
+    const now = (line: RowKind) => {
+      expectLine(line);
+      expect(seen()).toStrictEqual(NOTHING);
+    };
+    now(null);
+
+    change.pane({ readFailing: true });
+    now('screen');
+
+    change.pane({ readFailing: false });
+    now(null);
+
+    change.pane(UNREAD_MARK);
+    now('unreadable');
+
+    change.pane({ screenUnreadable: null });
+    now(null);
+  });
+
+  it('C4: スマホの会話の面', () => {
+    const change = notYet();
+    renderPhone('chat');
+    const now = (line: RowKind, chatSkeleton: number) => {
+      expectLine(line);
+      expect(seen()).toStrictEqual({ ...NOTHING, chatSkeleton });
+    };
+    now(null, 1);
+
+    change.history({ readFailing: true });
+    now('history', 0);
+
+    change.pane({ readFailing: true });
+    now('both', 0);
+
+    change.history({ readFailing: false });
+    now('screen', 1);
+
+    change.pane({ readFailing: false });
+    now(null, 1);
+
+    change.pane(UNREAD_MARK);
+    now('unreadable', 1);
+
+    change.pane({ screenUnreadable: null });
+    now(null, 1);
+  });
+});
+
+describe('C5: 読込中の間は、末尾へ合わせない（今のまま）', () => {
+  it('C5: 会話の印が出て行が描かれても、合わせるのは読込が終わってから', () => {
+    const scrollTo = vi.spyOn(Element.prototype, 'scrollTo');
+    const transcript = (isLoading: boolean) => (
+      <ChatTranscript
+        messages={[row]}
+        worktreeId={WORKTREE_ID}
+        cliToolId="claude"
+        isLoading={isLoading}
+        historyReadFailing
+        onFilePathClick={() => {}}
+      />
+    );
+
+    // A move to a row says how to scroll; the virtualizer's own move on mount
+    // does not.
+    const movesToARow = () =>
+      scrollTo.mock.calls.filter(
+        ([options]) => (options as unknown as ScrollToOptions).behavior !== undefined,
+      );
+
+    const view = render(transcript(true));
+    expect(screen.queryAllByText(ROW_TEXT)).toHaveLength(1);
+    expect(movesToARow()).toHaveLength(0);
+
+    view.rerender(transcript(false));
+    expect(movesToARow().length).toBeGreaterThan(0);
+  });
+});
+
+describe('C6: 読込中のまま行を持っていれば、今のまま出す', () => {
+  it.each([
+    ['PC の履歴の列', () => renderPc('terminal', '開')],
+    ['PC の会話の面', () => renderPc('chat', '閉')],
+    ['スマホの会話の面', () => renderPhone('chat')],
+  ] as const)('C6: %s', (_name, renderAt) => {
+    showPane(HELD_SCREEN);
+    showHistory({ ...SKELETON, rows: true });
+
+    renderAt();
+
+    expect(screen.queryAllByText(ROW_TEXT).length).toBeGreaterThan(0);
+    expect(seen()).toStrictEqual(NOTHING);
+  });
+});
+
+describe('C7: 送ったばかりの 1 行は、今のまま出す', () => {
+  const SENT = 'just sent 5023';
+  const TARGET = { cliToolId: 'claude' as const };
+
+  /** The reply never comes: the row stays the one that was just sent. */
+  beforeEach(() => {
+    global.fetch = vi.fn(() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+    showPane(HELD_SCREEN);
+    showHistory(SKELETON);
+  });
+
+  function send(through: ChatOptimisticSendFn): void {
+    act(() => {
+      through(SENT, TARGET);
+    });
+  }
+
+  it.each([
+    ['PC の履歴の列', () => renderPc('terminal', '開')],
+    ['PC の会話の面', () => renderPc('chat', '閉')],
+  ] as const)('C7: %s', (_name, renderAt) => {
+    renderAt();
+    expect(screen.queryAllByText(SENT)).toHaveLength(0);
+
+    send(composer.props.onOptimisticSend as ChatOptimisticSendFn);
+
+    expect(screen.queryAllByText(SENT).length).toBeGreaterThan(0);
+    expectLine('both');
+  });
+
+  it('C7: スマホの会話の面', () => {
+    let docked: ChatOptimisticSendFn | undefined;
+    function Composer() {
+      docked = useChatOptimisticSend(TARGET);
+      return null;
+    }
+    locale.current = 'en';
+    window.localStorage.setItem(getMobileSurfaceModeStorageKey(WORKTREE_ID), 'chat');
+    render(
+      <WorktreeChatSendProvider onInsertToComposer={() => {}}>
+        <Composer />
+        {phone()}
+      </WorktreeChatSendProvider>,
+    );
+    expect(screen.queryAllByText(SENT)).toHaveLength(0);
+
+    send(docked!);
+
+    expect(screen.queryAllByText(SENT).length).toBeGreaterThan(0);
+  });
+});
+
+describe('C8: 行を持っていて見える物が無い時は、今のまま「まだ無い」', () => {
+  it('C8: 履歴の列（自分の行だけを出す時の、相手の 1 行）', () => {
+    render(
+      <HistoryPane
+        messages={[{ ...row, role: 'assistant' }]}
+        worktreeId={WORKTREE_ID}
+        cliToolId="claude"
+        onFilePathClick={() => {}}
+        historyUserOnly
+        historyReadFailing
+      />,
+    );
+
+    expect(screen.queryAllByText(ROW_TEXT)).toHaveLength(0);
+    expect(screen.queryAllByText(word('noHistory'))).toHaveLength(1);
+  });
+
+  it('C8: 会話の面（片付けた 1 行だけ）', () => {
+    render(
+      <ChatTranscript
+        messages={[{ ...row, archived: true }]}
+        worktreeId={WORKTREE_ID}
+        cliToolId="claude"
+        onFilePathClick={() => {}}
+        historyReadFailing
+      />,
+    );
+
+    expect(screen.queryAllByText(ROW_TEXT)).toHaveLength(0);
+    expect(screen.queryAllByTestId('chat-transcript-empty')).toHaveLength(1);
+  });
+});
+
+describe('C9: 前に読めた画面は、印が出ても今のまま', () => {
+  it.each([
+    ['PC の端末の面', () => renderPc('terminal', '開')],
+    ['スマホの端末の面', () => renderPhone('terminal')],
+  ] as const)('C9: %s', (_name, renderAt) => {
+    const change = live(paneMock, paneValue({ ...HELD_SCREEN, ...NOT_FAILING }));
+    showHistory(READ_HISTORY);
+    const view = renderAt();
+    const output = () => view.container.querySelector('[role="log"]')?.textContent ?? '';
+    expect(output()).toContain('a screen');
+
+    change({ readFailing: true });
+
+    expectLine('screen');
+    expect(output()).toContain('a screen');
+  });
+});
+
+const QUESTION = { type: 'yes_no', question: 'Go 5023?', options: ['yes', 'no'], status: 'pending' };
+const ASKING = { visible: true, data: QUESTION, messageId: null, answering: false };
+
+describe('C10: 印が出ても、質問・ボタン・入力は変わらない', () => {
+  const STATES: Array<{ name: string; change: Record<string, unknown> }> = [
+    { name: '質問', change: { prompt: ASKING } },
+    { name: '読めない質問', change: { prompt: { ...ASKING, data: null } } },
+    { name: '選択一覧', change: { extra: { isSelectionListActive: true } } },
+    { name: '読めない画面', change: { extra: { isUnclassifiedActive: true, sessionStatus: 'running' } } },
+  ];
+
+  /** What there is to read, press and type into. */
+  function controls() {
+    return {
+      buttons: screen
+        .queryAllByRole('button')
+        .map((button) => [
+          button.getAttribute('aria-label') ?? button.textContent,
+          (button as HTMLButtonElement).disabled,
+          button.getAttribute('aria-disabled'),
+        ]),
+      question: screen.queryAllByText(QUESTION.question).length,
+      composer: screen.queryAllByTestId('message-input').length,
+    };
+  }
+
+  describe.each(STATES)('C10: $name', ({ change }) => {
+    it.each(SCREENS)('C10: $name', ({ render: renderAt }) => {
+      const base = paneValue(HELD_SCREEN, change.extra as Record<string, unknown> | undefined);
+      const first = {
+        ...base,
+        readFailing: false,
+        ...(change.prompt ? { prompt: change.prompt as typeof base.prompt } : {}),
+      };
+      const pane = live(paneMock, first);
+      const history = live(historyMock, historyValue({ ...HELD_ROWS, ...NOT_FAILING }));
+      renderAt();
+      const before = controls();
+
+      pane({ readFailing: true });
+      history({ readFailing: true });
+
+      expect(screen.queryAllByTestId(NOTICE)).toHaveLength(1);
+      expect(controls()).toStrictEqual(before);
+    });
+  });
+});
+
+describe('C11・C12・C13: 送る・答える・止めるは、印を読まない', () => {
+  it.each(FACES)('C11: PC / 面 %s / 入力欄へ渡す物は同じ', (face) => {
+    const pane = live(paneMock, paneValue({ ...HELD_SCREEN, ...NOT_FAILING }));
+    const history = live(historyMock, historyValue({ ...HELD_ROWS, ...NOT_FAILING }));
+    renderPc(face, '開');
+    const mark = (readFailing: boolean) => {
+      pane({ readFailing });
+      history({ readFailing });
+      expect(screen.queryAllByTestId(NOTICE)).toHaveLength(readFailing ? 1 : 0);
+    };
+    /** Values, and for an element what it was given: a function is only named. */
+    const plain = (value: unknown): unknown => {
+      if (typeof value === 'function') return 'function';
+      if (React.isValidElement(value)) return plain(value.props);
+      if (Array.isArray(value)) return value.map(plain);
+      if (value === null || typeof value !== 'object') return value;
+      return Object.fromEntries(Object.entries(value).map(([name, v]) => [name, plain(v)]));
+    };
+    // Once up and down first: the footer is drawn before the surface mode is
+    // read back, and is not drawn again for that alone.
+    mark(true);
+    mark(false);
+    const before = plain(composer.props);
+
+    mark(true);
+
+    expect(plain(composer.props)).toStrictEqual(before);
+  });
+
+  it.each(FACES)('C12: PC / 面 %s / 印が出ていても答えは送られる', async (face) => {
+    const base = paneValue(HELD_SCREEN);
+    paneMock.mockReturnValue({ ...base, prompt: ASKING });
+    showHistory(HELD_ROWS);
+    renderPc(face, '開');
+    expect(screen.queryAllByTestId(NOTICE)).toHaveLength(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: /^(はい|Yes)/ })[0]);
+    });
+
+    const posted = vi.mocked(global.fetch).mock.calls.map(([url]) => String(url));
+    expect(posted.filter((url) => url.endsWith('/prompt-response'))).toHaveLength(1);
+  });
+
+  it.each(FACES)('C13: PC / 面 %s / 印が出ていても終了は押せる', (face) => {
+    const onRequestSessionEnd = vi.fn();
+    showPane(HELD_SCREEN);
+    showHistory(HELD_ROWS);
+    locale.current = face === 'terminal' ? 'ja' : 'en';
+    window.localStorage.setItem(getSplitSurfaceModeStorageKey(WORKTREE_ID, 0), face);
+    render(split({ onRequestSessionEnd }));
+    expect(screen.queryAllByTestId(NOTICE)).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId('terminal-end-session-button-0'));
+
+    expect(onRequestSessionEnd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('C14: 行が出る・消える・別の文や #5036 の行に替わる時も、末尾を追っていれば末尾へ合わせる', () => {
+  type Step = {
+    name: string;
+    line: RowKind;
+    pane?: Record<string, unknown>;
+    history?: Record<string, unknown>;
+  };
+  const UNREAD_ON: Step = { name: '#5036 の行に替わる', line: 'unreadable', pane: UNREAD_MARK };
+  const back = (line: RowKind): Step => ({
+    name: '試し直しの行に戻る',
+    line,
+    pane: { screenUnreadable: null },
+  });
+  const SEQUENCES: Record<string, Step[]> = {
+    'PC の端末の面': [
+      { name: '出る', line: 'screen', pane: { readFailing: true } },
+      { name: '別の文に替わる', line: 'both', history: { readFailing: true } },
+      UNREAD_ON,
+      back('both'),
+      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+    ],
+    'PC の会話の面': [
+      { name: '出る', line: 'history', history: { readFailing: true } },
+      { name: '別の文に替わる', line: 'both', pane: { readFailing: true } },
+      UNREAD_ON,
+      back('both'),
+      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+    ],
+    'スマホの端末の面': [
+      { name: '出る', line: 'screen', pane: { readFailing: true } },
+      UNREAD_ON,
+      back('screen'),
+      { name: '消える', line: null, pane: { readFailing: false } },
+    ],
+    'スマホの会話の面': [
+      { name: '出る', line: 'history', history: { readFailing: true } },
+      { name: '別の文に替わる', line: 'both', pane: { readFailing: true } },
+      UNREAD_ON,
+      back('both'),
+      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+    ],
+  };
+
+  it.each(SCREENS)('C14: $name', ({ name, face, render: renderAt }) => {
+    const pane = live(paneMock, paneValue({ ...HELD_SCREEN, ...NOT_FAILING }));
+    const history = live(historyMock, historyValue({ ...HELD_ROWS, ...NOT_FAILING }));
+    const view = renderAt();
+    // jsdom has no layout: 900 tall, 300 of it on screen. The chat transcript is
+    // followed when it is at its end, the terminal when it says it follows.
+    const box =
+      face === 'chat'
+        ? screen.getByTestId('chat-transcript-scroll-container')
+        : view.container.querySelector<HTMLElement>('[role="log"]')!;
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 900 });
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 300 });
+
+    for (const step of SEQUENCES[name]) {
+      box.scrollTop = face === 'chat' ? 600 : 0;
+      if (step.pane) pane(step.pane);
+      if (step.history) history(step.history);
+      expectLine(step.line);
+      expect({ step: step.name, scrollTop: box.scrollTop }).toStrictEqual({
+        step: step.name,
+        scrollTop: 900,
+      });
+    }
   });
 });
