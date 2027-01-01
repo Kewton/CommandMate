@@ -356,15 +356,18 @@ describe('#5076 A2: tests/ の中の import をたどる', () => {
       runner,
       [
         `import { findTestsNamingViaHelpers } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};`,
-        `const found = findTestsNamingViaHelpers({ root: ${JSON.stringify(repo)}, paths: [${JSON.stringify(TARGET)}, 'scripts/nowhere.sh'] });`,
-        'process.stdout.write(JSON.stringify(found));',
+        `const ask = (path) => findTestsNamingViaHelpers({ root: ${JSON.stringify(repo)}, paths: [path] });`,
+        // No file names the first: the walk has to go round every cycle to its end, not stop at a hit.
+        `process.stdout.write(JSON.stringify([ask('scripts/nowhere.sh'), ask(${JSON.stringify(TARGET)})]));`,
         '',
       ].join('\n')
     );
     const run = spawnSync(process.execPath, [runner], { encoding: 'utf8', timeout: 30_000 });
     expect(run.error, run.stderr).toBeUndefined();
     expect(run.status, run.stderr).toBe(0);
-    expect(JSON.parse(run.stdout)).toContain(REACHES.cycle);
+    const [nowhere, target] = JSON.parse(run.stdout) as string[][];
+    expect(nowhere).toEqual([]);
+    expect(target).toContain(REACHES.cycle);
   });
 
   it('先に赤: 実物の木の 3 つ（#4923 の漏れ）が、補助越しに入る。3 つとも自分の字には道が無い', () => {
