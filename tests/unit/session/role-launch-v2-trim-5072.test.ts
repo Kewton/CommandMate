@@ -131,7 +131,7 @@ function records(cliTool: CLIToolType) {
   return getLatestRoleLaunchRecords(db, WT, cliTool);
 }
 
-function useRole(cliTool: CLIToolType, name: string, body: string): string {
+function assignRole(cliTool: CLIToolType, name: string, body: string): string {
   const roleId = createAgentRole(db, { name, body }).id;
   setSystemRoleDefault(db, cliTool, roleId);
   return roleId;
@@ -154,7 +154,7 @@ async function launch(cliTool: CLIToolType, answer: (file: string) => unknown): 
 
 /** A launch of a V2 role with this body; the file is checked to carry it to the last byte. */
 async function launchV2(body: string, answer: (file: string) => unknown): Promise<void> {
-  useRole('opencode-v2', 'Marketer', body);
+  assignRole('opencode-v2', 'Marketer', body);
   await launch('opencode-v2', answer);
   expect(artifactText('opencode-v2').endsWith(body)).toBe(true);
 }
@@ -233,7 +233,7 @@ describe('OpenCode V2: what is not the same stays unknown', () => {
   });
 
   it('T10: the text of another role', async () => {
-    useRole('opencode-v2', 'Other', 'Another role entirely.\n');
+    assignRole('opencode-v2', 'Other', 'Another role entirely.\n');
     await launch('opencode-v2', () => null);
     const other = artifactText('opencode-v2');
 
@@ -281,20 +281,20 @@ describe('what follows from `launched`', () => {
     await launchV2(`${BODY}\n`, trimmed);
     expect(await pending()).toBe('no');
 
-    useRole('opencode-v2', 'Other', 'Another role entirely.\n');
+    assignRole('opencode-v2', 'Other', 'Another role entirely.\n');
     expect(await pending()).toBe('yes');
   });
 });
 
 describe('OpenCode V1 is as it was: the path, not the text', () => {
   it('T14: its server listing the generated path confirms', async () => {
-    useRole('opencode', 'Marketer', `${BODY}\n`);
+    assignRole('opencode', 'Marketer', `${BODY}\n`);
     await launch('opencode', () => ({ instructions: [records('opencode').requested?.artifactPath] }));
     expect(records('opencode').launched).not.toBeNull();
   });
 
   it('T14: its server not listing the generated path does not, whatever the text', async () => {
-    useRole('opencode', 'Marketer', `${BODY}\n`);
+    assignRole('opencode', 'Marketer', `${BODY}\n`);
     await launch('opencode', (file) => ({ instructions: ['/other/instructions.md', file.trim()] }));
     expect(records('opencode').launched).toBeNull();
   });
