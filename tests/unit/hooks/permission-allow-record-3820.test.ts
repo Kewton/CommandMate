@@ -26,6 +26,8 @@ vi.mock('@/lib/logger', async (importOriginal) => {
   };
 });
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => ({}) }));
+// Issue #3823: what is held here is the row an allow writes, on gemini too, which gets no allow otherwise.
+vi.mock('@/config/auto-yes-support', () => ({ isAutoYesUnsupported: () => false }));
 vi.mock('@/lib/polling/auto-yes-policy', () => ({
   getSessionAutoYesPolicy: () => null,
   clearAutoYesPolicyCache: () => {},

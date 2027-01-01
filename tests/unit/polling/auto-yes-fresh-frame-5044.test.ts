@@ -166,7 +166,7 @@ import { clearManualAnswers, getManualAnswerSeq, noteManualAnswerStarted } from 
 import { clearAutoYesPolicyCache } from '@/lib/polling/auto-yes-policy';
 import { autoYesPollerStates, type AutoYesTickGeneration } from '@/lib/polling/auto-yes-poller-generation';
 import { suppressIfNotOursToAnswer, type JudgedPrompt } from '@/lib/polling/auto-yes-prompt-suppression';
-import { clearPolicySuppressions } from '@/lib/polling/auto-yes-suppression-state';
+import { clearPolicySuppressions, getLastPolicySuppression } from '@/lib/polling/auto-yes-suppression-state';
 import { detectPromptOnCleanFrame } from '@/lib/polling/response-checker';
 import { isMultiSelectPrompt } from '@/lib/prompt-answer-semantic';
 import { sendPromptAnswer, type SendPromptAnswerParams } from '@/lib/prompt-answer-sender';
@@ -178,7 +178,7 @@ import {
 import { sliceOutput } from '@/lib/tmux/tmux-capture-cache';
 import type { PromptData } from '@/types/models';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { AXES, EXCLUDE, expectedFor, expectedReads, KEYS, PATHS, READ_AXES, READ_EXCLUDE } from './auto-yes-fresh-frame-5044.oracle';
+import { AXES, EXCLUDE, expectedFor, expectedReads, KEYS, PATHS, READ_AXES, READ_EXCLUDE, UNSUPPORTED_PATHS } from './auto-yes-fresh-frame-5044.oracle';
 import type { Change, Observed, Path, Reads, Wait } from './auto-yes-fresh-frame-5044.oracle';
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -211,7 +211,8 @@ const both = (...edits: Array<(screen: string) => string>) => (screen: string): 
 /** No question on the pane: a finished turn over an empty composer. */
 const NO_QUESTION = 'Everything is done.\n\n❯ \n';
 
-const VIBE_SCREEN = [
+/** A numbered list no tool's rules know. */
+const BARE_LIST_SCREEN = [
   'Plan for this turn:',
   '  remove what the last build left',
   '  build again',
@@ -230,6 +231,17 @@ const VIBE_SCREEN = [
   '  3. Always allow',
   '',
 ].join('\n');
+
+const BARE_LIST_EDITS: Partial<Record<Change, (screen: string) => string>> = {
+  cursor: both(swap('❯ 1. Yes', '  1. Yes'), swap('  2. No', '❯ 2. No')),
+  question: swap('Allow this command?', 'Allow this command again?'),
+  'option-label': swap('3. Always allow', '3. Allow for an hour'),
+  'option-number': swap('3. Always allow', '4. Always allow'),
+  target: swap('  build again', '  delete it all'),
+  indent: swap('  build again', '    build again'),
+  spaces: swap('  build again', '  build  again'),
+  mark: swap('  build again', '  > build again'),
+};
 
 const YES_NO_SCREEN = ['$ rm -rf build', '  --force', '', 'Do you want to proceed? (y/n)', ''].join('\n');
 const YES_NO_EDITS: Partial<Record<Change, (screen: string) => string>> = {
@@ -338,20 +350,8 @@ const SPECS: Record<Path, PathSpec> = {
       mark: swap('  Failed to sign in.', '  > Failed to sign in.'),
     },
   },
-  'text-vibe': {
-    tool: 'vibe-local',
-    screen: VIBE_SCREEN,
-    edits: {
-      cursor: both(swap('❯ 1. Yes', '  1. Yes'), swap('  2. No', '❯ 2. No')),
-      question: swap('Allow this command?', 'Allow this command again?'),
-      'option-label': swap('3. Always allow', '3. Allow for an hour'),
-      'option-number': swap('3. Always allow', '4. Always allow'),
-      target: swap('  build again', '  delete it all'),
-      indent: swap('  build again', '    build again'),
-      spaces: swap('  build again', '  build  again'),
-      mark: swap('  build again', '  > build again'),
-    },
-  },
+  'text-command-code': { tool: 'command-code', screen: BARE_LIST_SCREEN, edits: BARE_LIST_EDITS },
+  'text-vibe': { tool: 'vibe-local', screen: BARE_LIST_SCREEN, edits: BARE_LIST_EDITS },
   'yes-gemini': { tool: 'gemini', screen: YES_NO_SCREEN, edits: YES_NO_EDITS },
   'yes-vibe': { tool: 'vibe-local', screen: YES_NO_SCREEN, edits: YES_NO_EDITS },
   'yes-command-code': { tool: 'command-code', screen: YES_NO_SCREEN, edits: YES_NO_EDITS },
@@ -536,6 +536,16 @@ function promptOn(tool: CLIToolType, screen: string): PromptData {
   return promptData;
 }
 
+/** The prompt of a path's screen: one a tick would answer, or on an unsupported tool one it only reads. */
+function promptFor(rowPath: Path, screen = SPECS[rowPath].screen): PromptData {
+  const { tool } = SPECS[rowPath];
+  if (!UNSUPPORTED_PATHS.includes(rowPath)) return promptOn(tool, screen);
+  expect(promptOf(tool, screen)).toBeNull();
+  const promptData = readAsTick(tool, screen);
+  if (promptData === null) throw new Error(`${tool} reads no question on this screen`);
+  return promptData;
+}
+
 /** The prompt on a screen, whoever is to answer it. */
 function readPrompt(tool: CLIToolType, screen: string): PromptData {
   const { promptData } = assessPromptAnswerability(tool, screen).promptCheck;
@@ -647,10 +657,11 @@ async function runRow(rowPath: Path, change: Change): Promise<Observed> {
 describe('[#5044] the screens of the tables', () => {
   for (const rowPath of PATHS) {
     const spec = SPECS[rowPath];
-    it(`${rowPath}: every edited screen is another screen, and still a question this tool answers`, () => {
+    const taken = UNSUPPORTED_PATHS.includes(rowPath) ? 'reads' : 'answers';
+    it(`${rowPath}: every edited screen is another screen, and still a question this tool ${taken}`, () => {
       // copilot's trust question is a person's once the cursor is off `Yes`; it is still read.
       const read = (screen: string, change?: string): PromptData =>
-        rowPath === 'multi' || change === 'cursor' ? readPrompt(spec.tool, screen) : promptOn(spec.tool, screen);
+        rowPath === 'multi' || change === 'cursor' ? readPrompt(spec.tool, screen) : promptFor(rowPath, screen);
       const base = read(spec.screen);
       expect(base.approvalTarget).toBeDefined();
       for (const [change, edit] of Object.entries(spec.edits)) {
@@ -732,13 +743,16 @@ defineTableTest<Reads>({
   },
 });
 
-/** Paths a tick answers. */
+/** Paths a tick is run on. */
 const TICK_PATHS = PATHS.filter((p) => p !== 'multi');
 /** Paths whose answer waits for another writer. */
 const LOCKED_TICK_PATHS = TICK_PATHS.filter((p) => p !== 'digit');
+/** Of either, those Auto-Yes answers; a person answers the others. */
+const ANSWERED_TICK_PATHS = TICK_PATHS.filter((p) => !UNSUPPORTED_PATHS.includes(p));
+const ANSWERED_LOCKED_TICK_PATHS = LOCKED_TICK_PATHS.filter((p) => !UNSUPPORTED_PATHS.includes(p));
 
 describe('[#5044] behind another writer', () => {
-  it.each(LOCKED_TICK_PATHS)('%s: the question gone by the end of the wait gets no key', async (rowPath) => {
+  it.each(ANSWERED_LOCKED_TICK_PATHS)('%s: the question gone by the end of the wait gets no key', async (rowPath) => {
     const spec = SPECS[rowPath];
     resetPane(spec.screen);
     const state = enable(spec.tool);
@@ -757,7 +771,7 @@ describe('[#5044] a screen that was read, and one that could not be', () => {
   const notDelivered = (): unknown[] =>
     mockLogger.info.mock.calls.filter(([name]) => name === NOT_DELIVERED).map(([, fields]) => fields);
 
-  it.each(TICK_PATHS)('%s: the reader failing on it is an error, not a screen that could not be read', async (rowPath) => {
+  it.each(ANSWERED_TICK_PATHS)('%s: the reader failing on it is an error, not a screen that could not be read', async (rowPath) => {
     const { tool, screen } = SPECS[rowPath];
     resetPane(screen);
     const state = enable(tool);
@@ -973,8 +987,8 @@ describe('[#5044] what approval is asked for, on one side only', () => {
   });
 
   it.each(TICK_PATHS)('%s: decided without it, or read again without it — nothing typed', async (rowPath) => {
-    const { tool, screen } = SPECS[rowPath];
-    const decided = promptOn(tool, screen);
+    const { screen } = SPECS[rowPath];
+    const decided = promptFor(rowPath);
     resetPane(screen);
     const { approvalTarget: _dropped, ...without } = decided;
     expect(await sent(rechecking(direct(rowPath, without as PromptData)))).toMatchObject({ keys: [], skip: 'target-changed' });
@@ -1001,7 +1015,7 @@ describe('[#5044] what approval is asked for, its top cut off on the second read
   const whole = [...Array.from({ length: 12 }, (_, i) => `  step ${i}`), 'Do you want to proceed? (y/n)', ''].join('\n');
   const cut = `  rm -rf build\n${whole}`;
 
-  it.each(['yes-gemini', 'yes-vibe', 'yes-command-code', 'yes-agy'] as const)(
+  it.each(['yes-command-code', 'yes-agy'] as const)(
     '%s: one more row above — nothing typed, and the next tick answers',
     async (rowPath) => {
       const { tool } = SPECS[rowPath];
@@ -1020,6 +1034,18 @@ describe('[#5044] what approval is asked for, its top cut off on the second read
       expect(await tickOn(state, cut)).toMatchObject({ result: 'responded', keys: KEYS[rowPath] });
     },
   );
+
+  it.each(['yes-gemini', 'yes-vibe'] as const)('%s: left to a person, whole or cut off', async (rowPath) => {
+    const { tool } = SPECS[rowPath];
+    const state = enable(tool);
+    for (const screen of [whole, cut]) {
+      clearPolicySuppressions();
+      resetPane(screen);
+      expect(await tickOn(state, screen)).toMatchObject({ result: 'no_answer', keys: [], log: [], skip: '-' });
+      expect(getLastPolicySuppression(WT, tool, tool)?.reason).toBe('tool-not-supported');
+    }
+    expect(state.consecutiveErrors).toBe(0);
+  });
 });
 
 describe('[#5044] the same rows are read again as the tick read', () => {
@@ -1029,13 +1055,13 @@ describe('[#5044] the same rows are read again as the tick read', () => {
     const old = Array.from({ length: 200 }, (_, i) => `  an earlier row ${i}`);
     return [...old, ...rows, ...Array<string>(windowLines - rows.length).fill('')].join('\n') + '\n';
   };
-  const VIBE_QUESTION = ['Allow this command?', '❯ 1. Yes', '  2. No, tell it what to do', '  3. Always allow'].join('\n');
+  const LIST_QUESTION = ['Allow this command?', '❯ 1. Yes', '  2. No, tell it what to do', '  3. Always allow'].join('\n');
 
   it.each([
-    ['vibe-local', VIBE_QUESTION, 1000, ['1', 'Enter']],
-    ['vibe-local', VIBE_QUESTION, 5000, ['1', 'Enter']],
-    ['gemini', 'Do you want to proceed? (y/n)', 1000, ['y', 'Enter']],
-    ['gemini', 'Do you want to proceed? (y/n)', 5000, ['y', 'Enter']],
+    ['command-code', LIST_QUESTION, 1000, ['1', 'Enter']],
+    ['command-code', LIST_QUESTION, 5000, ['1', 'Enter']],
+    ['command-code', 'Do you want to proceed? (y/n)', 1000, ['y', 'Enter']],
+    ['command-code', 'Do you want to proceed? (y/n)', 5000, ['y', 'Enter']],
   ] as const)('%s %j in a window of %i rows', async (tool, question, windowLines, keys) => {
     const screen = underOldRows(question, windowLines);
     resetPane(screen);
@@ -1045,8 +1071,19 @@ describe('[#5044] the same rows are read again as the tick read', () => {
     expect(capturesOf(done.log).at(-1)).toBe(`capture:${windowLines}`);
   });
 
+  it.each([
+    ['vibe-local', LIST_QUESTION],
+    ['gemini', 'Do you want to proceed? (y/n)'],
+  ] as const)('%s %j: nothing typed, and nothing read again', async (tool, question) => {
+    for (const windowLines of [1000, 5000]) {
+      const screen = underOldRows(question, windowLines);
+      resetPane(screen);
+      expect(await tickOn(enable(tool), screen, windowLines)).toMatchObject({ result: 'no_answer', keys: [], log: [] });
+    }
+  });
+
   it('a caller that does not say its window is read again at 1000 rows', async () => {
-    const { tool, screen } = SPECS['yes-gemini'];
+    const { tool, screen } = SPECS['yes-command-code'];
     resetPane(screen);
     const state = enable(tool);
     const clean = stripBoxDrawing(stripAnsi(screen));
@@ -1063,7 +1100,7 @@ describe('[#5044] a tick that types nothing reads nothing', () => {
     expect(await tickOn(enable('claude'), NO_QUESTION)).toMatchObject({ result: 'no_prompt', ...nothing });
   });
 
-  it.each(TICK_PATHS)('%s: the question it just answered', async (rowPath) => {
+  it.each(ANSWERED_TICK_PATHS)('%s: the question it just answered', async (rowPath) => {
     const { tool, screen } = SPECS[rowPath];
     resetPane(screen);
     const state = enable(tool);
@@ -1091,8 +1128,8 @@ describe('[#5044] a tick that types nothing reads nothing', () => {
   });
 
   it.each([
-    ['opencode', VIBE_SCREEN],
-    ['opencode-v2', VIBE_SCREEN],
+    ['opencode', BARE_LIST_SCREEN],
+    ['opencode-v2', BARE_LIST_SCREEN],
     ['opencode-v2', fixture('opencode-v2-body-numbered-list-2991/uat-tc04-pane.txt')],
   ] as const)('%s: a numbered list, which Auto-Yes leaves to a person', async (tool, screen) => {
     resetPane(screen);
@@ -1112,16 +1149,16 @@ describe('[#5044] a tick that types nothing reads nothing', () => {
 describe("[#5044] a person's answer is typed as before", () => {
   /** `respond` and `/prompt-response` name no lines to read again. */
   const byHand = (rowPath: Path): SendPromptAnswerParams => {
-    const { tool, screen } = SPECS[rowPath];
+    const { tool } = SPECS[rowPath];
     return {
       sessionName: sessionOf(tool),
       answer: rowPath.startsWith('yes-') ? 'y' : '1',
       cliToolId: tool,
-      promptData: promptOn(tool, screen),
+      promptData: promptFor(rowPath),
     };
   };
   const guardReads = (rowPath: Path): number =>
-    ['digit', 'arrow-claude', 'text-codex', 'text-copilot'].includes(rowPath) ? 1 : 0;
+    ['digit', 'arrow-claude', 'text-codex', 'text-copilot', 'text-command-code'].includes(rowPath) ? 1 : 0;
 
   it.each(TICK_PATHS)('%s: the screen after the foreground read is not looked at', async (rowPath) => {
     const spec = SPECS[rowPath];
@@ -1293,8 +1330,8 @@ describe('[#5044] every recorded screen, unchanged between the two readings', ()
     expect(seen.own['command-code']).toBeGreaterThanOrEqual(29);
     expect(seen.own.codex).toBeGreaterThanOrEqual(17);
     expect(seen.own.antigravity).toBeGreaterThanOrEqual(9);
-    expect(seen.own.gemini).toBeGreaterThanOrEqual(6);
     expect(seen.own.copilot).toBeGreaterThanOrEqual(2);
+    expect(seen.own.gemini).toBeUndefined();
     expect(seen.own.opencode).toBeUndefined();
     expect(seen.own['opencode-v2']).toBeUndefined();
   }, 180_000);
@@ -1305,6 +1342,8 @@ describe('[#5044] every recorded screen, unchanged between the two readings', ()
     expect(seen.differ).toEqual([]);
     // Another tool's screen, read by copilot as its picker: refused today as well.
     expect([...new Set(seen.refused)]).toEqual(['copilot other PromptAnswerRejectedError']);
-    expect(Object.values(seen.own).reduce((sum, count) => sum + count, 0)).toBeGreaterThanOrEqual(108);
+    // Issue #3823: the floor was 108. gemini's own six screens are no longer answered; no other tool's count moves.
+    expect(seen.own.gemini).toBeUndefined();
+    expect(Object.values(seen.own).reduce((sum, count) => sum + count, 0)).toBeGreaterThanOrEqual(102);
   }, 180_000);
 });

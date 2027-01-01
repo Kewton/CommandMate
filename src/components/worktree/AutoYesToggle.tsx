@@ -10,6 +10,8 @@
  * Issue #225: Added duration propagation and HH:MM:SS countdown format
  * Issue #314: Added AutoYesToggleParams interface with stopPattern support
  * Issue #3863: the answer mode — chosen in the confirm dialog, shown beside the ON switch
+ * Issue #3823: a tool Auto-Yes does not support carries a "not supported" label,
+ *   ON or OFF, in place of every label that says what is answered
  * Issue #4436: a tool-policy refusal of the enabling (the handler rejects with
  *   ToolPolicyRefusalError) shows its reason and links; the switch stays OFF.
  * Issue #4456: that notice answers one enabling of one target. It belongs to the
@@ -40,6 +42,7 @@ import { ToolPolicyRefusalError, type ToolPolicyRefusalView } from '@/lib/tool-p
 import { AutoYesConfirmDialog } from './AutoYesConfirmDialog';
 import { formatTimeRemaining, AUTO_YES_COUNTDOWN_INTERVAL_MS } from '@/config/auto-yes-config';
 import type { AutoYesDuration } from '@/config/auto-yes-config';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { getCliToolDisplayNameSafe } from '@/lib/cli-tools/types';
 // Issue #756: AutoYesToggleParams moved to a non-TSX module (`@/types/auto-yes`)
 // so server-side type consumers compiled under tsconfig.server.json can import
@@ -62,7 +65,7 @@ export interface AutoYesToggleProps {
    * does not make one up. Kept so the callers that pass it compile unchanged.
    */
   lastAutoResponse?: string | null;
-  /** Currently active CLI tool name (e.g. 'claude', 'codex') */
+  /** Id of the active CLI tool (e.g. 'claude', 'codex') */
   cliToolName?: string;
   /** If true, render without outer container styles (for inline embedding) */
   inline?: boolean;
@@ -387,6 +390,8 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   // are the same as before (the composer's meta row must stay one line, #2598).
   const showRefusal = !displayEnabled && refusal !== null;
   const wrap = showRefusal ? ' flex-wrap' : '';
+  // Issue #3823: the tool's id when Auto-Yes does not support it.
+  const unsupported = isAutoYesUnsupported(cliToolName) ? cliToolName : undefined;
   return (
     <div className={inline ? `flex${wrap} items-center gap-2` : `flex${wrap} items-center gap-3 px-4 py-2 bg-surface-2 border-b border-border`}>
       {/* Toggle switch (Issue #1080: shared Radix ui/Switch) */}
@@ -412,8 +417,19 @@ export const AutoYesToggle = memo(function AutoYesToggle({
         </span>
       )}
 
+      {/* Issue #3823: nothing is answered on this tool, ON or OFF; said instead of the two labels below */}
+      {unsupported && (
+        <span
+          className="text-xs font-medium text-warning-foreground"
+          title={t(`unsupportedNotice.${unsupported}`)}
+          data-testid="auto-yes-unsupported"
+        >
+          {t('unsupported')}
+        </span>
+      )}
+
       {/* Issue #3863: how a question is answered while ON; unknown shows nothing */}
-      {displayEnabled && answerMode && (
+      {displayEnabled && answerMode && !unsupported && (
         <span
           className="text-xs font-medium text-muted-foreground"
           title={t(`answerModeBadgeTitle.${answerMode}`)}
@@ -425,7 +441,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
       )}
 
       {/* Issue #3723: armed, but the contract keeps Auto-Yes from answering */}
-      {displayEnabled && blockedByContract && (
+      {displayEnabled && blockedByContract && !unsupported && (
         <span
           className="text-xs font-medium text-warning-foreground"
           title={t('blockedByContractTitle')}
@@ -459,6 +475,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
         onConfirm={handleConfirm}
         onCancel={handleCancel}
         cliToolName={getCliToolDisplayNameSafe(cliToolName, '')}
+        unsupported={unsupported}
       />
     </div>
   );

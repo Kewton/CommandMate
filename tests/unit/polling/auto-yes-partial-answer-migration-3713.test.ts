@@ -180,10 +180,10 @@ const ONE_HOUR = 3_600_000 as const;
 const PROMPT_TYPED = 'Do you want to proceed? (y/n)';
 /** Another y/n prompt: a different screen. */
 const OTHER_PROMPT_TYPED = 'Overwrite the lockfile? (y/n)';
-/** gemini answers a numbered list by typing the digit, then Enter after a wait. */
-const GEMINI_LIST_A = 'Select an option:\n❯ 1. Yes\n  2. No';
-const GEMINI_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n❯ 2. No';
-const GEMINI_LIST_B = 'Select an option:\n❯ 1. Apply the patch\n  2. Skip it';
+/** Command Code answers a list its rules do not know by typing the digit, then Enter after a wait. */
+const BARE_LIST_A = 'Select an option:\n❯ 1. Yes\n  2. No';
+const BARE_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n❯ 2. No';
+const BARE_LIST_B = 'Select an option:\n❯ 1. Apply the patch\n  2. Skip it';
 /** claude's cursor list on its default: answered with one Enter (special keys only). */
 const CLAUDE_LIST = 'Select an option:\n❯ 1. Yes\n  2. No';
 /** claude's AskUserQuestion picker (#2486 live capture): answered Down, Up, Enter. */
@@ -450,15 +450,15 @@ describe('[#3713] 3: a list whose answer was part-way when the session moved', (
     expect(live.keys).toEqual(['Down']);
   });
 
-  it('gemini: the same list with the cursor moved stays held after the move', async () => {
-    const live = await launch(A, GEMINI_LIST_A, 'gemini');
-    enable(A, 'gemini');
+  it('command-code: the same list with the cursor moved stays held after the move', async () => {
+    const live = await launch(A, BARE_LIST_A, 'command-code');
+    enable(A, 'command-code');
     typedKeyGate = deferred();
     await ticks(1);
     expect(live.keys).toEqual(['1']);
 
     await move([{ oldId: A, newId: B }]);
-    live.pane = GEMINI_LIST_A_CURSOR_MOVED;
+    live.pane = BARE_LIST_A_CURSOR_MOVED;
     await ticks(1);
     const gate = typedKeyGate;
     typedKeyGate = null;
@@ -471,13 +471,13 @@ describe('[#3713] 3: a list whose answer was part-way when the session moved', (
   });
 
   it('negative: a different list (another prompt) under the new key is answered', async () => {
-    const live = await launch(A, GEMINI_LIST_A, 'gemini');
-    enable(A, 'gemini');
+    const live = await launch(A, BARE_LIST_A, 'command-code');
+    enable(A, 'command-code');
     typedKeyGate = deferred();
     await ticks(1);
 
     await move([{ oldId: A, newId: B }]);
-    live.pane = GEMINI_LIST_B;
+    live.pane = BARE_LIST_B;
     const gate = typedKeyGate;
     typedKeyGate = null;
     gate.resolve();
@@ -946,11 +946,11 @@ describe('[#3713] 13: each instance that moved carries its own memory', () => {
     await settle();
     expect(partialAt(A, 'claude', 'claude-2')).not.toBeNull();
 
-    await stopAfterTheTypedKey(A, PROMPT_TYPED, 'gemini');
+    await stopAfterTheTypedKey(A, PROMPT_TYPED, 'command-code');
     await move([{ oldId: A, newId: B }]);
 
     expect(partialAt(B, 'claude', 'claude-2')).not.toBeNull();
-    expect(partialAt(B, 'gemini')).not.toBeNull();
+    expect(partialAt(B, 'command-code')).not.toBeNull();
     expect(partialAt(B, 'claude')).toBeNull();
   });
 

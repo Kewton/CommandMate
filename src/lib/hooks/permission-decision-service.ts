@@ -35,6 +35,7 @@
  * @module lib/hooks/permission-decision-service
  */
 
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import { getAutoYesState } from '@/lib/auto-yes-state';
 import { getDbInstance } from '@/lib/db/db-instance';
 import { createMessage } from '@/lib/db/chat-db';
@@ -89,7 +90,8 @@ export type PermissionDecisionReason =
   | 'ask-user-question'
   /**
    * Auto-Yes off, never enabled, or expired — or (Issue #4436) on for a tool the
-   * tool policy refuses Auto-Yes for, which counts as off here.
+   * tool policy refuses Auto-Yes for, or (Issue #3823) for a tool Auto-Yes does
+   * not support; both count as off here.
    */
   | 'auto-yes-disabled'
   /** A contract policy withheld the approval; see `suppressedBy`. */
@@ -190,6 +192,7 @@ function readContractPolicy(session: PermissionRequestSession): AutoYesPolicyLoo
  * | payload unreadable | no-decision |
  * | `AskUserQuestion` | no-decision |
  * | Auto-Yes off / expired, or its tool refused by the tool policy (Issue #4436) | no-decision |
+ * | Auto-Yes does not support the tool (Issue #3823) | no-decision |
  * | contract lookup failed (Issue #3822) | no-decision + suppression |
  * | policy suppresses (mode off, deny pattern, type) | no-decision + suppression |
  * | otherwise | allow |
@@ -240,6 +243,12 @@ export function decidePermissionRequest(
       code: toolPolicyDenial.code,
       reason: toolPolicyDenial.reason,
     });
+    return NO_DECISION('auto-yes-disabled');
+  }
+
+  // Issue #3823: neither tool registers this hook today. No reason is recorded:
+  // the dialog is drawn, and the poller records one when it reads it.
+  if (isAutoYesUnsupported(cliToolId)) {
     return NO_DECISION('auto-yes-disabled');
   }
 

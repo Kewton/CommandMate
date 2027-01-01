@@ -133,7 +133,8 @@ export interface PromptObservationPollerRecord {
  * a question reader read, as the poller's base rules treat it under the answer
  * mode in effect: `question-left-to-human` under `careful`, and
  * `recommended-option-unidentified` under `recommended` when the recommended
- * option cannot be told.
+ * option cannot be told. Issue #3823: `tool-not-supported` on every prompt of a
+ * tool Auto-Yes does not support.
  */
 export type PromptObservationContractEvaluation =
   | {

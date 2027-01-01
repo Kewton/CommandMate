@@ -9,6 +9,9 @@
  *   Every opening starts at 1h — a long grant is chosen explicitly each time.
  * Issue #314: Added stop pattern (regex) input field
  * Issue #3863: Added the answer mode (おまかせ `recommended` / 慎重 `careful`)
+ * Issue #3823: For a tool Auto-Yes does not support, one sentence saying so stands
+ *   in for everything that says what is answered (the feature list, the answer
+ *   mode, the long-duration note, the risk of automatic responses). The disclaimer stays
  */
 
 'use client';
@@ -44,6 +47,8 @@ export interface AutoYesConfirmDialogProps {
   onCancel: () => void;
   /** Name of the CLI tool Auto Yes will target */
   cliToolName?: string;
+  /** Issue #3823: the tool's id when Auto-Yes does not support it (`cliToolName` is the display name) */
+  unsupported?: string;
 }
 
 /** Issue #3913: the duration buttons' look (presets and "その他" alike) */
@@ -60,6 +65,7 @@ export function AutoYesConfirmDialog({
   onConfirm,
   onCancel,
   cliToolName,
+  unsupported,
 }: AutoYesConfirmDialogProps) {
   const t = useTranslations('autoYes');
   const tCommon = useTranslations('common');
@@ -136,13 +142,21 @@ export function AutoYesConfirmDialog({
     >
       <div className="space-y-4">
         <div className="text-sm text-foreground">
-          <p className="font-medium mb-2">{t('featureDescription')}</p>
-          <ul className="list-disc list-inside space-y-1">
-            <li>{t('yesNoAutoResponse')}</li>
-            <li>{t('multipleChoiceAutoSelect')}</li>
-          </ul>
+          {unsupported ? (
+            <p className="font-medium text-warning-foreground" data-testid="auto-yes-unsupported-notice">
+              {t(`unsupportedNotice.${unsupported}`)}
+            </p>
+          ) : (
+            <>
+              <p className="font-medium mb-2">{t('featureDescription')}</p>
+              <ul className="list-disc list-inside space-y-1">
+                <li>{t('yesNoAutoResponse')}</li>
+                <li>{t('multipleChoiceAutoSelect')}</li>
+              </ul>
+            </>
+          )}
           <p className="mt-1">{t('autoDisableAfter', { duration: durationLabel(selectedDuration) })}</p>
-          {cliToolName && (
+          {cliToolName && !unsupported && (
             <p className="mt-2 text-muted-foreground">
               {t('appliesOnlyToCurrent', { toolName: cliToolName })}
             </p>
@@ -198,13 +212,15 @@ export function AutoYesConfirmDialog({
               ))}
             </select>
           )}
-          <p className="mt-2 text-xs text-muted-foreground" data-testid="auto-yes-long-duration-note">
-            {t('longDurationNote')}
-          </p>
+          {!unsupported && (
+            <p className="mt-2 text-xs text-muted-foreground" data-testid="auto-yes-long-duration-note">
+              {t('longDurationNote')}
+            </p>
+          )}
         </div>
 
         {/* Answer mode (Issue #3863): how a question is answered; permissions are answered under either */}
-        <AutoYesAnswerModeOptions value={selectedAnswerMode} onChange={setSelectedAnswerMode} />
+        {!unsupported && <AutoYesAnswerModeOptions value={selectedAnswerMode} onChange={setSelectedAnswerMode} />}
 
         {/* Stop Pattern input (Issue #314) */}
         <div className="text-sm text-foreground">
@@ -258,12 +274,15 @@ export function AutoYesConfirmDialog({
           )}
         </div>
 
-        <div className="text-sm text-foreground">
-          <p className="font-medium mb-2">{t('aboutRisks')}</p>
-          <p>
-            {t('riskWarning')}
-          </p>
-        </div>
+        {/* Issue #3823: the risk of automatic responses, which an unsupported tool never gets */}
+        {!unsupported && (
+          <div className="text-sm text-foreground">
+            <p className="font-medium mb-2">{t('aboutRisks')}</p>
+            <p>
+              {t('riskWarning')}
+            </p>
+          </div>
+        )}
 
         <div className="bg-warning-subtle border-l-4 border-warning p-3">
           <p className="text-sm text-warning-foreground">
