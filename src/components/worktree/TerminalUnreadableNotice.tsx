@@ -43,8 +43,11 @@ export function TerminalUnreadableNotice({ lastReadAt }: TerminalUnreadableNotic
 }
 
 export interface KeepTailInViewProps {
-  /** Whether the notice is on screen. Only a change of it moves anything. */
-  marked: boolean;
+  /**
+   * Which notice is on screen, or false for none. Only a change of it moves
+   * anything: one line replacing another may be of another height (Issue #5023).
+   */
+  marked: boolean | string;
   /** The box holding the output surface: the terminal, or the chat transcript. */
   boxRef: RefObject<HTMLElement | null>;
   /**

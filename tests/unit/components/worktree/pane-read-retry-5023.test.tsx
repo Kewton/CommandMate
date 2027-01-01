@@ -491,7 +491,8 @@ describe('行が #5036 の行に替わる時', () => {
 
       // The same screen, so nothing but the change of line can move the box.
       showPane(becomesUnreadable);
-      view.rerender(React.cloneElement(tree(), {}));
+      // A prop that differs: the phone's tab is `memo`ised, and the same props draw nothing.
+      view.rerender(React.cloneElement(tree(), { branchName: 'main' }));
 
       expect(screen.queryAllByTestId(UNREADABLE_NOTICE)).toHaveLength(1);
       expect(log.scrollTop).toBe(900);

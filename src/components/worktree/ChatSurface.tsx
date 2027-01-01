@@ -398,6 +398,8 @@ export interface ChatSurfaceLiveState {
 export interface ChatSurfaceHistoryProps {
   onFilePathClick?: (path: string) => void;
   isLoading?: boolean;
+  /** Issue #5023: forwarded to `ChatTranscript`. */
+  historyReadFailing?: boolean;
   showToast?: ShowToast;
   onInsertToMessage?: (content: string) => void;
   onRetryPending?: (tempId: string, options?: RetryPendingOptions) => void;

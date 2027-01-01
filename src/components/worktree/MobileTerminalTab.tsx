@@ -83,13 +83,14 @@
  * composer).
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Cpu, StickyNote } from 'lucide-react';
 import { useLocale, useTranslations } from 'next-intl';
 import { TerminalDisplay } from '@/components/worktree/TerminalDisplay';
 import { TerminalEscapeHatch } from '@/components/worktree/TerminalEscapeHatch';
 import { SessionStartingNotice } from '@/components/worktree/SessionStartingNotice';
 import { KeepTailInView, TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
+import { PaneReadRetryNotice, readRetryKind } from '@/components/worktree/PaneReadRetryNotice';
 import {
   sessionStartingScopeKey,
   useSessionStartingGate,
@@ -462,6 +463,7 @@ const MobileChatSurface = memo(function MobileChatSurface({
   frame,
   onKeysSent,
   onSurfaceModeChange,
+  onReadFailingChange,
 }: {
   worktreeId: string;
   cliToolId: CLIToolType;
@@ -472,12 +474,21 @@ const MobileChatSurface = memo(function MobileChatSurface({
   /** Issue #2254: re-poll after a card key lands. */
   onKeysSent: () => void;
   onSurfaceModeChange: (mode: SurfaceMode) => void;
+  /** Issue #5023: the line about this history is drawn by the tab, below it. */
+  onReadFailingChange: (failing: boolean) => void;
 }) {
-  const { messages: serverMessages, isLoading, refresh } = useSplitMessages({
+  const { messages: serverMessages, isLoading, readFailing, refresh } = useSplitMessages({
     worktreeId,
     cliToolId,
     instanceId,
   });
+
+  // Only the mark goes up: the hook stays here, so the terminal surface starts
+  // no history poll. Taken back on unmount, with the poll it speaks of.
+  useEffect(() => {
+    onReadFailingChange(readFailing);
+    return () => onReadFailingChange(false);
+  }, [readFailing, onReadFailingChange]);
 
   // Issue #4345 1c 再指示 2: the composer's insert, for a send not sent (set below once known).
   const insertToComposerRef = useRef<((content: string) => void) | undefined>(undefined);
@@ -540,6 +551,7 @@ const MobileChatSurface = memo(function MobileChatSurface({
         // nothing and, unlike the no-op it replaces, probes nothing either).
         onFilePathClick: openFile,
         isLoading,
+        historyReadFailing: readFailing,
         onRetryPending: retryPending,
         onDiscardPending: handleDiscardPending,
         // Issue #2232: the same composer callback the discard path above already
@@ -571,10 +583,25 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
   branchName,
   instances,
 }: MobileTerminalTabProps) {
-  const { terminal, prompt, screenUnreadable, agentSession, setAutoScroll, refresh } = useTerminalPanePolling({
+  const {
+    terminal,
+    prompt,
+    screenUnreadable,
+    readFailing: screenReadFailing,
+    agentSession,
+    setAutoScroll,
+    refresh,
+  } = useTerminalPanePolling({
     worktreeId,
     cliToolId,
     instanceId,
+  });
+  // Issue #5023: reported by the chat surface while it is mounted.
+  const [historyReadFailing, setHistoryReadFailing] = useState(false);
+  const readRetry = readRetryKind({
+    screenUnreadable: Boolean(screenUnreadable),
+    screenFailing: screenReadFailing,
+    historyFailing: historyReadFailing,
   });
   // Issue #1172 / #2049: compact the tall pane's layout padding (display only).
   // Shares the PC declaration in `TerminalSplitPaneContent` through one config
@@ -879,7 +906,7 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
       {/* Issue #5036: the last row stays in view as the notice below comes and
           goes, on either surface. */}
       <KeepTailInView
-        marked={Boolean(screenUnreadable)}
+        marked={screenUnreadable ? 'unreadable' : readRetry}
         boxRef={regionRef}
         followTerminal={terminal.autoScroll && !disableAutoFollow}
       />
@@ -894,6 +921,7 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
               frame={terminal.output}
               onKeysSent={refresh}
               onSurfaceModeChange={handleSurfaceModeChange}
+              onReadFailingChange={setHistoryReadFailing}
             />
           </div>
         ) : startingGate.noticeVisible && startingGate.startingSince !== null ? (
@@ -936,6 +964,12 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
       {screenUnreadable ? (
         <div className="shrink-0 px-2 py-1">
           <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} />
+        </div>
+      ) : null}
+      {/* Issue #5023: the same place, and never beside the line above. */}
+      {readRetry ? (
+        <div className="shrink-0 px-2 py-1">
+          <PaneReadRetryNotice kind={readRetry} />
         </div>
       ) : null}
       {/* Issue #2799: the three pads below stand down while the direct-input
