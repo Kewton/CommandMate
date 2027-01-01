@@ -824,7 +824,7 @@ done 3< "workspace/orchestration/runs/$DATE/tasks.tsv"
 **完了検出が壊れているときは `verify --gates` へ退避する。** `wait --verify` はゲートの前に
 完了検出を通すので、検出層の欠陥が裁定そのものを止める。
 
-退避手順は docs/orchestrate/workers.md#3-3-完了検出が壊れたときの退避 を読む（`verify --gates` に渡すゲートの一覧と、そのとき落ちる `work-evidence` / `scope` を手で照合する方法）。
+退避手順は docs/orchestrate/workers.md#3-3-完了検出が壊れたときの退避 を読む（`verify --gates` に渡すゲートの一覧と、走らない時の `work-evidence` / `scope` を手で照合する方法）。
 
 根拠: docs/orchestrate/workers.md#3-3-完了検出が壊れた実例
 
