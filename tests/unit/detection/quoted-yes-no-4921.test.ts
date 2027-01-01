@@ -698,9 +698,9 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
     expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], ['━'.repeat(40)], FORMS[0].row(SUBJECT)))).toEqual(typedY);
   });
 
-  it.each(['gemini', 'vibe-local'] as const)('%s: as before, on both', async tool => {
-    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(typedY);
-    expect(await tick(tool, quotedWithoutBoxRule(FORMS[0].row(SUBJECT)))).toEqual(typedY);
+  it.each(['gemini', 'vibe-local'] as const)('%s: no key, on both (#3823)', async tool => {
+    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(noAnswer);
+    expect(await tick(tool, quotedWithoutBoxRule(FORMS[0].row(SUBJECT)))).toEqual(noAnswer);
   });
 
   it.each(['claude', 'codex', 'copilot', 'opencode', 'opencode-v2'] as const)('%s (gate on): a yes/no is left alone, as before', async tool => {

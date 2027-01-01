@@ -61,6 +61,13 @@ export interface AutoYesInstanceSummary {
    */
   blockedByContract?: boolean;
   /**
+   * Issue #3823: on an ENABLED instance, why it answers nothing whatever the
+   * contract says — its tool is one Auto-Yes does not support
+   * (`config/auto-yes-support`). Omitted otherwise, so every other tool's entry
+   * is the shape it was.
+   */
+  notAnswering?: 'tool-not-supported';
+  /**
    * Issue #3730: on a DISABLED instance, why — today only `server-restart`
    * (the grant was live when the previous server process shut down). Omitted
    * otherwise. The worktree list does not put it here (its map holds armed

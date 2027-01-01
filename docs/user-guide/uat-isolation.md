@@ -221,7 +221,7 @@ CM_UAT_SOCK_BASE="$HOME/run" CM_RUN_LOCK_DIR="$HOME/run/run.lock" \
   ```
 
 - 設定が効かなかったときの逃げ道として、起動の環境に `npm_config_prefix=<一時のディレクトリ>` と `npm_config_cache=<一時のディレクトリ>` も渡す。更新が走っても、書き込み先は一時の場所になる。`ps eww <pid>` で環境に入っていることを確かめる。
-- 未サインインの HOME では、信頼の確認の後に認証方式の選択（`● 1. Sign in with Google`）が出る。Auto-Yes はこれを既定で答える（従来どおり）。答えると一時 HOME の `settings.json` に `security.auth.selectedType: "oauth-personal"` が書かれ、Google のサインインが始まる。`NO_BROWSER=true` を渡すと、ブラウザを開かずに URL と `Enter the authorization code:` を出して止まる。
+- 未サインインの HOME では、信頼の確認の後に認証方式の選択（`● 1. Sign in with Google`）が出る。Auto-Yes はこれに答えないので、人が答える（gemini は Auto-Yes の非対応の道具。Issue #3823）。`1` で答えると一時 HOME の `settings.json` に `security.auth.selectedType: "oauth-personal"` が書かれ、Google のサインインが始まる。`NO_BROWSER=true` を渡すと、ブラウザを開かずに URL と `Enter the authorization code:` を出して止まる。
 
 実測（2026-10-18、上の隔離の中）: 一時の prefix に gemini 0.62.0 を入れ（最新は 0.64.0）、`npm_config_prefix` をその prefix に向けて起動した。
 

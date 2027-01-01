@@ -25,7 +25,9 @@ import path from 'node:path';
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { stripAnsi, stripBoxDrawing, buildDetectPromptOptions } from '@/lib/detection/cli-patterns';
 import { detectPrompt } from '@/lib/detection/prompt-detector';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import {
+  assessPromptAnswerability,
   AUTO_YES_DIALOG_GATE_DEFAULT_MODE,
   AUTO_YES_DIALOG_GATE_ENV_VAR,
   evaluateAutoYesDialogGate,
@@ -107,6 +109,20 @@ describe('[#2457] the presence gate judges exactly the tools the table says', ()
 
     const verdict = evaluateDialogPresence(tool, 'multiple_choice', AGENT_WROTE_A_LIST);
     expect(verdict).toMatchObject({ present: true, dialog: null, mode: 'legacy', gated: false });
+  });
+
+  // Issue #3823: Auto-Yes answers neither, and a person still can: the
+  // confirmation is a dialog to History and to `respond` as it was.
+  it.each(['gemini', 'vibe-local'] as const)('%s: a confirmation Auto-Yes does not answer is still one', tool => {
+    const prompts = ['Allow this command?\n\u276F 1. Yes\n  2. No', 'Do you want to proceed? (y/n)'];
+    expect(isAutoYesUnsupported(tool)).toBe(true);
+    for (const screen of prompts) {
+      expect(assessPromptAnswerability(tool, screen)).toMatchObject({
+        promptCheck: { isPrompt: true },
+        presence: { present: true },
+        refusal: null,
+      });
+    }
   });
 
   it('cross-checks the table against which modules actually declare rules', () => {

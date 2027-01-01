@@ -64,8 +64,16 @@ export type CliStatusEntry = NonNullable<WorktreeItem['sessionStatusByCli']>[str
  * Issue #3723: `blockedByContract` is true when the instance is armed but the
  * contract governing it says `autoYes.mode: 'off'` — the poller answers nothing.
  * Omitted otherwise (and by a server older than #3723).
+ *
+ * Issue #3823: `notAnswering` is set when the instance is armed and Auto-Yes does
+ * not support its tool. Omitted otherwise (and by a server older than #3823).
  */
-export type AutoYesInstanceWire = { enabled: boolean; expiresAt: number | null; blockedByContract?: boolean };
+export type AutoYesInstanceWire = {
+  enabled: boolean;
+  expiresAt: number | null;
+  blockedByContract?: boolean;
+  notAnswering?: 'tool-not-supported';
+};
 
 /**
  * A list row with the two maps this command reads and `WorktreeItem` does not
@@ -237,6 +245,8 @@ function remainingAutoYesMs(entry: AutoYesInstanceWire | undefined, now: number)
   if (!entry || entry.enabled !== true) return 0;
   // Issue #3723: armed, but the contract answers nothing — no Auto-Yes in effect.
   if (entry.blockedByContract === true) return 0;
+  // Issue #3823: nor where the server says it answers nothing, whatever the reason.
+  if (notAnsweringReason(entry) !== null) return 0;
   if (entry.expiresAt === null) return Number.POSITIVE_INFINITY;
   if (typeof entry.expiresAt !== 'number') return 0;
   return entry.expiresAt > now ? entry.expiresAt - now : 0;
@@ -245,6 +255,17 @@ function remainingAutoYesMs(entry: AutoYesInstanceWire | undefined, now: number)
 /** Armed, but the contract on the instance says `autoYes.mode: off` (Issue #3723). */
 function isBlockedByContract(entry: AutoYesInstanceWire | undefined): boolean {
   return entry?.enabled === true && entry.blockedByContract === true;
+}
+
+/**
+ * Why Auto-Yes answers nothing on an armed instance, as the server put it
+ * (Issue #3823); null when it gave no reason. The CLI does not judge the tool.
+ * Read as any string, not as the union: a later server may send a reason this
+ * build does not know, and dropping it would print a countdown over it.
+ */
+function notAnsweringReason(entry: AutoYesInstanceWire | undefined): string | null {
+  const reason: unknown = entry?.enabled === true ? entry.notAnswering : undefined;
+  return typeof reason === 'string' ? reason : null;
 }
 
 /**
@@ -332,10 +353,16 @@ function deriveAutoYesCell(wt: LsWorktreeItem, status: string, now: number): str
   // off`) has no Auto-Yes in effect, whatever its countdown says. It counts as
   // 0 above (see remainingAutoYesMs) and is named `blocked` here, so the cell
   // stops printing a time beside a prompt only a human will answer.
+  // Issue #3823: `unsupported` likewise, and before `blocked` — no change to the
+  // contract would make Auto-Yes answer there. `not-answering` is any other reason.
+  const withoutAutoYes = (): string => {
+    const reason = notAnsweringReason(armedByInstance[pick]);
+    if (reason !== null) return reason === 'tool-not-supported' ? 'unsupported' : 'not-answering';
+    if (isBlockedByContract(armedByInstance[pick])) return 'blocked';
+    return releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off';
+  };
   const value = remaining === 0
-    ? (isBlockedByContract(armedByInstance[pick])
-      ? 'blocked'
-      : (releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off'))
+    ? withoutAutoYes()
     : remaining === Number.POSITIVE_INFINITY
       ? 'on'
       : formatAutoYesRemaining(remaining);
@@ -519,6 +546,14 @@ AUTO_YES column (Issue #2575):
     blocked    armed, but the contract running on that instance sets
                autoYes.mode: off, so Auto-Yes answers nothing there either
                (Issue #3723). --json: autoYesByInstance.<id>.blockedByContract
+    unsupported
+               armed, but Auto-Yes does not support that instance's tool and
+               answers none of its confirmations (Issue #3823).
+               --json: autoYesByInstance.<id>.notAnswering
+    not-answering
+               armed, but the server says Auto-Yes answers nothing there, for a
+               reason this CLI does not know (Issue #3823). The reason is
+               --json: autoYesByInstance.<id>.notAnswering
     -          not known: the server predates the field, or this row is not idle
                and no instance explains its STATUS
 

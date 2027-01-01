@@ -348,8 +348,14 @@ describe('[#3822] the poller leaves a generic yes/no to a human', () => {
   });
 
   it('negative: a legacy tool answers the same (y/n) as before (#3823)', async () => {
-    expect(await tick('gemini', GENERIC_YES_NO)).toBe('responded');
+    expect(await tick('command-code', GENERIC_YES_NO)).toBe('responded');
     expect(sendPromptAnswer).toHaveBeenCalledWith(expect.objectContaining({ answer: 'y' }));
+  });
+
+  it('[#3823] gemini, which Auto-Yes does not support, does not', async () => {
+    expect(await tick('gemini', GENERIC_YES_NO)).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WT, 'gemini')?.reason).toBe('tool-not-supported');
   });
 });
 

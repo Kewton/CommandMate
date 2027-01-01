@@ -26,6 +26,7 @@
  * @module lib/prompt-observation/observe
  */
 
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import type { CurrentOutputPayload } from '@/lib/session/current-output-types';
 import {
   resolveAutoAnswerWithPolicy,
@@ -35,6 +36,7 @@ import {
 import {
   isBaseRuleSuppressionReason,
   QUESTION_LEFT_TO_HUMAN_SUPPRESSION_REASON,
+  TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
 } from '@/lib/polling/auto-yes-suppression-reason';
 import { autoYesQuestionTreatment, classifyAutoYesQuestion } from '@/lib/polling/auto-yes-dialog-gate';
 import { detectPromptOnCleanFrame } from '@/lib/polling/response-checker';
@@ -301,6 +303,11 @@ function evaluateContract(
   }
   // Issue #3822: read with the instance's tool, as the poller reads it.
   const cliToolId = isCliToolType(input.cliToolId) ? input.cliToolId : undefined;
+  // Issue #3823: before the question below, as in the poller — under `careful` it
+  // would answer `question-left-to-human`, which names a mode that changes nothing.
+  if (isAutoYesUnsupported(cliToolId)) {
+    return { state: 'base-withholds', reason: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON, contract };
+  }
   // Issue #3863: a question, as the poller's base rules treat it under the answer mode.
   const question = questionTreatmentOf(input.payload, promptData, cliToolId);
   if (question?.kind === 'left-to-human') {
