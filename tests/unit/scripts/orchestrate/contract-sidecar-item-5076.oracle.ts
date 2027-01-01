@@ -28,14 +28,19 @@
  *   | other-issue    | `issue` is another Issue's number           | item-next  |
  *   | link           | a symbolic link to a sidecar of item-next   | item-next  |
  *
- * A second, smaller table ({@link gateOracle}) has a contract at the target already, and reads the two
- * gates together: the sidecar is asked first, then the contract.
+ * A second table ({@link gateOracle}) crosses the sidecar with what is at the contract's target (the
+ * default path, or the `--out` path): the sidecar is asked first, then the contract.
  *
- *   1. a sidecar of another item without `--replace-sidecar`: exit 1, nothing changes (`--force` is
- *      not that flag);
- *   2. else a contract that differs, without `--force`: exit 1, the contract and the sidecar as they
- *      were, and no line of a replacement (`--replace-sidecar` is not that flag either);
- *   3. else exit 0.
+ *   1. a sidecar that cannot be read: exit 1, nothing changes, whatever the flags (I3, I6);
+ *   2. else a sidecar of another item without `--replace-sidecar`: exit 1, nothing changes (`--force`
+ *      is not that flag) (I1, I5);
+ *   3. else, with a target to write, a contract there that differs and no `--force`: exit 1, the
+ *      contract and the sidecar as they were, and no line of a replacement (`--replace-sidecar` is not
+ *      that flag either) (I9);
+ *   4. else exit 0. `--stdout` has no target: the contract there keeps its bytes, and the new one is on
+ *      stdout. A run that stops prints nothing on stdout.
+ *
+ * `--out` answers as the default path does, on its own target; neither writes at the other's.
  */
 
 export type SidecarCase =
@@ -111,42 +116,56 @@ export function sidecarOracle(row: Record<string, unknown>): SidecarObservation 
   };
 }
 
-/** The contract already at the target: the bytes this generation writes, or others. */
-export type ExistingContractCase = 'same' | 'different';
-export type HolderCase = 'same' | 'other';
+/** What is at the target before the run: nothing, the bytes this generation writes, or others. */
+export type ExistingContractCase = 'absent' | 'same' | 'different';
+export type HolderCase = Extract<SidecarCase, 'none' | 'same' | 'other-name' | 'not-json'>;
 export type GateFlagCase = 'none' | 'replace' | 'force' | 'both';
+export type GateOutputCase = OutputCase | 'out';
 
 export interface GateRow {
   contract: ExistingContractCase;
   sidecar: HolderCase;
   config: ConfigCase;
   flag: GateFlagCase;
+  output: GateOutputCase;
 }
 
 export interface GateObservation {
   exit: number | null;
-  /** The contract's bytes: as they were, or the ones this generation writes. */
-  contract: 'before' | 'new' | string;
+  /** The target (the `--out` path, else the default one): its bytes as they were, or this generation's. */
+  contract: 'absent' | 'before' | 'new' | string;
+  /** stdout: nothing, the contract itself, or the report of the target. */
+  stdout: 'empty' | 'contract' | 'written' | 'unchanged' | string;
+  /** The path that is not the target (the default one with `--out`, else the `--out` one). */
+  elsewhere: 'nothing' | string;
   sidecar: 'before' | 'new' | 'absent' | string;
-  stderr: 'nothing' | 'other-item' | 'needs-force' | string;
+  stderr: 'nothing' | 'other-item' | 'unreadable' | 'needs-force' | string;
 }
 
 export function gateOracle(row: Record<string, unknown>): GateObservation {
-  const { contract, sidecar, config, flag } = row as unknown as GateRow;
+  const { contract, sidecar, config, flag, output } = row as unknown as GateRow;
   const replace = flag === 'replace' || flag === 'both';
   const force = flag === 'force' || flag === 'both';
-  const other = sidecar === 'other';
-  const refused = (stderr: 'other-item' | 'needs-force'): GateObservation => ({
+  const other = sidecar === 'other-name';
+  const asItWas = contract === 'absent' ? 'absent' : 'before';
+  const refused = (stderr: 'other-item' | 'unreadable' | 'needs-force'): GateObservation => ({
     exit: 1,
-    contract: 'before',
-    sidecar: 'before',
+    contract: asItWas,
+    stdout: 'empty',
+    elsewhere: 'nothing',
+    sidecar: sidecar === 'none' ? 'absent' : 'before',
     stderr,
   });
+  if (sidecar === 'not-json') return refused('unreadable');
   if (other && !replace) return refused('other-item');
-  if (contract === 'different' && !force) return refused('needs-force');
+  if (output !== 'stdout' && contract === 'different' && !force) return refused('needs-force');
+
+  const toStdout = output === 'stdout';
   return {
     exit: 0,
-    contract: contract === 'same' ? 'before' : 'new',
+    contract: toStdout || contract === 'same' ? asItWas : 'new',
+    stdout: toStdout ? 'contract' : contract === 'same' ? 'unchanged' : 'written',
+    elsewhere: 'nothing',
     sidecar: config === 'writes' ? 'new' : 'absent',
     stderr: other ? replacedLine(PREVIOUS_ITEM, NEXT_ITEM, config === 'removes') : 'nothing',
   };

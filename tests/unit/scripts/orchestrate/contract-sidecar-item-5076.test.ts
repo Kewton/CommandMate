@@ -18,9 +18,12 @@ import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { contractYaml, normalizeConfig, syncTableSidecar } from '../../../../scripts/orchestrate/contract.mjs';
 import {
   type ConfigCase,
+  type ExistingContractCase,
   type GateFlagCase,
   type GateObservation,
+  type GateOutputCase,
   type GateRow,
+  type HolderCase,
   type SidecarCase,
   type SidecarObservation,
   type SidecarRow,
@@ -255,7 +258,7 @@ defineTableTest<SidecarObservation>({
 });
 
 // ---------------------------------------------------------------------------
-// The second table: a contract is at the target already
+// The second table: the sidecar and the contract's target
 // ---------------------------------------------------------------------------
 
 const GATE_FLAGS: Record<GateFlagCase, string[]> = {
@@ -264,28 +267,41 @@ const GATE_FLAGS: Record<GateFlagCase, string[]> = {
   force: ['--force'],
   both: [FLAG, '--force'],
 };
+const SENT_CONTRACT = 'a contract that was sent\n';
 
 function observeGate(row: GateRow): GateObservation {
   const raw = rawConfig(row.config, NEXT_ITEM);
   const at = tree(raw);
-  const item = row.sidecar === 'same' ? NEXT_ITEM : PREVIOUS_ITEM;
-  fs.writeFileSync(at.sidecar, oldSidecar({ item }));
+  place(at, row.sidecar);
   const before = snapshot(at.sidecar);
+  const out = path.join(at.cwd, 'out.yaml');
+  const target = row.output === 'out' ? out : at.contract;
   const generated = contractYaml(normalizeConfig(raw, { worktree: at.wt }));
-  const existing = row.contract === 'same' ? generated : 'a contract that was sent\n';
-  fs.writeFileSync(at.contract, existing);
-  const run = generate(at, ['--worktree', at.wt, ...GATE_FLAGS[row.flag]]);
+  const existing = { absent: null, same: generated, different: SENT_CONTRACT }[row.contract];
+  if (existing !== null) fs.writeFileSync(target, existing);
+  const output = { default: [], stdout: ['--stdout'], out: ['--out', out] }[row.output];
+  const run = generate(at, ['--worktree', at.wt, ...output, ...GATE_FLAGS[row.flag]]);
 
-  const bytes = fs.readFileSync(at.contract, 'utf8');
-  let contract = `other: ${bytes.slice(0, 80)}`;
-  if (bytes === existing) contract = 'before';
+  const bytes = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+  let contract = `other: ${bytes?.slice(0, 80)}`;
+  if (bytes === null) contract = 'absent';
+  else if (bytes === existing) contract = 'before';
   else if (bytes === generated) contract = 'new';
 
-  const needsForce = `${at.contract} already exists with a different contract (pass --force to replace it)`;
-  const items = row.sidecar === 'other' ? { previous: PREVIOUS_ITEM, next: NEXT_ITEM } : null;
+  let stdout = `other: ${run.stdout.slice(0, 80)}`;
+  if (run.stdout === '') stdout = 'empty';
+  else if (run.stdout === generated) stdout = 'contract';
+  else if (run.stdout === `contract written: ${target}\n`) stdout = 'written';
+  else if (run.stdout === `contract unchanged: ${target}\n`) stdout = 'unchanged';
+
+  const notTarget = row.output === 'out' ? at.contract : out;
+  const needsForce = `${target} already exists with a different contract (pass --force to replace it)`;
+  const items = row.sidecar === 'other-name' ? { previous: PREVIOUS_ITEM, next: NEXT_ITEM } : null;
   return {
     exit: run.status,
     contract,
+    stdout,
+    elsewhere: fs.existsSync(notTarget) ? notTarget : 'nothing',
     sidecar: sidecarAfter(at.sidecar, before, NEXT_ITEM),
     stderr: ownLines(run.stderr).join('\n') === needsForce ? 'needs-force' : stderrKind(run.stderr, at.sidecar, items),
   };
@@ -294,11 +310,28 @@ function observeGate(row: GateRow): GateObservation {
 defineTableTest<GateObservation>({
   name: 'contract.mjs generate --worktree: the sidecar and a contract that is there (#5076)',
   axes: {
-    contract: { values: ['same', 'different'], neutral: 'same' },
-    sidecar: { values: ['same', 'other'], neutral: 'same' },
+    contract: { values: ['absent', 'same', 'different'] satisfies ExistingContractCase[], neutral: 'absent' },
+    sidecar: {
+      values: ['none', 'same', 'other-name', 'not-json'] satisfies HolderCase[],
+      neutral: 'none',
+      alike: [{ value: 'same', reason: 'a re-generation of the same item behaves as with no sidecar' }],
+    },
     config: { values: ['writes', 'removes'] satisfies ConfigCase[], neutral: 'writes' },
     flag: { values: ['none', 'replace', 'force', 'both'] satisfies GateFlagCase[], neutral: 'none' },
+    output: {
+      values: ['default', 'stdout', 'out'] satisfies GateOutputCase[],
+      neutral: 'default',
+      alike: [{ value: 'out', reason: '`--out` answers as the default path does; only the target is another' }],
+    },
   },
+  exclude: [
+    {
+      when: (row) => row.output !== 'default' && !(row.contract === 'different' && row.config === 'writes'),
+      reason:
+        'the sidecar is asked once, before the outputs part, so --stdout and --out are crossed with a differing contract ' +
+        'and a config that writes only; --stdout with no contract there and a config that removes is in the first table',
+    },
+  ],
   oracle: gateOracle,
   run: (row) => observeGate(row as unknown as GateRow),
 });
@@ -369,7 +402,7 @@ describe('the other ways out for the contract', () => {
   it('--replace-sidecar without --worktree is a usage error and writes nothing', () => {
     const at = otherTree('writes');
     const out = path.join(at.cwd, 'out.yaml');
-    for (const output of [['--stdout'], ['--out', out], []]) {
+    for (const output of [['--stdout'], ['--out', out], [], ['--force']]) {
       const run = generate(at, [...output, FLAG]);
       expect(run.status).toBe(2);
       expect(run.stdout).toBe('');
@@ -473,6 +506,23 @@ describe('a sidecar with no `item` key reads as `item: null`', () => {
   });
 });
 
+describe('items are compared whole', () => {
+  it('an item that only starts like this one is another item', () => {
+    const at = tree(rawConfig('writes', 'd2'));
+    fs.writeFileSync(at.sidecar, oldSidecar({ item: 'd20' }));
+    const before = snapshot(at.sidecar);
+    const run = generate(at, ['--worktree', at.wt]);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('');
+    expect(fs.existsSync(at.contract)).toBe(false);
+    expect(snapshot(at.sidecar)).toStrictEqual(before);
+    const lines = ownLines(run.stderr).map((line) => line.split(at.sidecar).join(''));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('別の item');
+    expect(lines[0]).toContain('d20');
+  });
+});
+
 describe('other things that cannot be read', () => {
   const THINGS: Array<[string, (at: Tree) => void]> = [
     ['a link to nothing', (at) => fs.symlinkSync(path.join(at.cwd, 'nowhere.json'), at.sidecar)],
@@ -484,6 +534,16 @@ describe('other things that cannot be read', () => {
     ['an `item` of false', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: false }))],
     ['an `issue` that is a string', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: NEXT_ITEM, issue: '5076' }))],
     ['an `issue` that is null', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: NEXT_ITEM, issue: null }))],
+    ['an `item` that is a number', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: 2 }))],
+    ['an `issue` of another Issue', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: NEXT_ITEM, issue: 4664 }))],
+    [
+      'a link to a sidecar of this item',
+      (at) => {
+        const target = path.join(at.cwd, 'elsewhere.json');
+        fs.writeFileSync(target, oldSidecar({ item: NEXT_ITEM }));
+        fs.symlinkSync(target, at.sidecar);
+      },
+    ],
     [
       'a FIFO',
       (at) => {
@@ -510,13 +570,16 @@ describe('other things that cannot be read', () => {
     const at = tree(rawConfig(kind, NEXT_ITEM));
     put(at);
     const before = snapshot(at.sidecar);
-    for (const flag of [[], [FLAG]]) {
-      const run = generate(at, ['--worktree', at.wt, ...flag], HANG_TIMEOUT_MS);
+    // The second time with both flags, and a differing contract there to be written over.
+    for (const flags of [[], [FLAG, '--force']]) {
+      if (flags.length > 0) fs.writeFileSync(at.contract, SENT_CONTRACT);
+      const run = generate(at, ['--worktree', at.wt, ...flags], HANG_TIMEOUT_MS);
       expect(run.status).toBe(1);
       expect(run.stdout).toBe('');
       expect(stderrKind(run.stderr, at.sidecar, null)).toBe('unreadable');
       expect(snapshot(at.sidecar)).toStrictEqual(before);
-      expect(fs.existsSync(at.contract)).toBe(false);
+      if (flags.length > 0) expect(fs.readFileSync(at.contract, 'utf8')).toBe(SENT_CONTRACT);
+      else expect(fs.existsSync(at.contract)).toBe(false);
     }
   });
 });
