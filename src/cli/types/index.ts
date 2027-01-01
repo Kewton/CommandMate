@@ -691,7 +691,8 @@ export type SkillExitCode = typeof SkillExitCode[keyof typeof SkillExitCode];
 export const InterruptExitCode = {
   SUCCESS: 0,
   /**
-   * The worktree exists but no session was running, so nothing was interrupted.
+   * The worktree exists but no session was running, so nothing was interrupted
+   * (or stopped: `instances kill` ends in it too, Issue #4765).
    *
    * Non-zero because the caller asked for a turn to be stopped and no turn was
    * stopped — but deliberately NOT {@link ExitCode.UNEXPECTED_ERROR}, which is
