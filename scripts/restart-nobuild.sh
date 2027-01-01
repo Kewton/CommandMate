@@ -38,9 +38,12 @@ Options:
 
 Description:
     Restarts the production server in the background without building:
-    1. ./scripts/stop-server.sh   — stop this checkout's server on the port; if
+    1. ./scripts/check-open-tasks.sh — nothing is stopped while a task's
+                                    verification is not finished
+                                    (CM_REBUILD_OVER_TASKS goes on over it)
+    2. ./scripts/stop-server.sh   — stop this checkout's server on the port; if
                                     that fails, nothing is started
-    2. ./scripts/start.sh --daemon — start with nohup, no build
+    3. ./scripts/start.sh --daemon — start with nohup, no build
 
     Because nothing is rebuilt, .next/BUILD_ID does not change and browser tabs
     that are already open keep working. Use ./scripts/build-and-start.sh
@@ -69,6 +72,17 @@ while [ $# -gt 0 ]; do
 done
 
 echo "=== Restarting CommandMate (no build) ==="
+
+# Before anything is stopped (Issue #5054): a restart between the registration of
+# a task and the end of its verification fails that verification. The script is
+# in this same checkout, so its absence is an error, not a check to skip.
+if [ ! -f "$SCRIPT_DIR/check-open-tasks.sh" ]; then
+    echo "ERROR: $SCRIPT_DIR/check-open-tasks.sh is missing. Nothing was stopped." >&2
+    exit 1
+fi
+"$SCRIPT_DIR/check-open-tasks.sh" || exit 1
+# The consent was for this check; it does not go on to the server.
+unset CM_REBUILD_OVER_TASKS
 
 # A stop that refused or failed ends the restart (Issue #4919): nothing is
 # started while another checkout's server, or our old one, is on the port.
