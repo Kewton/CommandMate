@@ -1723,10 +1723,12 @@ export async function main(argv, deps = {}) {
   // (then SIGKILL). Node's default SIGTERM skips `finally`: pass it on to the
   // groups (they got it too when the whole group was signalled; this covers a
   // signal sent to this process alone), wait at most SIGNAL_WAIT_MS for what was
-  // signalled to end (#4669), remove the temp dirs, then die of it. A second
-  // signal stops the wait.
+  // signalled, and for the orphans of this process group, to end (#4669), remove
+  // the temp dirs, then die of it. A second signal stops the wait.
   /** The signal this run is ending of; null while none came. @type {NodeJS.Signals | null} */
   let dying = null;
+  /** A group has been started: before that there is nothing to wait for. */
+  let groupStarted = false;
   /** @type {ReturnType<typeof setInterval> | undefined} */
   let waiting;
   const die = () => {
@@ -1748,7 +1750,8 @@ export async function main(argv, deps = {}) {
     // The workers too: a vitest killed alone can leave its pool worker behind
     // (seen 1 run in 5). Listed before anything is signalled, while the
     // workers are still the children of the groups' vitest.
-    const pids = descendantPids(roots);
+    const table = processTable();
+    const pids = descendantPids(roots, table);
     for (const child of children) {
       try {
         child.kill('SIGTERM');
@@ -1763,14 +1766,16 @@ export async function main(argv, deps = {}) {
         // already gone
       }
     }
-    // No group running: nothing to wait for.
-    if (roots.length === 0) {
+    // A signal to the whole group (the gate's) can end a vitest before `ps` is
+    // read: its children are then pid 1's and no longer its descendants. They are
+    // waited for, not signalled.
+    const awaited = [...new Set([...roots, ...pids, ...orphansOfOwnGroup(table)])];
+    if (!groupStarted || awaited.length === 0) {
       die();
       return;
     }
-    const signalled = [...roots, ...pids];
     waiting = setInterval(() => {
-      if (Date.now() >= deadline || !signalled.some(isAlive)) die();
+      if (Date.now() >= deadline || !awaited.some(isAlive)) die();
     }, SIGNAL_POLL_MS);
   };
   process.on('SIGTERM', onSignal);
@@ -1814,6 +1819,7 @@ export async function main(argv, deps = {}) {
       const onChild = (/** @type {import('child_process').ChildProcess | null} */ child) => {
         if (child) {
           mine = child;
+          groupStarted = true;
           children.add(child);
         } else if (mine) {
           children.delete(mine);
@@ -1891,26 +1897,58 @@ export async function main(argv, deps = {}) {
 }
 
 /**
- * Every descendant of `roots` (not the roots), from one `ps` snapshot. Empty
- * when `ps` cannot be run: the gate signals the whole process group anyway.
+ * One `ps` snapshot of every process. Empty when `ps` cannot be run: the gate
+ * signals the whole process group anyway.
  *
- * @param {number[]} roots
- * @returns {number[]}
+ * @returns {{ pid: number, ppid: number, pgid: number }[]}
  */
-export function descendantPids(roots) {
-  /** @type {Map<number, number[]>} */
-  const kids = new Map();
+function processTable() {
   try {
-    const out = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf-8', timeout: 5000 });
-    for (const line of out.split('\n')) {
-      const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-      if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
-      const list = kids.get(ppid) ?? [];
-      list.push(pid);
-      kids.set(ppid, list);
-    }
+    const out = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf-8', timeout: 5000 });
+    return out
+      .split('\n')
+      .map((line) => {
+        const [pid, ppid, pgid] = line.trim().split(/\s+/).map(Number);
+        return { pid, ppid, pgid };
+      })
+      .filter(({ pid, ppid }) => Number.isInteger(pid) && Number.isInteger(ppid));
   } catch {
     return [];
+  }
+}
+
+/**
+ * The processes of this process's group whose parent is gone (pid 1's), this
+ * process and its ancestors left out: a shell around the run may be pid 1's too,
+ * and it waits for the run.
+ *
+ * @param {ReturnType<typeof processTable>} table
+ * @returns {number[]}
+ */
+function orphansOfOwnGroup(table) {
+  const byPid = new Map(table.map((entry) => [entry.pid, entry]));
+  const self = byPid.get(process.pid);
+  if (!self) return [];
+  /** @type {Set<number>} */
+  const lineage = new Set();
+  for (let next = byPid.get(self.pid); next && !lineage.has(next.pid); next = byPid.get(next.ppid)) lineage.add(next.pid);
+  return table.filter(({ pid, ppid, pgid }) => pgid === self.pgid && ppid === 1 && !lineage.has(pid)).map(({ pid }) => pid);
+}
+
+/**
+ * Every descendant of `roots` (not the roots), from one `ps` snapshot.
+ *
+ * @param {number[]} roots
+ * @param {ReturnType<typeof processTable>} [table]
+ * @returns {number[]}
+ */
+export function descendantPids(roots, table = processTable()) {
+  /** @type {Map<number, number[]>} */
+  const kids = new Map();
+  for (const { pid, ppid } of table) {
+    const list = kids.get(ppid) ?? [];
+    list.push(pid);
+    kids.set(ppid, list);
   }
   /** @type {number[]} */
   const found = [];
