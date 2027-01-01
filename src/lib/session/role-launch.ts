@@ -817,8 +817,17 @@ function serverConfigConfirms(store: LaunchRoleStore, config: unknown): boolean 
     .map((source: { info?: { agents?: Record<string, { system?: unknown } | undefined> } } | null) => source?.info?.agents?.[agent]?.system)
     .filter((system) => system !== undefined);
   const system = systems[systems.length - 1];
+  if (typeof system !== 'string') return false;
+  // OpenCode 2.5.1 and later trim what `{file:…}` holds (2.0.18 did not), so both
+  // sides take the same `String.prototype.trim()` OpenCode uses (Issue #5072). The
+  // launch's instructions are the V2 file byte for byte; the file is not read again.
+  // Nothing left after it is never "the same".
+  const answered = system.trim();
   // Compared by hash so nothing here holds on to the body.
-  return typeof system === 'string' && computeFingerprint(Buffer.from(system, 'utf8')) === prepared.artifact.artifactFingerprint;
+  return (
+    answered !== '' &&
+    computeFingerprint(Buffer.from(answered, 'utf8')) === computeFingerprint(Buffer.from(injection.instructions.trim(), 'utf8'))
+  );
 }
 
 /**
