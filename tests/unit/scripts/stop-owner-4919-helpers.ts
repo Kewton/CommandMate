@@ -367,6 +367,8 @@ export function makeBox(): Box {
     fs.copyFileSync(path.join(REPO_ROOT, 'scripts', name), copy);
     fs.chmodSync(copy, 0o755);
   }
+  // Issue #5054: this box is for the stop scripts; the check of open tasks is a stand-in, seen to by the 5054 tests.
+  executable(path.join(box.here, 'scripts/check-open-tasks.sh'), '#!/bin/bash\nexit 0\n');
   fs.writeFileSync(path.join(box.here, 'dist/server/server.js'), '// stub\n');
   fs.writeFileSync(path.join(root, 'proc.cjs'), PROC_JS);
   fs.writeFileSync(path.join(root, 'hide-cwd.cjs'), HIDE_CWD_JS);
