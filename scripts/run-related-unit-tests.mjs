@@ -191,6 +191,27 @@ export const MAX_GROUPS = 8;
  */
 export const SHARD_TMP_PREFIX = '/tmp/cms';
 
+/**
+ * The longest a signalled run waits for what it signalled to end before it
+ * removes the temp dirs (#4669): a vitest that ends late makes the work dir
+ * again to write its report. Shorter than the 5 s after which the gate SIGKILLs
+ * the whole group (gate-runner.ts SIGKILL_GRACE_MS).
+ */
+export const SIGNAL_WAIT_MS = 3000;
+
+/** How often that wait looks at the processes it waits for. */
+const SIGNAL_POLL_MS = 20;
+
+/** @param {number} pid */
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const LOG_PREFIX = 'run-related-unit-tests:';
 
 /**
@@ -1563,6 +1584,7 @@ async function listTests(argv, deps) {
  *   listWorktrees?: typeof listOtherWorktrees,
  *   split?: typeof splitLpt,
  *   mkdtemp?: (prefix: string) => string,
+ *   signalWaitMs?: number,
  * }} [deps]
  * @returns {Promise<number>} exit code
  */
@@ -1587,6 +1609,7 @@ export async function main(argv, deps = {}) {
   const listWorktrees = deps.listWorktrees ?? listOtherWorktrees;
   const split = deps.split ?? splitLpt;
   const mkdtemp = deps.mkdtemp ?? ((/** @type {string} */ prefix) => fs.mkdtempSync(prefix));
+  const signalWaitMs = deps.signalWaitMs ?? SIGNAL_WAIT_MS;
 
   if (Array.isArray(argv) && argv[0] === '--write-baseline') {
     return writeBaseline(argv.slice(1), { root, log, now: deps.now ?? (() => new Date()), readCache, readStore, readBaseline });
@@ -1699,15 +1722,33 @@ export async function main(argv, deps = {}) {
   // A gate that times out or is cancelled sends SIGTERM to the process group
   // (then SIGKILL). Node's default SIGTERM skips `finally`: pass it on to the
   // groups (they got it too when the whole group was signalled; this covers a
-  // signal sent to this process alone), remove the temp dirs, then die of it.
+  // signal sent to this process alone), wait at most SIGNAL_WAIT_MS for what was
+  // signalled to end (#4669), remove the temp dirs, then die of it. A second
+  // signal stops the wait.
+  /** The signal this run is ending of; null while none came. @type {NodeJS.Signals | null} */
+  let dying = null;
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let waiting;
+  const die = () => {
+    clearInterval(waiting);
+    cleanup();
+    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGINT', onSignal);
+    process.kill(process.pid, /** @type {NodeJS.Signals} */ (dying));
+  };
   /** @param {NodeJS.Signals} signal */
   const onSignal = (signal) => {
+    if (dying !== null) {
+      die();
+      return;
+    }
+    dying = signal;
+    const deadline = Date.now() + signalWaitMs;
+    const roots = /** @type {number[]} */ ([...children].map((c) => c.pid).filter((p) => typeof p === 'number'));
     // The workers too: a vitest killed alone can leave its pool worker behind
     // (seen 1 run in 5). Listed before anything is signalled, while the
     // workers are still the children of the groups' vitest.
-    const pids = descendantPids(
-      [...children].map((c) => c.pid).filter((p) => typeof p === 'number')
-    );
+    const pids = descendantPids(roots);
     for (const child of children) {
       try {
         child.kill('SIGTERM');
@@ -1722,10 +1763,15 @@ export async function main(argv, deps = {}) {
         // already gone
       }
     }
-    cleanup();
-    process.removeListener('SIGTERM', onSignal);
-    process.removeListener('SIGINT', onSignal);
-    process.kill(process.pid, signal);
+    // No group running: nothing to wait for.
+    if (roots.length === 0) {
+      die();
+      return;
+    }
+    const signalled = [...roots, ...pids];
+    waiting = setInterval(() => {
+      if (Date.now() >= deadline || !signalled.some(isAlive)) die();
+    }, SIGNAL_POLL_MS);
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
@@ -1776,7 +1822,14 @@ export async function main(argv, deps = {}) {
       const outcome = await runGroup({ cmd: vitestBin, args, cwd: root, env, logPath, onChild });
       return { files, reportPath, logPath, outcome, seconds: (Date.now() - started) / 1000 };
     });
-    const results = await Promise.all(runs);
+    let results;
+    try {
+      results = await Promise.all(runs);
+    } finally {
+      // Signalled: the groups ending is not a result. No summary, no record and no
+      // return (whose `finally` would take the listeners off): die() ends the process.
+      if (dying !== null) await new Promise(() => {});
+    }
 
     let failedAny = false;
     /** @type {string[]} */
