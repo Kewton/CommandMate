@@ -17,6 +17,7 @@ import { afterEach } from 'vitest';
 
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, assertSubprocessCompleted } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { walkTree } from '@tests/helpers/tolerant-walk';
 
 export const REPO_ROOT = path.resolve(__dirname, '../../..');
 const SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
@@ -260,13 +261,14 @@ export async function serverInPidFile(box: Box, fileAgeMs = 0): Promise<{ parent
 
 /** Every file of the checkout with its size and time, SQLite's own side files left out. */
 export function contentsOf(box: Box): string[] {
-  const walk = (dir: string): string[] =>
-    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) return walk(full);
-      if (/-(wal|shm)$/.test(entry.name) || entry.isSymbolicLink()) return [];
-      const stat = fs.statSync(full);
-      return [`${path.relative(box.project, full)} ${stat.size} ${stat.mtimeMs}`];
-    });
-  return walk(box.project).sort();
+  const lines: string[] = [];
+  walkTree(
+    box.project,
+    (full, name, stat) => {
+      if (stat.isDirectory() || stat.isSymbolicLink() || /-(wal|shm)$/.test(name)) return;
+      lines.push(`${path.relative(box.project, full)} ${stat.size} ${stat.mtimeMs}`);
+    },
+    { followSymlinks: false }
+  );
+  return lines.sort();
 }
