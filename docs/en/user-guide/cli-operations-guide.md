@@ -2557,6 +2557,7 @@ Write `<tool>=stop` in the server's environment variable `CM_AUTOYES_DIALOG_GATE
 that tool's confirmations or questions. It stays ON and leaves them to a person.
 
 How to write it depends on where. Each form below shows two examples: write only the one line you want.
+Write it in `.env` or with `export`, not both (with both, which one wins depends on how the server is started).
 
 **To paste into `.env`.** Put no quotes and no comment at the end of the line in `.env`: `scripts/start.sh` and `restart-nobuild.sh` read them as part of the value, and then **nothing is stopped**.
 
@@ -2593,8 +2594,8 @@ export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
 - **What it does not stop**: a person's answer (`respond`, the answer panel), CommandMate answering the trust confirmation
   during a launch, and the tool's own permission settings (a tool started to run without confirming still does)
 - **The one exception for a person's answer**: agy's strict answer (`respond --expect-screen antigravity-permission`) is refused
-  with `auto_yes_active` while Auto-Yes is ON, as before, for a stopped tool too. Run `--disable` first, or answer with a
-  `respond` without `--expect-screen`, or on screen
+  with `auto_yes_active` while Auto-Yes is ON, as before, for a stopped tool too. Run `--disable` first. For a stopped
+  tool only, a `respond` without `--expect-screen`, or an answer on screen, works as well
 
 **`legacy` is no longer accepted.** It is read as though it were not written (not turned into `enforce`), and the notice
 above appears once. Leaving it in does no harm. Only these two groups are affected; everyone else has nothing to do.

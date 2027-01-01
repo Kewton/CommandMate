@@ -3388,6 +3388,7 @@ commandmate auto-yes <worktree-id> --enable --answer-mode careful  # 質問は�
 ON のままでも答えず、人の回答に任せます。
 
 書き方は、書く場所で違います。どちらも例を 2 つ載せるので、使う方を 1 行だけ書いてください。
+`.env` と `export` のどちらか片方だけに書きます（両方に在ると、上げ方によって勝つ方が違います）。
 
 **`.env` に貼る形。** `.env` には引用符も行末の注釈も付けません。`scripts/start.sh`・`restart-nobuild.sh` はそれも値として読むので、付けると**止まりません**。
 
@@ -3423,7 +3424,7 @@ export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
 - **止めないもの**: 人の回答（`respond`・画面の回答欄）、起動の間の信頼の確認に CommandMate が答える動き、
   道具そのものの許可の設定（確認なしで動かす設定で起動した道具は、`stop` でも確認なしで動きます）
 - **人の回答の例外**: agy の厳格な回答（`respond --expect-screen antigravity-permission`）は、止めた道具でも Auto-Yes が ON の間は
-  今までどおり `auto_yes_active` で断ります。先に `--disable` するか、`--expect-screen` を付けない `respond` か画面で答えてください
+  今までどおり `auto_yes_active` で断ります。先に `--disable` してください。止めた道具の時だけは、`--expect-screen` を付けない `respond` か画面でも答えられます
 
 **`legacy` は廃止しました。** 書いていない物として読まれ（`enforce` に読み替えるのではありません）、上の知らせが 1 回出ます。
 残っていても害はありません。関わるのは次の 2 組だけで、ほかの人は何もしなくて構いません。

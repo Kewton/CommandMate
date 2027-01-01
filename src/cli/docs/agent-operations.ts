@@ -546,8 +546,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   option off screen are refused. While the instance's Auto-Yes is on,
   antigravity-permission is refused (auto_yes_active): run auto-yes <id>
   --disable first (the trust screen is answered either way). That holds for a
-  tool stopped with CM_AUTOYES_DIALOG_GATE too; respond without --expect-screen
-  answers it with Auto-Yes on. Retry with the
+  tool stopped with CM_AUTOYES_DIALOG_GATE too; for a stopped tool only, respond
+  without --expect-screen answers it with Auto-Yes on. Retry with the
   same --operation-id and arguments to read the result instead of sending
   twice; other arguments under a used id are operation_id_conflict (41).
   answeredBy in the record is self-reported by the CLI. Residual race: keys typed at the pane
@@ -637,8 +637,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   line and exit 0, 'ls' and 'instances' read AUTO_YES 'stopped', and 'wait'
   exits 10 with reason=stopped-by-operator. Answer with respond. It takes
   effect, and is undone, when the server restarts; to stop at once use
-  --disable. A misspelt entry stops nothing, and neither does one with quotes
-  or an end-of-line comment in .env. So after a restart check that the tool is
+  --disable. A misspelt entry stops nothing, and one with quotes or an
+  end-of-line comment in .env may stop nothing. So after a restart check that the tool is
   reported as stopped: turn Auto-Yes on and look for the 'Warning:' line that
   says it is stopped, or 'stopped' in ls. If neither appears, Auto-Yes starts
   answering: --disable at once. The server log names entries it could not read
