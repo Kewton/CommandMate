@@ -29,7 +29,8 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
   （ティアダウンの race。`Test Files N passed / Tests M passed` なのに exit 1 で、原因が
   `EnvironmentTeardownError` などの未処理 rejection 1 件だけ）。**負荷が下がってから
   `commandmatedev verify "$WT" --task "$TASK_ID" --gates <落ちたゲート>` で単独再実行し、再現しなければワーカー起因ではない**（契約で定義したゲートは task に紐づかないと見つからないので `--task` を付ける）
-  （2026-09-20 の #2771 で実測。原因は 2-4-2 の「差し替えの条件」にある mutex の非対称）
+  （2026-09-20 の #2771 で実測。原因は 2-4-2 の「差し替えの条件」にある mutex の非対称）。
+  **裁定で合格にしても task は `failed` のまま**（一部だけの run は task の状態を動かさない。#4978）。閉じるには `commandmatedev verify "$WT" --task "$TASK_ID"` を `--gates` なしで 1 回流す。流さないなら、次の `verify` に `--task` を付ける（付けないと、前の契約に付いて古い範囲で落ちることがある）。捨てる task は取り消す
 - **ワーカー起因ではない**: `scope` の違反が、すべて同じブランチの前の契約のコミットで入ったファイルであるもの
   （契約の書き方の誤り。`git show --name-only <この契約のコミット>` がすべて allow の中なら、ワーカー起因ではない。2-4 の和集合を参照）
 - **ワーカー起因ではない**: 依存先の未マージのブランチ（`origin/feature/<依存先>`）から worktree を切った item の `scope` 違反。scope は `origin/develop...HEAD` で裁定するので、依存先の変更ファイルが差分に入り、squash でマージされても develop を取り込むまで消えない。先に切るなら契約の `scope.allow` に依存先の変更ファイルも入れる。入れていなければ develop を取り込んでから `git diff --name-only origin/develop...HEAD` を allow と突き合わせて裁定し、再指示の回数に数えない
@@ -45,7 +46,7 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
   （#3479 から作業場所は OS の一時ディレクトリで、`$HOME` には作らない）。base が #3479 より古いブランチの
   テストが並行で動いていると現れ、このワーカー起因ではないことがある（2026-09-28 の 2 本並行の run。別の worktree の
   生きたテストのものは #2954 で `other` に分かれる）。`[unattributed]` で残ったら、
-  `commandmatedev verify "$WT" --task "$TASK_ID" --gates env-clean` を再実行して、その項目が消えていれば合格として扱う。
+  `commandmatedev verify "$WT" --task "$TASK_ID" --gates env-clean` を再実行して、その項目が消えていれば合格として扱う。裁定で合格にしても task は `failed` のまま。閉じるには `commandmatedev verify "$WT" --task "$TASK_ID"` を `--gates` なしで 1 回流す。流さないなら、次の `verify` に `--task` を付ける（付けないと、前の契約に付いて古い範囲で落ちることがある）。捨てる task は取り消す。
 
   **listeners の `mark=`**（#4433）: listener の行は `tcp/<port> <コマンド> pid=<n> mark=<語>[,<語>…] [<owner>]`。別 worktree のサーバーが免除されるのは起動の印が `verified` のときだけで（`ignored (attributed to another worktree)` に出る）、印を付けるのは `commandmate start --daemon` だけ。審判の UAT サーバー（`scripts/uat/run-server.sh`）は印なしで、今までどおり違反として上の手の裁定で扱う（印は Sprint 10 で run の所有権から設計する）。印の無いサーバーは兄弟の worktree のものでも、消えた listener（`-`）は `mark=verified` でも違反のまま。持ち主を確かめて override で扱う（docs/design/task-contract.md §2.6「`listeners` の起動の印」）。#4433 より前に取った基準の行（`-` の側）には `mark=` が無い。起動の途中で現れる語: 環境に印が無い `no-mark`（`absent`）、印のパスはあるが記録がまだ無い `record-unreadable`、書きかけ `record-malformed`（どれも違反のまま）。
 
@@ -85,6 +86,7 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
   （`work-evidence` と `scope` も一緒に走る）
 - 再実行が PASS で、かつ 3-3 の確認で「最後のコミットが検証の開始より前・作業ツリーに変更なし」なら、合格として扱う。
   **再指示・切替の回数には数えない**。裁定の根拠は PR の Test plan と summary に書く
+- 裁定で合格にしても task は `failed` のまま。閉じるには `commandmatedev verify "$WT" --task "$TASK_ID"` を `--gates` なしで 1 回流す。流さないなら、次の `verify` に `--task` を付ける（付けないと、前の契約に付いて古い範囲で落ちることがある）。捨てる task は取り消す
 - 再実行でも落ちたら、残っている違反について、下のワーカー起因の判定に戻る
 - #2605 がこの形だった: 検証の開始は 01:28、合図は 01:33。再実行は PASS で、コミットも変わっていなかった
 
@@ -97,7 +99,7 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
 
 ## 3-3 検証の run を cancel すると task も終わる
 
-検証の run を cancel（`POST /api/worktrees/:id/verify/runs/:runId/cancel`）すると、紐づいた task も `cancelled` で終わる。それ以後の検証は task に紐づかず、scope は SKIP、env-clean はベースライン無しの ERROR、ゲートは verify.yaml 全部になって exit 20 になる。途中の状態を見た検証は cancel せずに終わらせ、裁定に使わない。cancel したら、scope（`git diff --name-only origin/develop...HEAD` を allow / deny と照合）と env-clean は手で照合すると決めてから進める。CLI の `wait` や `verify` を止めてもサーバー側の run は止まらない（同じ worktree の次の検証は `already in progress` になる）。
+契約が求める全部を流した run を cancel（`POST /api/worktrees/:id/verify/runs/:runId/cancel`）すると、紐づいた task も `cancelled` で終わる。それ以後の検証は task に紐づかず、scope は SKIP、env-clean はベースライン無しの ERROR、ゲートは verify.yaml 全部になって exit 20 になる。途中の状態を見た検証は cancel せずに終わらせ、裁定に使わない。cancel したら、scope（`git diff --name-only origin/develop...HEAD` を allow / deny と照合）と env-clean は手で照合すると決めてから進める。一部だけの run の cancel では task は動かない。CLI の `wait` や `verify` を止めてもサーバー側の run は止まらない（同じ worktree の次の検証は `already in progress` になる）。
 
 ## 3-4 3 の対応
 

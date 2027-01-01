@@ -611,7 +611,8 @@ commandmate wait <worktree-id> --fail-on-upstream-fault  # 上流障害で compo
 `wait` の成功条件を「エージェントが止まった」から「**検証に合格した**」へ引き上げます。
 
 - `--verify`: 全ゲート（work-evidence + `.commandmate/verify.yaml` の宣言ゲート）を実行
-- `--require-work`: work-evidence ゲートのみ実行。全ゲートを回す前の安価な事前確認に使う
+- `--require-work`: work-evidence ゲートのみ実行。全ゲートを回す前の安価な事前確認に使う。
+  契約が求めるゲートの一部だけの run なので、合格でも不合格でも task の状態は動かない（契約が求める全部が work-evidence だけのときは動く。[verify --gates と task の状態](#wait---verify-との連携)）
 - 両方を同時指定してもエラーにはならない。work-evidence は常に全ゲートに含まれるため `--verify` が包含する
 - **opencode を名指しした run だけ、work-evidence に第 2 の証跡が加わる（Issue #2043）**。
   git が「コミットも未コミット変更も無い」と判定した**その分岐でのみ**、opencode 自身の diff 台帳を参照し、
@@ -1829,7 +1830,7 @@ commandmate verify init --cwd <path> --json            # 対象リポジトリ�
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
-| `--gates <id1,id2>` | 実行するゲートID（カンマ区切り） | work-evidence + 宣言された全ゲート |
+| `--gates <id1,id2>` | 実行するゲートID（カンマ区切り）。契約が求める全部を流したときだけ task の状態が動く。一部だけの結果は run の記録に残る | work-evidence + 宣言された全ゲート |
 | `--instance <id>` | run を紐づけるエージェントインスタンスID | なし（worktree 単位の run） |
 | `--timeout <sec>` | ポーリングを打ち切るまでの秒数。開始の POST の前から数え、開始の POST と run の取得も含め、応答しない取得は期限で打ち切って exit 124（Issue #3983）。期限の直前に終わった run も判定を返すよう、最後の 1 回は期限の時刻に読む（期限の 2 秒前より後に始まる読みは期限の 2 秒後まで待つ） | 無制限 |
 | `--json` | run と gate results を stdout に JSON 出力 | 無効 |
@@ -2421,7 +2422,15 @@ commandmate wait <id> --on-prompt human --verify   # 合格 0 / 不合格 20 / �
 commandmate task show "$TASK"                      # succeeded / failed / not_started
 ```
 
-`verify --gates` を明示した場合は契約より明示指定が優先されます。
+`verify --gates` を明示した場合は契約より明示指定が優先されます（契約の `success.*` が求める組み込みゲートは、
+名指ししなくても走ります）。
+
+**task の状態が動くのは、契約が求める全部のゲートを流した run だけです**（Issue #4978）。`verify --gates`・
+`wait --require-work`・画面の「落ちたゲートだけ流し直す」で一部だけを流した run は、合格・不合格・作業証跡ゼロ・
+中止・判定不能のどれで終わっても task の状態を動かさず、結果は run の記録（`verify show` / `verify history`）と
+終了コードに残ります。「全部」は契約の `verify.gates`（無ければ宣言された全ゲート）と、契約か verify.yaml が
+求める組み込みゲートです。全部を名指しした run は、名指しなしの run と同じに扱います。落ちたゲートだけを
+流し直して合格しても task は `failed` のままなので、`succeeded` にするには `--gates` なしで流してください。
 
 契約ファイルは検証ゲートの変更集合から除外されるため、worktree に置いたまま（未コミットでも）`send` できます。詳細は [契約ファイルは作業証跡に数えない](#契約ファイルは作業証跡に数えない)。
 

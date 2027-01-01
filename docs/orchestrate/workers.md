@@ -265,14 +265,16 @@ exit 10 にもならない）。
 退避手順:
 
 ```bash
-# 完了検出を経由せずゲートだけ回す（--gates を渡すと scope が選択されず exit 99 に落ちない）
+# 完了検出を経由せずゲートだけ回す（work-evidence と scope は、付いた task の契約が求めれば名指ししなくても走る）
 commandmatedev verify "$WT" --gates token-discipline,control-chars,claudemd-size,route-exports,\
 build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 ```
 
 この一覧は `.commandmate/verify.yaml` の宣言ゲートと同じ集合にする（`tests/unit/tasks/orchestrate-lint-sh-gate-3478.test.ts` が固定。入れないゲートは理由つきでそのテストの除外に書く）。
 
-このとき `work-evidence` と `scope` は落ちるので、**オーケストレーターが手で照合する**
+task の状態が動くのは、契約が求める物を全部含む run だけ（#4978）。足りない run の結果は run の記録と exit code で見る。
+
+`work-evidence` と `scope` の行が `GATE` の出力に無いとき（契約の付いた task が無い・契約が求めていない）は、**オーケストレーターが手で照合する**
 （commits ≥ 1 かつ作業ツリークリーン／`git diff --name-only origin/develop...HEAD` を契約の
 `allow` と `deny` に突き合わせる）。ワーカーが完了しているかは commits と作業ツリーの状態で見る。
 
