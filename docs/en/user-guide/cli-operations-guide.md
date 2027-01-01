@@ -1836,7 +1836,8 @@ run even when you do not name them).
 as it was however it ends (passed, failed, no work evidence, cancelled, no verdict). Its result stays in
 the run record (`verify show` / `verify history`) and the exit code. "Every gate" is the contract's
 `verify.gates` (every declared gate when it lists none) plus the built-in gates the contract or verify.yaml
-requires; naming all of them is the same as naming none. Re-running only the failed gates and passing
+requires. As far as moving the task goes, a run that names all of them is the same as a run that names none
+(except when verify.yaml cannot be read: then only a run that names none moves the task). Re-running only the failed gates and passing
 leaves the task `failed`, so run without `--gates` to get it to `succeeded`.
 
 Contract files are excluded from a verification gate's change set, so they can be sent while sitting

@@ -272,9 +272,9 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 
 この一覧は `.commandmate/verify.yaml` の宣言ゲートと同じ集合にする（`tests/unit/tasks/orchestrate-lint-sh-gate-3478.test.ts` が固定。入れないゲートは理由つきでそのテストの除外に書く）。
 
-task の状態が動くのは、契約が求める物を全部含む run だけ（#4978）。足りない run の結果は run の記録と exit code で見る。
+task の状態が動くのは、契約が求める物を全部含む run だけ（#4978）。足りない run の結果は run の記録と exit code で見る。既定の契約は `unit-related` を足しているので、この一覧だけでは全部にならず、全部合格しても task は開いたまま残る。閉じるには `commandmatedev verify "$WT" --task "$TASK_ID"` を `--gates` なしで 1 回流す。捨てる task は取り消す。
 
-`work-evidence` と `scope` の行が `GATE` の出力に無いとき（契約の付いた task が無い・契約が求めていない）は、**オーケストレーターが手で照合する**
+`work-evidence` と `scope` の行が `GATE` の出力に無いとき、または `SKIP` のとき（契約の付いた task が無い・付いた task が閉じている・契約が求めていない）は、**オーケストレーターが手で照合する**
 （commits ≥ 1 かつ作業ツリークリーン／`git diff --name-only origin/develop...HEAD` を契約の
 `allow` と `deny` に突き合わせる）。ワーカーが完了しているかは commits と作業ツリーの状態で見る。
 

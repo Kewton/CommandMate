@@ -175,7 +175,7 @@ interface ContractShape {
 const PAST = { created: 1_000, started: 2_000, updated: 3_000, finished: 4_000, run: 900 };
 
 /** A task with every column set to a value no run would write, and one event already in its log. */
-function seedTask(before: BeforeStatus, contract: ContractShape = {}): string {
+function seedTask(before: BeforeStatus | 'verifying', contract: ContractShape = {}): string {
   const { id } = createTask(db, {
     worktreeId: WT_ID,
     cliToolId: 'claude',
@@ -189,7 +189,7 @@ function seedTask(before: BeforeStatus, contract: ContractShape = {}): string {
     status: 'running',
   });
   insertTaskEvent(db, { taskId: id, event: 'message_sent', fromStatus: 'pending', toStatus: 'running', createdAt: PAST.started });
-  const open = before === 'running' || before === 'waiting_input';
+  const open = before === 'running' || before === 'waiting_input' || before === 'verifying';
   db.prepare(
     'UPDATE tasks SET status = ?, created_at = ?, started_at = ?, updated_at = ?, finished_at = ?, last_verification_run_id = ? WHERE id = ?'
   ).run(before, PAST.created, PAST.started, PAST.updated, open ? null : PAST.finished, PAST.run, id);
@@ -477,13 +477,19 @@ describe('while and after a run of a part', () => {
   });
 
   it('after a part passed, a run that names no task still finds the contract and judges its scope', async () => {
-    const repo = createRepo(verifyYaml(ABC));
+    const repo = createRepo(verifyYaml(ABC), 'none');
     const taskId = seedTask('running', { ...LIST_AB, allow: 'allowed/**' });
-    writeFileSync(join(repo, '.commandmate', 'verify.yaml'), verifyYaml(ABC));
-    // The part: judged against the same scope, so it is red, and the task still does not move.
+    mkdirSync(join(repo, 'allowed'));
+    writeFileSync(join(repo, 'allowed', 'work.txt'), 'agent output\n');
     const part = await observe({ repo, taskId, gateIds: ['a'] });
-    expect(part).toMatchObject({ task: 'untouched', events: [] });
+    expect(part).toStrictEqual({
+      run: { status: 'passed', task: 'this-task', gates: ['work-evidence:passed', 'scope:passed', 'a:passed'] },
+      push: ['this-task passed'],
+      task: 'untouched',
+      events: [],
+    });
 
+    writeFileSync(join(repo, 'outside.txt'), 'not in the allow list\n');
     const full = await observe({ repo, taskId });
     expect(full.run).toEqual({
       status: 'failed',
@@ -491,6 +497,31 @@ describe('while and after a run of a part', () => {
       gates: ['work-evidence:passed', 'scope:failed', 'a:passed', 'b:passed'],
     });
     expect(full.task).toMatchObject({ status: 'failed' });
+  });
+});
+
+describe('a task left in `verifying` by a server that died mid-run', () => {
+  it('a part that passed leaves it there', async () => {
+    const repo = createRepo(verifyYaml(ABC));
+    const taskId = seedTask('verifying', LIST_AB);
+    expect(await observe({ repo, taskId, gateIds: ['a'] })).toStrictEqual({
+      run: { status: 'passed', task: 'this-task', gates: ['work-evidence:passed', 'scope:passed', 'a:passed'] },
+      push: ['this-task passed'],
+      task: 'untouched',
+      events: [],
+    });
+  });
+
+  it('a run of everything the contract asks for closes it', async () => {
+    const repo = createRepo(verifyYaml(ABC));
+    const taskId = seedTask('verifying', LIST_AB);
+    expect(await observe({ repo, taskId, gateIds: ['a', 'b'] })).toStrictEqual({
+      run: { status: 'passed', task: 'this-task', gates: ['work-evidence:passed', 'scope:passed', 'a:passed', 'b:passed'] },
+      push: ['this-task passed'],
+      task: { status: 'succeeded', lastRun: 'this-run', startedAt: 'kept', updatedAt: 'stamped', finishedAt: 'stamped' },
+      // Already `verifying`, so the start is refused; the verdict still applies.
+      events: ['verify_started verifying>refused this-run', 'verify_passed verifying>succeeded this-run'],
+    });
   });
 });
 
