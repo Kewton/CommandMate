@@ -202,6 +202,9 @@ export const SIGNAL_WAIT_MS = 3000;
 /** How often that wait looks at the processes it waits for. */
 const SIGNAL_POLL_MS = 20;
 
+/** The longest one `ps` may take: the first is read before the wait, inside the gate's 5 s (#4669). */
+const PS_TIMEOUT_MS = 1000;
+
 /** @param {number} pid */
 function isAlive(pid) {
   try {
@@ -1723,8 +1726,16 @@ export async function main(argv, deps = {}) {
   // (then SIGKILL). Node's default SIGTERM skips `finally`: pass it on to the
   // groups (they got it too when the whole group was signalled; this covers a
   // signal sent to this process alone), wait at most SIGNAL_WAIT_MS for what was
-  // signalled, and for the orphans of this process group, to end (#4669), remove
-  // the temp dirs, then die of it. A second signal stops the wait.
+  // signalled, and for the orphans of this process group and what is under them,
+  // to end (#4669), remove the temp dirs, then die of it. A second signal stops
+  // the wait; under `npm run`, the signal npm passes on reads as one.
+  // Not covered, and left behind or cut short:
+  // - a process that moved to another group and lost its parents before a look;
+  // - a `ps` that fails (only the groups and their descendants are waited for), or
+  //   one that does not end on SIGTERM (the gate SIGKILLs the run: every dir stays);
+  // - orphans that are not pid 1's (a subreaper), so they are not seen as orphans;
+  // - what is still written when the limit passes, and a removal that outlasts the
+  //   gate's 5 s after it.
   /** The signal this run is ending of; null while none came. @type {NodeJS.Signals | null} */
   let dying = null;
   /** A group has been started: before that there is nothing to wait for. */
@@ -1769,13 +1780,21 @@ export async function main(argv, deps = {}) {
     // A signal to the whole group (the gate's) can end a vitest before `ps` is
     // read: its children are then pid 1's and no longer its descendants. They are
     // waited for, not signalled.
-    const awaited = [...new Set([...roots, ...pids, ...orphansOfOwnGroup(table)])];
+    let awaited = [...new Set([...roots, ...pids, ...orphansOfOwnGroup(table)])];
     if (!groupStarted || awaited.length === 0) {
       die();
       return;
     }
     waiting = setInterval(() => {
-      if (Date.now() >= deadline || !awaited.some(isAlive)) die();
+      const left = deadline - Date.now();
+      if (left > 0) {
+        if (awaited.some(isAlive)) return;
+        // All that was known is gone: one born or orphaned since is pid 1's now. A
+        // process of this group only comes from a live one of it, so none found is none left.
+        awaited = orphansOfOwnGroup(processTable(Math.min(PS_TIMEOUT_MS, left)));
+        if (awaited.length > 0) return;
+      }
+      die();
     }, SIGNAL_POLL_MS);
   };
   process.on('SIGTERM', onSignal);
@@ -1900,11 +1919,12 @@ export async function main(argv, deps = {}) {
  * One `ps` snapshot of every process. Empty when `ps` cannot be run: the gate
  * signals the whole process group anyway.
  *
+ * @param {number} [timeout] ms
  * @returns {{ pid: number, ppid: number, pgid: number }[]}
  */
-function processTable() {
+function processTable(timeout = PS_TIMEOUT_MS) {
   try {
-    const out = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf-8', timeout: 5000 });
+    const out = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf-8', timeout });
     return out
       .split('\n')
       .map((line) => {
@@ -1918,9 +1938,9 @@ function processTable() {
 }
 
 /**
- * The processes of this process's group whose parent is gone (pid 1's), this
- * process and its ancestors left out: a shell around the run may be pid 1's too,
- * and it waits for the run.
+ * The processes of this process's group whose parent is gone (pid 1's), and all
+ * that is under them, in whatever group. This process and its ancestors are left
+ * out: a shell around the run may be pid 1's too, and it waits for the run.
  *
  * @param {ReturnType<typeof processTable>} table
  * @returns {number[]}
@@ -1932,7 +1952,8 @@ function orphansOfOwnGroup(table) {
   /** @type {Set<number>} */
   const lineage = new Set();
   for (let next = byPid.get(self.pid); next && !lineage.has(next.pid); next = byPid.get(next.ppid)) lineage.add(next.pid);
-  return table.filter(({ pid, ppid, pgid }) => pgid === self.pgid && ppid === 1 && !lineage.has(pid)).map(({ pid }) => pid);
+  const orphans = table.filter(({ pid, ppid, pgid }) => pgid === self.pgid && ppid === 1 && !lineage.has(pid)).map(({ pid }) => pid);
+  return [...orphans, ...descendantPids(orphans, table)];
 }
 
 /**
