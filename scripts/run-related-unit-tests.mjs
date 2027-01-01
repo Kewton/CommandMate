@@ -1731,8 +1731,13 @@ export async function main(argv, deps = {}) {
   // the wait; under `npm run`, the signal npm passes on reads as one.
   // Not covered, and left behind or cut short:
   // - a process that moved to another group and lost its parents before a look;
-  // - a `ps` that fails (only the groups and their descendants are waited for), or
-  //   one that does not end on SIGTERM (the gate SIGKILLs the run: every dir stays);
+  // - a first `ps` that fails or is over PS_TIMEOUT_MS (1 s), with the signal to
+  //   this process alone (the gate's, to the whole group, reaches the workers
+  //   itself): the descendants are unknown, so the workers get no SIGTERM and may
+  //   live on; the groups' vitest get it and are waited for. The limit was 5 s, so
+  //   a `ps` answering in 1-5 s did reach them: 1 s is to clean up before the
+  //   gate's SIGKILL, 5 s after its signal. A later read that fails ends the wait;
+  // - a `ps` that does not end on SIGTERM (the gate SIGKILLs the run: every dir stays);
   // - orphans that are not pid 1's (a subreaper), so they are not seen as orphans;
   // - what is still written when the limit passes, and a removal that outlasts the
   //   gate's 5 s after it.

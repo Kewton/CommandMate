@@ -121,7 +121,9 @@ if (mode === 'finish') {
  * (`heard<role>`), and count their times from the moment the test says it sends (`go`), so one that no signal
  * reaches keeps the same time. W ends at 250 ms; the last one writes at 600 ms (twice: 800 ms).
  * FAKE_FORM: `dies`; `born-after`: W starts C at 120 ms; `pre`: V ends before the signal; `moved`: as `pre`,
- * and C leads a process group of its own; `twice`: as `born-after`, and C starts D at 500 ms and ends.
+ * and C leads a process group of its own; `twice`: as `born-after`, and C starts D at 500 ms and ends;
+ * `under-orphan`: as `born-after`, C starts D in a group of its own at once, W ends when D is there (not by
+ * the clock), and C and D write 1500 ms and 1900 ms after that.
  */
 const TREE = `
 import fs from 'node:fs';
@@ -134,11 +136,11 @@ const args = process.argv.slice(2);
 const report = args.find((a) => a.startsWith('--outputFile.json=')).slice('--outputFile.json='.length);
 const isB = args.includes('tests/unit/b.test.ts');
 const mark = (name) => fs.writeFileSync(path.join(ctl, name + '-' + process.pid), String(process.pid));
-const after = (ms, then) => {
+const after = (ms, then, from = 'go') => {
   const poll = setInterval(() => {
-    if (!fs.existsSync(path.join(ctl, 'go'))) return;
+    if (!fs.existsSync(path.join(ctl, from))) return;
     clearInterval(poll);
-    setTimeout(then, Math.max(0, Number(fs.readFileSync(path.join(ctl, 'go'), 'utf8')) + ms - Date.now()));
+    setTimeout(then, Math.max(0, Number(fs.readFileSync(path.join(ctl, from), 'utf8')) + ms - Date.now()));
   }, 5);
 };
 const start = (next, detached = false) =>
@@ -150,7 +152,8 @@ const writeLast = () => {
   mark('done');
   process.exit(0);
 };
-const late = form === 'born-after' || form === 'twice';
+const under = form === 'under-orphan';
+const late = form === 'born-after' || form === 'twice' || under;
 // A fake that no one stops ends by itself.
 setTimeout(() => process.exit(3), 120_000);
 if (role !== 'V') for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => mark('heard' + role));
@@ -170,7 +173,21 @@ if (isB) {
   } else {
     start('C', form === 'moved');
   }
-  after(250, () => process.exit(0));
+  if (under) {
+    // Not by the clock: the look that follows W must find D there, on a slow machine too.
+    setInterval(() => {
+      if (!fs.existsSync(path.join(ctl, 'd-ready'))) return;
+      fs.writeFileSync(path.join(ctl, 'w-end.tmp'), String(Date.now()));
+      fs.renameSync(path.join(ctl, 'w-end.tmp'), path.join(ctl, 'w-end'));
+      process.exit(0);
+    }, 5);
+  } else {
+    after(250, () => process.exit(0));
+  }
+} else if (under) {
+  if (role === 'C') start('D', true);
+  else fs.writeFileSync(path.join(ctl, 'd-ready'), '');
+  after(role === 'C' ? 1500 : 1900, writeLast, 'w-end');
 } else if (role === 'C' && form === 'twice') {
   after(500, () => { start('D'); process.exit(0); });
 } else if (role === 'C') {
@@ -317,7 +334,7 @@ interface Started {
   stderr: () => string;
 }
 
-type Form = 'dies' | 'born-after' | 'pre' | 'moved' | 'twice';
+type Form = 'dies' | 'born-after' | 'pre' | 'moved' | 'twice' | 'under-orphan';
 
 interface Config {
   mode: 'late' | 'ignore' | 'grandchild' | 'orphan' | 'finish' | 'no-group' | 'tree';
@@ -614,6 +631,8 @@ const TREE_ROWS: [string, TreeRow][] = [
   ),
   // One look after the first is not enough here: D is born after it.
   ['先に赤: 形 5 2 の C が、さらに後で D を起こして終わる × 全部 TERM', { form: 'twice', signal: 'SIGTERM', toGroup: true, unheard: true }],
+  // The look after the first finds a live orphan C: D, in another group, is found only under it.
+  ['対照: 形 6 読み直しで見つけた生きた孤児の下に、別の組の D が居る × 全部 TERM', { form: 'under-orphan', signal: 'SIGTERM', toGroup: true, unheard: true }],
 ];
 
 describe('#4669 形と送り方: 下の物が書き終えるまで待つ', () => {
@@ -629,7 +648,8 @@ describe('#4669 形と送り方: 下の物が書き終えるまで待つ', () =>
     fs.renameSync(path.join(ctl, 'go.tmp'), path.join(ctl, 'go'));
     await endedBy(run, signal, toGroup ? -run.pid : run.pid);
     // The last writer has written and all have ended before the leftovers are read.
-    expect(await until(() => marks('done').length === 1 && fakePids().every((pid) => !alive(pid)))).toBe(true);
+    const writers = form === 'under-orphan' ? 2 : 1;
+    expect(await until(() => marks('done').length === writers && fakePids().every((pid) => !alive(pid)))).toBe(true);
     expect(leftovers()).toEqual([]);
     expectNoJudgement(run);
     if (unheard) expect([...marks('heardC'), ...marks('heardD')]).toEqual([]);
