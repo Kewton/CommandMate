@@ -3,10 +3,10 @@
  *
  * `/current-output` answers 500, from the moment the screen opens or after it has
  * been read. jsdom has no layout, so what is measured here is where the line
- * lands: on nothing (the connection badge, an open search bar, the composer's
- * target line, the header, the input), its words whole inside it, the terminal's
- * last row still in view, and the terminal back to its height once the screen is
- * read again.
+ * lands: on nothing (an open search bar, the composer's target line, the header,
+ * the input), its words whole inside it, and the terminal's last row in view once
+ * the screen is read. In the runs that had read it before: clear of the connection
+ * badge too, and the terminal back to its height once it is read again.
  *
  * The last row is looked at on claude and codex panes only: opencode's pane is
  * `disableAutoFollow` (a full-screen TUI read from the top).
