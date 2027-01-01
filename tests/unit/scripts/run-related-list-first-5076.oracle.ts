@@ -7,7 +7,7 @@
  *   - a test that reaches, by imports inside tests/, a file whose text holds the path is in both lists
  *   - through helpers the path is the only word: a helper holding just the parent directory names nothing
  *   - a file nothing imports names nothing
- *   - edited, deleted, renamed (the old path) and added files are all "changed"
+ *   - edited, deleted, renamed (the old path and the new one) and added files are all "changed"
  */
 
 import type { TableRow } from '../../helpers/table-test';
@@ -30,7 +30,8 @@ export const REACHES = {
 } as const;
 export type Reach = keyof typeof REACHES;
 
-export const CHANGES = ['untouched', 'edited', 'deleted', 'renamed', 'added'] as const;
+/** `renamed`: TARGET is the old name of the rename. `renamed-to`: TARGET is the new one. */
+export const CHANGES = ['untouched', 'edited', 'deleted', 'renamed', 'added', 'renamed-to'] as const;
 export type Change = (typeof CHANGES)[number];
 
 export const MOUTHS = ['first', 'selfcheck'] as const;
@@ -112,10 +113,26 @@ export const IMPORT_FORMS: readonly ImportForm[] = [
   { label: 'export from', statement: "export { x } from './h/again';", holder: 'tests/unit/forms/h/again.ts', followed: true },
   { label: 'a json file by its name', statement: "import data from './h/data.json';", holder: 'tests/unit/forms/h/data.json', followed: true },
   { label: 'up and into tests/helpers', statement: "import { x } from '../../helpers/shared';", holder: 'tests/helpers/shared.ts', followed: true },
+  { label: 'double quotes', statement: 'import { x } from "./h/double";', holder: 'tests/unit/forms/h/double.ts', followed: true },
+  { label: 'braces over several lines', statement: "import {\n  x,\n  y,\n} from './h/lines';", holder: 'tests/unit/forms/h/lines.ts', followed: true },
   { label: 'out of tests/', statement: "import { x } from '../../../scripts/outside.mjs';", holder: 'scripts/outside.mjs', followed: false },
   { label: 'the @/ alias', statement: "import { x } from '@/outside';", holder: 'src/outside.ts', followed: false },
   { label: 'a file that is not there', statement: "import { x } from './h/nowhere';", holder: null, followed: false },
 ];
+
+/** The list of a diff that names nothing and changes no test: what is there whatever the diff is. */
+export const ALWAYS: readonly string[] = [GUARD, WALKER];
+export const NO_DIFF_COUNTS = 'changed=0 guards=1 walk=1 named=0 via=0 files=2';
+
+/** A test that holds the union diff's path in its own text and reaches it through a helper too: named, not via. */
+export const BOTH = 'tests/unit/union/both.test.ts';
+export const BOTH_COUNTS = 'changed=3 guards=1 walk=1 named=2 via=1 files=7';
+
+/** The union fixture's helper: `UNION.via` imports it, and no file holds its path. */
+export const UNNAMED_HELPER = 'tests/unit/union/h/thing.ts';
+
+/** A test path xargs would split. */
+export const SPLIT_PATH = 'tests/unit/guards/a b.test.ts';
 
 /** #4923: these three read the script through a helper and do not name it themselves. */
 export const REAL_TARGET = 'scripts/agent-health/product/lib.sh';

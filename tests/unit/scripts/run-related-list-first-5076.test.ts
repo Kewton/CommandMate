@@ -24,20 +24,26 @@ import { defineTableTest } from '@tests/helpers/table-test';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import * as related from '../../../scripts/run-related-unit-tests.mjs';
 import {
+  ALWAYS,
+  BOTH,
+  BOTH_COUNTS,
   CHANGES,
   GATE_SET,
   GUARD,
   IMPORT_FORMS,
   LAST_LINE,
   MOUTHS,
+  NO_DIFF_COUNTS,
   OLD_SELFCHECK_LIST,
   REACHES,
   REAL_TARGET,
   REAL_THREE,
+  SPLIT_PATH,
   TARGET,
   UNION,
   UNION_COUNTS,
   UNION_LIST,
+  UNNAMED_HELPER,
   VIA_ADDED,
   WALKER,
   reachOracle,
@@ -244,6 +250,12 @@ function change(kind: Change): void {
     git(repo, 'branch', '-f', 'base');
     put(repo, TARGET, 'fresh() { :; }\n');
   }
+  if (kind === 'renamed-to') {
+    git(repo, 'mv', TARGET, 'scripts/product/former.sh');
+    commit(repo);
+    git(repo, 'branch', '-f', 'base');
+    git(repo, 'mv', 'scripts/product/former.sh', TARGET);
+  }
   commit(repo);
 }
 
@@ -326,6 +338,67 @@ describe('#5076 A2・A3・A4・A6: 一覧の中身と数', () => {
   });
 });
 
+describe('#5076 差の形ごとの first の中身と、重ねて数えないこと', () => {
+  it('base の側だけが変えたファイルを名指す試験は入らない（分かれ目と比べる）', async () => {
+    fs.appendFileSync(path.join(repo, UNION.file), 'more() { :; }\n');
+    commit(repo);
+    git(repo, 'branch', '-f', 'base');
+    git(repo, 'reset', '-q', '--hard', 'HEAD~1');
+    put(repo, 'docs/notes.md', 'more\n');
+    commit(repo);
+    const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(ALWAYS);
+  });
+
+  it('差が 0（HEAD = base）なら、guards と木を歩く試験だけで exit 0', async () => {
+    const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(ALWAYS);
+    expect(answer.stderr).toContain(NO_DIFF_COUNTS);
+  });
+
+  it('変えた補助を import するだけで、道の字が無い試験は入らない', async () => {
+    fs.appendFileSync(path.join(repo, UNNAMED_HELPER), '// more\n');
+    commit(repo);
+    expect(fs.readFileSync(path.join(repo, UNION.via), 'utf8')).toContain('./h/thing');
+    const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(ALWAYS);
+  });
+
+  it('first: 自分の字にも補助にも道が在る試験は named に数え、via= に重ねない', async () => {
+    put(repo, BOTH, `// ${UNION.file}\n${imports('./h/thing')}`);
+    commit(repo);
+    git(repo, 'branch', '-f', 'base');
+    unionDiff();
+    const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(sorted([...UNION_LIST, BOTH]));
+    expect(answer.stderr).toContain(BOTH_COUNTS);
+  });
+
+  it('selfcheck: 関係の集合にも在る試験は、via= に重ねない', async () => {
+    change('edited');
+    const answer = await ask(SELFCHECK, { collectSet: async () => [REACHES['one-hop']] });
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(sorted([...OLD_SELFCHECK_LIST, ...VIA_ADDED]));
+    expect(answer.stderr).toMatch(/ related=1 .* union=9 .* via=4$/);
+  });
+
+  it('docs/ の未コミットは止めず、一覧は同じで、stderr に note の行と first の行', async () => {
+    unionDiff();
+    put(repo, 'docs/notes.md', 'dirty\n');
+    const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(UNION_LIST);
+    const lines = answer.stderr.split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('note: 1 uncommitted path(s) outside src/, tests/, scripts/: docs/notes.md');
+    expect(lines[1]).toContain('first base=base ');
+  });
+});
+
 describe('#5076 A2: tests/ の中の import をたどる', () => {
   const viaHelpers = (root: string, paths: string[]): string[] => {
     expect(typeof api.findTestsNamingViaHelpers, 'findTestsNamingViaHelpers is exported').toBe('function');
@@ -337,6 +410,13 @@ describe('#5076 A2: tests/ の中の import をたどる', () => {
     put(root, 'tests/unit/forms/form.test.ts', `${statement}\n`);
     if (holder) put(root, holder, holder.endsWith('.json') ? JSON.stringify({ script: TARGET }) : `// ${TARGET}\n`);
     expect(viaHelpers(root, [TARGET])).toEqual(followed ? ['tests/unit/forms/form.test.ts'] : []);
+  });
+
+  it('道を 2 つ渡して、2 つ目だけが当たる', () => {
+    const root = tempDir('cm-list-first-5076-second-');
+    put(root, 'tests/unit/second/form.test.ts', imports('./h'));
+    put(root, 'tests/unit/second/h.ts', names(TARGET));
+    expect(viaHelpers(root, ['scripts/nowhere.sh', TARGET])).toEqual(['tests/unit/second/form.test.ts']);
   });
 
   it('先に赤: 2 本の試験が同じ補助を読んでも、どのファイルも 1 回の呼び出しで 1 度だけ読む', () => {
@@ -449,6 +529,27 @@ describe('#5076 A5: 一覧を作れない時は、stdout に何も出さず 0 �
     const answer = await ask(FIRST);
     refused(answer, 2, /list-first: .*ignored-data\.json/);
     expect(answer.stderr).not.toContain('first base=');
+  });
+
+  it('xargs が割る道が在れば exit 2', async () => {
+    put(repo, SPLIT_PATH, '// a guard\n');
+    commit(repo);
+    refused(await ask(FIRST), 2, /list-first: a path xargs would split: .*a b\.test\.ts/);
+  });
+
+  it.skipIf(AS_ROOT)('開けない補助のフォルダーは「無い」と読まず、exit 2', async () => {
+    // Outside tests/unit, which is listed as a whole: only the walk through the import meets the directory.
+    put(repo, REACHES['one-hop'], "import data from '../../helpers/ignored-dir/data.json';\nvoid data;\n");
+    commit(repo);
+    const dir = path.join(repo, 'tests/helpers/ignored-dir');
+    put(repo, 'tests/helpers/ignored-dir/data.json', '{}\n');
+    change('edited');
+    fs.chmodSync(dir, 0o000);
+    try {
+      refused(await ask(FIRST), 2, /list-first: cannot read tests\/helpers\/ignored-dir\/data\.json/);
+    } finally {
+      fs.chmodSync(dir, 0o755);
+    }
   });
 
   it.skipIf(AS_ROOT)('先に赤: 読めない補助は --list-selfcheck も exit 2', async () => {
