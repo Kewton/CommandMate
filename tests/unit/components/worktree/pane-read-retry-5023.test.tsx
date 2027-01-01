@@ -1105,14 +1105,16 @@ describe('C14: 行が出る・消える・別の文や #5036 の行に替わる�
       { name: '別の文に替わる', line: 'both', history: { readFailing: true } },
       UNREAD_ON,
       back('both'),
-      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+      { name: '別の文に戻る', line: 'screen', history: { readFailing: false } },
+      { name: '消える', line: null, pane: { readFailing: false } },
     ],
     'PC の会話の面': [
       { name: '出る', line: 'history', history: { readFailing: true } },
       { name: '別の文に替わる', line: 'both', pane: { readFailing: true } },
       UNREAD_ON,
       back('both'),
-      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+      { name: '別の文に戻る', line: 'history', pane: { readFailing: false } },
+      { name: '消える', line: null, history: { readFailing: false } },
     ],
     'スマホの端末の面': [
       { name: '出る', line: 'screen', pane: { readFailing: true } },
@@ -1125,7 +1127,8 @@ describe('C14: 行が出る・消える・別の文や #5036 の行に替わる�
       { name: '別の文に替わる', line: 'both', pane: { readFailing: true } },
       UNREAD_ON,
       back('both'),
-      { name: '消える', line: null, pane: { readFailing: false }, history: { readFailing: false } },
+      { name: '別の文に戻る', line: 'history', pane: { readFailing: false } },
+      { name: '消える', line: null, history: { readFailing: false } },
     ],
   };
 
