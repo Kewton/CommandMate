@@ -55,7 +55,8 @@ vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
  * the SIGTERM at once. `finish`: writes the report and ends, with no signal. `orphan`: the group of a.test.ts
  * starts a child that ignores SIGTERM, writes its report and ends, so the child is pid 1's before any signal;
  * the other group is a `late` one. FAKE_OTHER_DELAY: the delay of the group of b.test.ts. FAKE_GRAND=ignore:
- * the grandchild only notes the SIGTERM.
+ * the grandchild only notes the signal. The grandchild takes a SIGINT as it does a SIGTERM: a Ctrl-C to the
+ * group reaches it.
  */
 const FAKE = `
 import fs from 'node:fs';
@@ -95,11 +96,13 @@ if (mode === 'finish') {
     process.exit(0);
   }, 20);
 } else {
-  process.on('SIGTERM', () => {
+  const stop = () => {
     mark('term');
     if (ignores) return;
     setTimeout(() => { write(); process.exit(0); }, delay);
-  });
+  };
+  process.on('SIGTERM', stop);
+  if (grandchild) process.on('SIGINT', stop);
   mark('pid');
   if (grandchild) mark('grand');
   mark('ready');
@@ -413,6 +416,28 @@ describe('#4669 組の全部への信号と、待つ相手', () => {
     expect(await endedBy(run, 'SIGTERM', -run.pid)).toBeGreaterThanOrEqual(WAITED_MS);
     expect(leftovers()).toEqual([]);
     // Waited for, never SIGKILLed: the grandchildren are still there.
+    expect(fakePids().filter(alive)).toHaveLength(TESTS.length);
+    expectNoJudgement(run);
+  });
+
+  it.skipIf(NO_PID_ONE)('組の全部へ SIGINT・孫だけが 300 ms 遅れる → 残り 0', async () => {
+    const run = await start({ mode: 'grandchild', delay: 300, group: true });
+    const pids = fakePids();
+    await endedBy(run, 'SIGINT', -run.pid);
+    expect(await until(() => pids.every((pid) => !alive(pid)))).toBe(true);
+    expect(leftovers()).toEqual([]);
+    expectNoJudgement(run);
+  });
+
+  it.skipIf(NO_PID_ONE)('組の全部へ SIGINT を 2 回（Ctrl-C を 2 回）・孫が無視 → 待つのをやめ、SIGINT で死ぬ', async () => {
+    // A limit past the deadline: only the second signal can end it.
+    const run = await start({ mode: 'grandchild', grand: 'ignore', signalWaitMs: 10 * DEADLINE_MS, group: true });
+    process.kill(-run.pid, 'SIGINT');
+    expect(await until(() => marks('term').length === TESTS.length)).toBe(true);
+    expect(await run.ended(500), 'it waits after the first signal').toBeNull();
+    process.kill(-run.pid, 'SIGINT');
+    expect(await run.ended(), run.stderr()).toEqual({ code: null, signal: 'SIGINT' });
+    expect(leftovers()).toEqual([]);
     expect(fakePids().filter(alive)).toHaveLength(TESTS.length);
     expectNoJudgement(run);
   });

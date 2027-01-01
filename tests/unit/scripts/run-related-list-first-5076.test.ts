@@ -339,14 +339,26 @@ describe('#5076 A2・A3・A4・A6: 一覧の中身と数', () => {
 });
 
 describe('#5076 差の形ごとの first の中身と、重ねて数えないこと', () => {
-  it('base の側だけが変えたファイルを名指す試験は入らない（分かれ目と比べる）', async () => {
+  /** `base` goes on past the fork with a change of a named file; this branch changes a note. */
+  function baseAhead(): void {
     fs.appendFileSync(path.join(repo, UNION.file), 'more() { :; }\n');
     commit(repo);
     git(repo, 'branch', '-f', 'base');
     git(repo, 'reset', '-q', '--hard', 'HEAD~1');
     put(repo, 'docs/notes.md', 'more\n');
     commit(repo);
+  }
+
+  it('base の側だけが変えたファイルを名指す試験は入らない（分かれ目と比べる）', async () => {
+    baseAhead();
     const answer = await ask();
+    expect(answer.exit, answer.stderr).toBe(0);
+    expect(answer.files).toEqual(ALWAYS);
+  });
+
+  it('selfcheck も base の側だけの変更を数えない（分かれ目と比べる）', async () => {
+    baseAhead();
+    const answer = await ask(SELFCHECK);
     expect(answer.exit, answer.stderr).toBe(0);
     expect(answer.files).toEqual(ALWAYS);
   });
