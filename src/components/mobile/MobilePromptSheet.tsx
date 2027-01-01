@@ -23,6 +23,8 @@ import {
   readQuestionFreeText,
 } from '@/components/worktree/prompt-decision-id';
 import { PromptStuckHint } from '@/components/worktree/PromptStuckHint';
+import { TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
+import type { ScreenUnreadable } from '@/hooks/useScreenUnreadable';
 
 import {
   promptHeadingText,
@@ -101,6 +103,16 @@ export interface MobilePromptSheetProps {
    * the hint says so instead of offering direct input.
    */
   autoYesEnterSent?: boolean;
+  /**
+   * Issue #5036: set while tmux does not answer, so the question here is the
+   * last one read and not the current one. It only informs: the answering and
+   * the dismissing are unchanged.
+   *
+   * The line is drawn right above what answers, so that it is in the window
+   * however long the question is (the sheet has no height limit, and its top
+   * leaves the window first). With nothing to answer with, it ends the content.
+   */
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -120,6 +132,7 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
   onSwitchToDirectInput,
   answerable,
   autoYesEnterSent,
+  screenUnreadable,
 }: MobilePromptSheetProps) {
   const { shouldRender, animationClass } = usePromptAnimation({
     visible: visible && promptData !== null,
@@ -202,6 +215,10 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
     return null;
   }
 
+  // Issue #5036: a dialog with no verdicts and no choices to send by id draws no
+  // button that answers.
+  const nothingAnswers = derivePromptView(promptData)?.kind === 'unreadable';
+
   // Compute animation styles
   // Sheet should be visible when NOT animating out (i.e., during fade-in OR when fully visible)
   const isAnimatingOut = animationClass === 'animate-fade-out';
@@ -249,6 +266,7 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
             labelId={labelId}
             cliToolName={cliToolName}
             answerable={answerable}
+            screenUnreadable={screenUnreadable}
           />
           <PromptStuckHint
             showStuckHint={showStuckHint}
@@ -257,11 +275,19 @@ export const MobilePromptSheet = memo(function MobilePromptSheet({
             autoYesEnterSent={autoYesEnterSent}
             linkClassName="underline font-medium min-h-[44px] touch-manipulation"
           />
+          {nothingAnswers && screenUnreadable && (
+            <div className="mt-3">{screenLine(screenUnreadable)}</div>
+          )}
         </div>
       </div>
     </ErrorBoundary>
   );
 });
+
+/** Issue #5036: the pane's own line, which this sheet covers. */
+function screenLine(screenUnreadable: ScreenUnreadable | null | undefined) {
+  return screenUnreadable ? <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} /> : null;
+}
 
 /**
  * Props for PromptContent component
@@ -274,6 +300,8 @@ interface PromptContentProps {
   cliToolName?: string;
   /** Issue #2870. See {@link MobilePromptSheetProps.answerable}. */
   answerable?: boolean;
+  /** Issue #5036. See {@link MobilePromptSheetProps.screenUnreadable}. */
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -286,6 +314,7 @@ function PromptContent({
   labelId,
   cliToolName,
   answerable,
+  screenUnreadable,
 }: PromptContentProps) {
   const t = useTranslations('prompt');
   // The phone sends the bare answer and swallows a failed respond.
@@ -372,6 +401,7 @@ function PromptContent({
           disabled={isDisabled}
           onYes={() => handleYesNoClick('yes')}
           onNo={() => handleYesNoClick('no')}
+          screenUnreadable={screenUnreadable}
         />
       )}
 
@@ -383,6 +413,7 @@ function PromptContent({
           view={view}
           disabled={isDisabled}
           onRespond={handleStructuredRespond}
+          screenUnreadable={screenUnreadable}
         />
       )}
 
@@ -398,6 +429,7 @@ function PromptContent({
           onTextInputChange={setTextInputValue}
           showTextInput={takesTypedText}
           onSubmit={handleMultiSelectSubmit}
+          screenUnreadable={screenUnreadable}
         />
       )}
       {promptData.type === 'multiple_choice' && multiSelectOptions === null && (
@@ -410,6 +442,7 @@ function PromptContent({
           onTextInputChange={setTextInputValue}
           showTextInput={takesTypedText}
           onSubmit={handleMultipleChoiceSubmit}
+          screenUnreadable={screenUnreadable}
         />
       )}
     </div>
@@ -424,6 +457,7 @@ interface YesNoActionsProps {
   disabled: boolean;
   onYes: () => void;
   onNo: () => void;
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -434,30 +468,34 @@ const YesNoActions = memo(function YesNoActions({
   disabled,
   onYes,
   onNo,
+  screenUnreadable,
 }: YesNoActionsProps) {
   const t = useTranslations('prompt');
   const isYesDefault = promptData.defaultOption === 'yes';
   const isNoDefault = promptData.defaultOption === 'no';
 
   return (
-    <div className="flex gap-3" role="group" aria-label={t('yesNoGroupLabel')}>
-      <button
-        type="button"
-        onClick={onYes}
-        disabled={disabled}
-        className={`flex-1 ${BUTTON_STYLES.base} ${BUTTON_STYLES.primary} ${isYesDefault ? 'ring-2 ring-accent-300' : ''}`}
-      >
-        {t('yes')}
-      </button>
-      <button
-        type="button"
-        onClick={onNo}
-        disabled={disabled}
-        className={`flex-1 ${BUTTON_STYLES.base} ${isNoDefault ? BUTTON_STYLES.defaultSelected : BUTTON_STYLES.secondary}`}
-      >
-        {t('no')}
-      </button>
-    </div>
+    <>
+      {screenLine(screenUnreadable)}
+      <div className="flex gap-3" role="group" aria-label={t('yesNoGroupLabel')}>
+        <button
+          type="button"
+          onClick={onYes}
+          disabled={disabled}
+          className={`flex-1 ${BUTTON_STYLES.base} ${BUTTON_STYLES.primary} ${isYesDefault ? 'ring-2 ring-accent-300' : ''}`}
+        >
+          {t('yes')}
+        </button>
+        <button
+          type="button"
+          onClick={onNo}
+          disabled={disabled}
+          className={`flex-1 ${BUTTON_STYLES.base} ${isNoDefault ? BUTTON_STYLES.defaultSelected : BUTTON_STYLES.secondary}`}
+        >
+          {t('no')}
+        </button>
+      </div>
+    </>
   );
 });
 
@@ -473,6 +511,7 @@ interface MultipleChoiceActionsProps {
   onTextInputChange: (value: string) => void;
   showTextInput: boolean;
   onSubmit: () => void;
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -487,6 +526,7 @@ const MultipleChoiceActions = memo(function MultipleChoiceActions({
   onTextInputChange,
   showTextInput,
   onSubmit,
+  screenUnreadable,
 }: MultipleChoiceActionsProps) {
   const groupName = useId();
   const t = useTranslations('prompt');
@@ -554,6 +594,8 @@ const MultipleChoiceActions = memo(function MultipleChoiceActions({
         </div>
       )}
 
+      {screenLine(screenUnreadable)}
+
       {/* Submit button */}
       <button
         type="button"
@@ -578,6 +620,7 @@ interface MultiSelectActionsProps {
   onTextInputChange: (value: string) => void;
   showTextInput: boolean;
   onSubmit: () => void;
+  screenUnreadable?: ScreenUnreadable | null;
 }
 
 /**
@@ -601,6 +644,7 @@ const MultiSelectActions = memo(function MultiSelectActions({
   onTextInputChange,
   showTextInput,
   onSubmit,
+  screenUnreadable,
 }: MultiSelectActionsProps) {
   const groupName = useId();
   const t = useTranslations('prompt');
@@ -665,6 +709,8 @@ const MultiSelectActions = memo(function MultiSelectActions({
         </div>
       )}
 
+      {screenLine(screenUnreadable)}
+
       <button
         type="button"
         data-testid="multi-select-submit"
@@ -698,12 +744,14 @@ function StructuredDecisionContent({
   view,
   disabled,
   onRespond,
+  screenUnreadable,
 }: {
   promptData: StructuredPromptWaitingData;
   /** Issue #3184: the sheet's {@link PromptView} of this payload. */
   view: PromptView;
   disabled: boolean;
   onRespond: (answer: string) => Promise<void>;
+  screenUnreadable?: ScreenUnreadable | null;
 }) {
   const message = promptData.message;
   // Issue #3184: which of the two the payload offers is the view's call — the
@@ -738,6 +786,7 @@ function StructuredDecisionContent({
           {message}
         </pre>
       )}
+      {verdicts && screenLine(screenUnreadable)}
       {verdicts ? (
         <div className="flex flex-col gap-2" role="group" data-testid="mobile-structured-decision-actions">
           {verdicts.map((option) => (
@@ -756,7 +805,12 @@ function StructuredDecisionContent({
           ))}
         </div>
       ) : question ? (
-        <StructuredQuestionChoices choices={question} disabled={disabled} onRespond={onRespond} />
+        <StructuredQuestionChoices
+          choices={question}
+          disabled={disabled}
+          onRespond={onRespond}
+          screenUnreadable={screenUnreadable}
+        />
       ) : null}
     </div>
   );
@@ -767,10 +821,12 @@ function StructuredQuestionChoices({
   choices,
   disabled,
   onRespond,
+  screenUnreadable,
 }: {
   choices: QuestionChoices;
   disabled: boolean;
   onRespond: (answer: string) => Promise<void>;
+  screenUnreadable?: ScreenUnreadable | null;
 }) {
   const t = useTranslations('prompt');
   const groupName = useId();
@@ -836,6 +892,7 @@ function StructuredQuestionChoices({
           )}
         </div>
       )}
+      {screenLine(screenUnreadable)}
       <button
         type="button"
         data-testid="mobile-structured-question-submit"

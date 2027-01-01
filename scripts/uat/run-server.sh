@@ -60,6 +60,11 @@
 #     directory, lock) before it exits. With --wait-listen, `up` also waits for
 #     the recorded pid to LISTEN on the port and fails when it exits first (for
 #     a caller with no health check of its own; uat.yaml has one).
+#   - No tmux call is waited for without end (#4923: CM_UAT_TMUX_LIMIT_SEC, else
+#     30 s). Past the limit the command fails and says so. The client is left
+#     (nothing is signalled), and a socket directory is kept while a call on its
+#     socket is not seen to end: its pid is written into the directory
+#     (tmux.unfinished), so the processes after this one keep it too.
 #
 # Isolation of the server itself (env -i, CM_DB_PATH / CM_ROOT_DIR / TMUX ...)
 # is unchanged from #2590 / #3342; `.commandmate/uat.yaml` describes why. The
@@ -103,6 +108,104 @@ STOP_WAIT_TENTHS=100
 
 log() {
     echo "run-server: $*" >&2
+}
+
+# ---------------------------------------------------------------------- tmux
+
+# The sockets a tmux call was started on and not seen to end: one "|<socket>|" a call (#4923).
+TMUX_UNFINISHED=""
+
+# tmux_await <pid> — waits for a tmux call put in the background: its own status once it has ended, 124 once more than
+# the limit passed on the clock (whole seconds) and it is still there 1 s later. Only whether it is there is looked at
+# (kill -0): nothing is sent to a client that does not answer, it is left running (#4923). The limit is
+# CM_UAT_TMUX_LIMIT_SEC (a whole number, 1 or more, of 5 digits at most), else 30 s, and is left in TMUX_AWAIT_LIMIT for
+# the caller's message.
+# The same letters in scripts/uat/run-server.sh and scripts/agent-health/product/lib.sh, which do not load each other.
+tmux_await() {
+    local limit=${CM_UAT_TMUX_LIMIT_SEC:-30} from
+    case "$limit" in
+        *[!0-9]* | ??????*) limit=30 ;;
+    esac
+    TMUX_AWAIT_LIMIT=$((10#$limit))
+    [ "$TMUX_AWAIT_LIMIT" -ge 1 ] || TMUX_AWAIT_LIMIT=30
+    from=$(date +%s)
+    while kill -0 "$1" 2>/dev/null; do
+        if [ "$(date +%s)" -gt $((from + TMUX_AWAIT_LIMIT)) ]; then
+            # Looked at once more: a clock that jumped (a Mac waking) does not fail a call about to end. A clock set
+            # back is not allowed for: the wait is only longer.
+            sleep 1
+            ! kill -0 "$1" 2>/dev/null || return 124
+            break
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    wait "$1" 2>/dev/null
+}
+
+# tmux_settle <socket> <what> <pid> — tmux_await for a call marked in TMUX_UNFINISHED before it was started. The mark
+# goes once the call is seen to end; a call that does not end is said, and its mark stays.
+tmux_settle() {
+    local rc
+    tmux_await "$3"
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+        tmux_record "$1" "$3"
+        log "the tmux $2 on $1 did not answer in $TMUX_AWAIT_LIMIT s: its client (pid $3) is left running and the socket directory is kept; by hand, once that process is stopped: tmux -S $1 kill-server; rm -rf ${1%/tmux.sock}"
+        return 124
+    fi
+    TMUX_UNFINISHED=${TMUX_UNFINISHED/"|$1|"/}
+    return "$rc"
+}
+
+# tmux_record <socket> <pid> — writes a client that was not seen to end into the socket directory, for the processes
+# after this one (the reclaim, the next `up` / `cleanup`). Added to: a later call that answers takes no pid out (#4923).
+tmux_record() {
+    [ -n "$2" ] && [ -d "${1%/tmux.sock}" ] || return 0
+    echo "$2" >>"${1%/tmux.sock}/tmux.unfinished"
+}
+
+# tmux_record_marked — the same from the clean-up after an INT / TERM during a wait: `$!` is the client waited on, and
+# is written for every socket still marked (for another socket it does not count, tmux_client_left).
+tmux_record_marked() {
+    local marks=$TMUX_UNFINISHED client
+    # bash 3.2: under `set -u`, `$!` cannot be read before anything was put in the background, not even as ${!:-}.
+    set +u
+    client=$!
+    set -u
+    while [ -n "$marks" ]; do
+        marks=${marks#|}
+        tmux_record "${marks%%|*}" "$client"
+        marks=${marks#*|}
+    done
+}
+
+# tmux_client_left <socket dir> — 0, with its pid on stdout, when a client written in <socket dir>/tmux.unfinished is
+# still that client: alive, with the socket's path in its command line (a pid used again is not one). A command line
+# that cannot be read counts as that client. Nothing is sent to it. The same letters in both files (#4923).
+tmux_client_left() {
+    local client line
+    [ -f "$1/tmux.unfinished" ] || return 1
+    while read -r client; do
+        kill -0 "$client" 2>/dev/null || continue
+        line=$(ps -ww -o command= -p "$client" 2>/dev/null)
+        case "$line" in
+            '' | *"$1/tmux.sock"*)
+                echo "$client"
+                return 0
+                ;;
+        esac
+    done <"$1/tmux.unfinished"
+    return 1
+}
+
+# tmux_unfinished <socket dir> — 0, and says so, when a call on its socket was started and not seen to end.
+tmux_unfinished() {
+    local sock="$1/tmux.sock"
+    case "$TMUX_UNFINISHED" in
+        *"|$sock|"*) ;;
+        *) return 1 ;;
+    esac
+    log "$1 is kept: a tmux call on its socket was not seen to end; by hand, once that client is stopped: tmux -S $sock kill-server; rm -rf $1"
 }
 
 # ---------------------------------------------------------------- state file
@@ -501,9 +604,11 @@ down_procedure() {
 }
 
 # remove_socket_dir <socket dir> — stops the private tmux server and removes
-# the directory. Only a directory this script made (it holds `run-dir`).
+# the directory. Only a directory this script made (it holds `run-dir`). 124,
+# the directory kept, when a call on its socket (this stop, an earlier call, or
+# the client of an earlier process) was not seen to end (#4923).
 remove_socket_dir() {
-    local dir=$1 sock
+    local dir=$1 sock client
     [ -n "$dir" ] && [ -d "$dir" ] || return 0
     if [ ! -f "$dir/run-dir" ]; then
         log "$dir was not made by this script: left alone"
@@ -511,7 +616,14 @@ remove_socket_dir() {
     fi
     sock="$dir/tmux.sock"
     if [ -S "$sock" ]; then
-        tmux -S "$sock" kill-server 2>/dev/null || true
+        TMUX_UNFINISHED="$TMUX_UNFINISHED|$sock|"
+        tmux -S "$sock" kill-server >/dev/null 2>&1 </dev/null &
+        tmux_settle "$sock" "server stop" $!
+    fi
+    tmux_unfinished "$dir" && return 124
+    if client=$(tmux_client_left "$dir"); then
+        log "$dir is kept: a tmux client of its socket was not seen to end and is still there (pid $client); by hand, once that process is stopped: tmux -S $sock kill-server; rm -rf $dir"
+        return 124
     fi
     rm -rf "$dir"
 }
@@ -582,9 +694,10 @@ owners_judge() {
 # told is kept and logged with the directory to remove by hand: an owner alive or unknown, no owner
 # recorded, a `run-dir` pointer unreadable / empty / not absolute, a state missing or unreadable, a
 # state whose sock_dir names another directory (the run dir was used again). Kept is not a failure:
-# returns 0.
+# returns 0. A leftover whose tmux does not answer is kept too, without `status=cleaned`; the others are
+# still looked at, and 1 is returned then (#4923: `cleanup` fails, `up` goes on).
 cleanup_leftovers() {
-    local dir run_dir state copy why run_id sock
+    local dir run_dir state copy why run_id sock unanswered=0
     for dir in "$SOCK_BASE"/cmuat-*-*; do
         [ -d "$dir" ] && [ -O "$dir" ] && [ -f "$dir/run-dir" ] || continue
         why=""
@@ -621,6 +734,10 @@ cleanup_leftovers() {
         fi
         log "leftover stopped (every owner is gone): $dir (run dir $run_dir)"
         remove_socket_dir "$dir"
+        if [ $? -eq 124 ]; then
+            unanswered=1
+            continue
+        fi
         run_id=$(text_get "$copy" run_id)
         if [ -f "$state" ] && [ "$(state_get "$state" run_id)" = "$run_id" ]; then
             state_set "$state" status cleaned
@@ -628,7 +745,7 @@ cleanup_leftovers() {
             log "$state no longer records run ${run_id:-?}: its status is left as it is"
         fi
     done
-    return 0
+    return "$unanswered"
 }
 
 # ---------------------------------------------------------------- arguments
@@ -944,6 +1061,8 @@ up_on_exit() {
     local rc=$? st expect sock_dir copy
     [ "$UP_DONE" -eq 1 ] && return 0
     [ -n "$UP_TOKEN" ] || return 0
+    # Before anything else is put in the background: the client an INT / TERM left waited on (#4923).
+    tmux_record_marked
     up_exit_mark trap
     log "up failed (exit $rc): removing what this run made"
     sock_dir=$UP_SOCK_DIR
@@ -1011,7 +1130,9 @@ up_on_exit() {
 remove_socket_dir_tmux_only() {
     local sock="$1/tmux.sock"
     [ -n "$1" ] && [ -S "$sock" ] || return 0
-    tmux -S "$sock" kill-server 2>/dev/null || true
+    TMUX_UNFINISHED="$TMUX_UNFINISHED|$sock|"
+    tmux -S "$sock" kill-server >/dev/null 2>&1 </dev/null &
+    tmux_settle "$sock" "server stop" $!
 }
 
 # Test seam only (#4859 r3): with mark:up-exit in CM_VERIFY_TEST_HANDOFF and CM_VERIFY_TEST_HANDOFF_DIR set, each
@@ -1119,7 +1240,7 @@ up_refuse_live_run_dir() {
 }
 
 cmd_up() {
-    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0 caller_cwd listen_from look_from look_end
+    local run_id sock_dir sock tmux_pid tmux_rc db db_from isolation=1 deadline v limit_exit limit_t0 caller_cwd listen_from look_from look_end
     # The launch mark's launcherCwd / worktreeRoot are the caller's (#4814 PR-C), read before `up` moves anywhere.
     caller_cwd=$PWD
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
@@ -1175,7 +1296,8 @@ cmd_up() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    # What it keeps (alive, unknown, unreadable) is logged and is not a failure: it returns 0 (#4683).
+    # What it keeps (alive, unknown, unreadable) is logged and is not a failure (#4683). Its status (1 when a
+    # leftover's tmux did not answer, #4923) is `cleanup`'s: `up` goes on.
     cleanup_leftovers
 
     # C4 (#4683): this run dir's state may be another lock's live run. It is not removed nor written
@@ -1214,8 +1336,20 @@ cmd_up() {
     # logged out. Always -S: a bare tmux would reach the user's own server. Its
     # environment is what a codex it launches inherits when hook setup fails and
     # CommandMate leaves CODEX_HOME off the launch line, so it carries CH too.
-    CODEX_HOME="$CH" tmux -S "$sock" new-session -d -s keepalive 'sleep 86400' || exit 1
-    tmux_pid="$(tmux -S "$sock" display-message -p '#{pid}' 2>/dev/null)"
+    # Each call is put in the background and waited for with a limit (#4923). Its socket is marked first, so the
+    # clean-up after a call not seen to end (also after an INT / TERM during the wait) keeps the directory. No
+    # output is the caller's: a client that is left would hold the caller's pipes.
+    TMUX_UNFINISHED="$TMUX_UNFINISHED|$sock|"
+    CODEX_HOME="$CH" tmux -S "$sock" new-session -d -s keepalive 'sleep 86400' >/dev/null 2>"$sock_dir/tmux.err" </dev/null &
+    tmux_settle "$sock" "server start" $!
+    tmux_rc=$?
+    cat "$sock_dir/tmux.err" >&2
+    [ "$tmux_rc" -eq 0 ] || exit 1
+    TMUX_UNFINISHED="$TMUX_UNFINISHED|$sock|"
+    tmux -S "$sock" display-message -p '#{pid}' >"$sock_dir/tmux.pid" 2>/dev/null </dev/null &
+    tmux_settle "$sock" "pid query" $!
+    [ $? -ne 124 ] || exit 1
+    tmux_pid="$(cat "$sock_dir/tmux.pid" 2>/dev/null)"
     [ -n "$tmux_pid" ] || exit 1
     state_set "$UP_STATE" tmux_pid "$tmux_pid"
 
@@ -1361,10 +1495,11 @@ cmd_up() {
         sleep 0.05 2>/dev/null || sleep 1
     done
 
-    # Record CM_DB_PATH as the running pid sees it, not as this script meant it.
+    # Record CM_DB_PATH as the running pid sees it, not as this script meant it. The limit is the clock's (5 s in
+    # whole seconds), not a count of reads: a slow ps does not stretch it. It is read at least once (#4923).
     db=""
-    i=0
-    while [ $i -lt 50 ] && [ -z "$db" ]; do
+    db_from=$(date +%s)
+    while :; do
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
             up_exit_mark E7
@@ -1373,8 +1508,9 @@ cmd_up() {
         db=$(env_value_of "$UP_SERVER_PID" CM_DB_PATH)
         # Test seam only (fault:up-db-unreadable in CM_VERIFY_TEST_HANDOFF): the environment reads as unreadable.
         if lock_test_fault up-db-unreadable; then db=""; fi
-        [ -n "$db" ] || sleep 0.1
-        i=$((i + 1))
+        [ -z "$db" ] || break
+        [ "$(date +%s)" -le $((db_from + 5)) ] || break
+        sleep 0.1
     done
     case "$db" in
         "$RUN_DIR"/*) ;;
@@ -1505,6 +1641,8 @@ cmd_down() {
     fi
     if [ "$DOWN_STATUS" = stopped ] || [ "$DOWN_SERVER_STOPPED" -eq 1 ]; then
         remove_socket_dir "$sock_dir"
+        # A tmux that did not answer: `down` fails, with what it did before as it is (#4923).
+        [ $? -ne 124 ] || rc=1
     else
         # The lock stays when the server or its group may still be running (or the lock is another run's).
         remove_socket_dir_tmux_only "$sock_dir"

@@ -958,6 +958,19 @@ export const DesktopHeader = memo(function DesktopHeader({
     activeInstance?.cliTool
   );
 
+  // Issue #5036: the same dot says when its status was last confirmed while tmux
+  // does not answer — in its label only, as the session pill beside it writes the
+  // time. An error of the screen itself is not a held status.
+  const statusHeldSince =
+    status !== 'error' && activeInstance ? sessionStatusByCli?.[activeInstance.cliTool]?.heldSince : undefined;
+  const statusDotWord = statusUnclassified ? tCommon(UNCLASSIFIED_STATUS_LABEL_KEY) : statusLabel;
+  const statusDotLabel =
+    statusHeldSince === undefined
+      ? statusDotWord
+      : `${statusDotWord ?? tCommon(`status.${status}`)} (${tCommon('heldStatus.short', {
+          time: formatConfirmedTime(statusHeldSince),
+        })}) · ${tCommon('heldStatus.long')}`;
+
   const handleAgentDragStart = useCallback(
     (e: React.DragEvent<HTMLButtonElement>, instanceId: string) => {
       // Issue #786 / #869: payload via dedicated MIME so external file/text
@@ -1210,7 +1223,7 @@ export const DesktopHeader = memo(function DesktopHeader({
           data-testid="desktop-status-indicator"
           status={status}
           size="lg"
-          label={statusUnclassified ? tCommon(UNCLASSIFIED_STATUS_LABEL_KEY) : statusLabel}
+          label={statusDotLabel}
           className={statusUnclassified ? UNCLASSIFIED_STATUS_DOT_CLASS : undefined}
           data-unclassified={statusUnclassified ? 'true' : undefined}
         />

@@ -227,6 +227,24 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     // parked until its loop head has passed twice (the event), then stopped
     bash: `CM_PRODUCT_TEST_PAUSE_AT=cp; PRODUCT_BASE=$R; ( product_checkpoint cp ) & P=$!; __g3_wait ${headTick('lib.sh', 'product_checkpoint')} 2; kill $P; wait $P 2>/dev/null`,
   },
+  {
+    id: 'lib/tmux-await-bound',
+    why: 'bound',
+    load: 'lib',
+    prepare: none,
+    // a live child of the scene waited for until the limit (124, nothing sent to it), on the scene's clock: `date`
+    // answers 1800 s more at each call, so a limit of 3600 (3600 or more: the guard's R4) is passed in the 3rd pass.
+    // The child starts before `sleep` is replaced.
+    bash: `sleep 30 >/dev/null 2>&1 & C=$!; date() { __n=$(( $(cat ${CLOCK_FILE} 2>/dev/null || echo 0) + 1 )); echo "$__n" > ${CLOCK_FILE}; echo "$(( __n * 1800 ))"; }; sleep() { :; }; CM_UAT_TMUX_LIMIT_SEC=3600; rc=0; tmux_await $C || rc=$?; alive=0; kill -0 $C 2>/dev/null && alive=1; kill $C 2>/dev/null; wait $C 2>/dev/null; [ $rc = 124 ] && [ $alive = 1 ] || exit 1`,
+  },
+  {
+    id: 'lib/tmux-client-left-stale',
+    why: 'stale',
+    load: 'lib',
+    prepare: none,
+    // two clients that are gone (passed over) and a live pid that is another command (this shell's): none is left (1)
+    bash: `D="$R/sock"; mkdir -p "$D"; printf '%s\\n' ${DEAD} ${DEAD} $$ > "$D/tmux.unfinished"; ps() { echo 'another command'; }; rc=0; tmux_client_left "$D" >/dev/null || rc=$?; [ $rc = 1 ] || exit 1`,
+  },
   // ---------------------------------------------------------------- machine-lock.sh / run-lock.sh
   {
     id: 'ml/parse-owner-text',

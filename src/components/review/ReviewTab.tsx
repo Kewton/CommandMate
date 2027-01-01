@@ -35,6 +35,7 @@ import {
 import { getCliToolDisplayName } from '@/lib/cli-tools/types';
 import { SIDEBAR_STATUS_CONFIG } from '@/config/status-colors';
 import { buildWorktreeOpenHref } from '@/lib/waiting-instance-pick';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { useVisiblePolling, type VisiblePollingClaim } from '@/hooks/useVisiblePolling';
 import type { Worktree } from '@/types/models';
 import type { BranchStatus } from '@/types/sidebar';
@@ -66,15 +67,26 @@ function CliDot({
   status,
   label,
   unclassified,
+  heldSince,
 }: {
   status: BranchStatus;
   label: string;
   /** Issue #2775: `status` is a `ready` nothing actually read. */
   unclassified?: boolean;
+  /** Issue #5036: when `status` was last confirmed (epoch ms), while tmux does not answer. */
+  heldSince?: number;
 }) {
   const tCommon = useTranslations('common');
   const config = SIDEBAR_STATUS_CONFIG[status];
   const base = 'w-2.5 h-2.5 rounded-full flex-shrink-0';
+
+  /** The tooltip, and for a held status the label a screen reader gets. */
+  const describe = (word: string): { title: string; 'aria-label'?: string } => {
+    const plain = `${label}: ${word}`;
+    if (heldSince === undefined) return { title: plain };
+    const title = `${plain} (${tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) })}) · ${tCommon('heldStatus.long')}`;
+    return { title, 'aria-label': title };
+  };
 
   // Issue #2775: the "cannot tell" ring every agent-dot surface shares, in
   // place of the static green `ready` dot. Checked first and only for `ready`,
@@ -83,20 +95,20 @@ function CliDot({
     return (
       <span
         className={`${base} ${UNCLASSIFIED_STATUS_DOT_CLASS}`}
-        title={`${label}: ${tCommon(UNCLASSIFIED_STATUS_LABEL_KEY)}`}
+        {...describe(tCommon(UNCLASSIFIED_STATUS_LABEL_KEY))}
         data-unclassified="true"
       />
     );
   }
 
-  const title = `${label}: ${tCommon(config.labelKey)}`;
+  const described = describe(tCommon(config.labelKey));
 
   if (config.type === 'spinner') {
     return (
-      <span className={`${base} border-2 border-t-transparent animate-spin ${config.className}`} title={title} />
+      <span className={`${base} border-2 border-t-transparent animate-spin ${config.className}`} {...described} />
     );
   }
-  return <span className={`${base} ${config.className}`} title={title} />;
+  return <span className={`${base} ${config.className}`} {...described} />;
 }
 
 /** Badge color per filter */
@@ -125,6 +137,7 @@ function getBorderClass(filter: ReviewFilter): string {
 
 export default function ReviewTab() {
   const t = useTranslations('review');
+  const tCommon = useTranslations('common');
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   // Issue #1788: `/review?filter=approval` opens on the approval list, which is
@@ -269,6 +282,9 @@ export default function ReviewTab() {
           ) : (
             filteredWorktrees.map((wt) => {
               const agents = wt.selectedAgents ?? getClientDefaultSelectedAgents();
+              // Issue #5036: with confirmation times the agents wrap instead of
+              // squeezing the branch name out on a phone, as on Sessions.
+              const anyHeld = agents.some((agent) => wt.sessionStatusByCli?.[agent]?.heldSince !== undefined);
               return (
                 <Link
                   key={wt.id}
@@ -286,23 +302,42 @@ export default function ReviewTab() {
                         {wt.repositoryName}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 ml-4 flex-shrink-0">
+                    <div
+                      className={`flex items-center gap-2 ml-4 ${
+                        anyHeld ? 'min-w-0 max-w-[60%] flex-wrap justify-end' : 'flex-shrink-0'
+                      }`}
+                    >
                       <span className={`px-2 py-0.5 text-xs font-medium rounded ${getBadgeClass(activeFilter)}`}>
                         {t(FILTER_LABEL_KEYS[activeFilter])}
                       </span>
                       {agents.map((agent) => {
                         const agentEntry = wt.sessionStatusByCli?.[agent];
                         const agentStatus = deriveCliStatus(agentEntry);
+                        const heldSince = agentEntry?.heldSince;
                         return (
-                          <div key={agent} className="flex items-center gap-1">
+                          <div
+                            key={agent}
+                            className={`flex items-center gap-1${heldSince === undefined ? '' : ' min-w-0 max-w-full'}`}
+                          >
                             <CliDot
                               status={agentStatus}
                               label={getCliToolDisplayName(agent)}
                               unclassified={isUnclassifiedCliStatus(agentEntry)}
+                              heldSince={heldSince}
                             />
-                            <span className="text-xs text-muted-foreground">
+                            <span
+                              className={`text-xs text-muted-foreground${heldSince === undefined ? '' : ' min-w-0 truncate'}`}
+                            >
                               {getCliToolDisplayName(agent)}
                             </span>
+                            {heldSince !== undefined && (
+                              <span
+                                aria-hidden="true"
+                                className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
+                              >
+                                {tCommon('heldStatus.short', { time: formatConfirmedTime(heldSince) })}
+                              </span>
+                            )}
                           </div>
                         );
                       })}
