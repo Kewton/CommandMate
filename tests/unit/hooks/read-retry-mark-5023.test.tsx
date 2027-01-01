@@ -470,6 +470,23 @@ describe('T4: 名指し', () => {
   });
 
   it.each(HOOKS)(
+    'T4 $name: 後の問い合わせが先に読めた後の、前の 3 つの失敗は数えない',
+    async ({ mount, good }) => {
+      const pane = mount();
+      const old = [pane.ask(), pane.ask(), pane.ask()];
+      await pane.poll(200, good); // A later request, read first.
+
+      for (const index of old) await pane.answer(index, 500, OTHER);
+      expect(pane.failing()).toBe(false);
+
+      await pane.poll(500, OTHER);
+      await pane.poll(500, OTHER);
+      await pane.poll(500, OTHER);
+      expect(pane.failing()).toBe(true);
+    },
+  );
+
+  it.each(HOOKS)(
     'T4 $name: enabled が false の間は印を出さず、数は 0 に戻る',
     async ({ mount }) => {
       const pane = mount();

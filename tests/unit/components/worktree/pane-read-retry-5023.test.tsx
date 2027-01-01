@@ -14,7 +14,7 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent } from '@testing-library/react';
 import type { ChatMessage } from '@/types/models';
 
 const locale = vi.hoisted(() => ({ current: 'ja' }));
@@ -376,6 +376,22 @@ describe('T7: スマホの見せ方', () => {
   });
 });
 
+// ---------------------------------------------------------------- T7b
+
+describe('T7b: スマホで会話の面から端末の面へ替える', () => {
+  it('T7b: 会話の印が出ている時に端末の面へ替えると、行が消える', () => {
+    showPane(READ);
+    showHistory(HISTORIES[1]);
+    renderPhone('chat');
+    expectLine('history');
+
+    fireEvent.click(screen.getByTestId('mobile-surface-mode-terminal'));
+
+    expect(screen.queryByTestId('mobile-chat-surface')).toBeNull();
+    expectLine(null);
+  });
+});
+
 // ---------------------------------------------------------------- T8
 
 const NOT_YET = [
@@ -482,6 +498,61 @@ describe('行が #5036 の行に替わる時', () => {
       view.unmount();
       window.localStorage.clear();
     }
+  });
+});
+
+// ---------------------------------------------------------------- T10
+
+describe('T10: 終わったセッションは、読めた行が「前のセッション」に折りたたまれる', () => {
+  /** The pane read its screen and there is no session: `attaching` and `isRunning` both false. */
+  const ended: TerminalCase = { ...READ, isRunning: false, output: '' };
+
+  /**
+   * A history the case can change under a mounted screen: the surfaces are
+   * `memo`ised, so a new return value alone would not draw them again.
+   */
+  function liveHistory(first: HistoryCase): (next: HistoryCase) => void {
+    const listeners = new Set<() => void>();
+    const valueOf = (history: HistoryCase) => ({
+      messages: history.rows ? [row] : [],
+      isLoading: history.isLoading,
+      readFailing: history.failing,
+      refresh: vi.fn(() => Promise.resolve()),
+    });
+    let value = valueOf(first);
+    historyMock.mockImplementation(() => {
+      const [, setVersion] = React.useState(0);
+      React.useEffect(() => {
+        const listener = () => setVersion((version) => version + 1);
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      }, []);
+      return value;
+    });
+    return (next) => {
+      value = valueOf(next);
+      act(() => listeners.forEach((listener) => listener()));
+    };
+  }
+
+  it.each([
+    ['PC の会話の面', () => renderPc('chat', '閉')],
+    ['スマホの会話の面', () => renderPhone('chat')],
+  ] as const)('T10: %s / 骨組みで失敗 → 読めた', (_name, renderAt) => {
+    showPane(ended);
+    const change = liveHistory(HISTORIES[1]);
+    renderAt();
+    expectLine('history');
+    expect(screen.queryAllByTestId('chat-transcript-loading')).toHaveLength(0);
+
+    change(HISTORIES[0]);
+
+    expectLine(null);
+    expect(screen.queryAllByTestId('chat-session-ended-banner')).toHaveLength(1);
+    expect(screen.queryAllByTestId('chat-previous-session-toggle')).toHaveLength(1);
+    expect(screen.queryAllByText(ROW_TEXT)).toHaveLength(0);
   });
 });
 
