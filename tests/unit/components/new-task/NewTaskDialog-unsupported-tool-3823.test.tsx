@@ -3,22 +3,22 @@
  * (Issue #3823).
  *
  * The notice stands before a duration is picked and beside a grant that is
- * already on. The answer mode is not offered: neither choice would change
- * anything. Turning it on is not refused. Same harness as
- * `NewTaskDialog-answer-mode-3863.test.tsx`.
+ * already on, and the answer mode is not offered: neither choice would change
+ * anything. What the field may show is written out below, word for word, and
+ * every scene must show exactly that. Turning it on is not refused. Same harness
+ * as `NewTaskDialog-answer-mode-3863.test.tsx`, with the real next-intl over the
+ * real dictionaries.
  *
  * @vitest-environment jsdom
  */
 
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
-const locale = vi.hoisted(() => ({ current: 'ja' }));
-vi.mock('next-intl', async () => {
-  const { createRealIntlMock } = await import('@tests/helpers/real-intl');
-  return createRealIntlMock(() => locale.current);
-});
+vi.mock('next-intl', async (importOriginal) => await importOriginal<typeof import('next-intl')>());
 
 const nav = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock('next/navigation', () => ({
@@ -27,11 +27,13 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
+import { NextIntlClientProvider } from 'next-intl';
 import { NewTaskProvider, useNewTask } from '@/contexts/NewTaskContext';
 import { NewTaskDialogHost } from '@/components/new-task/NewTaskDialogHost';
 import { ToastProvider } from '@/components/common/Toast';
 import { useNewTaskScreenTarget } from '@/hooks/useNewTaskScreenTarget';
 import { KeyboardShortcutsProvider } from '@/contexts/KeyboardShortcutsContext';
+import type { CLIToolType } from '@/lib/cli-tools/types';
 import {
   buildRepositories,
   buildWorktrees,
@@ -42,6 +44,8 @@ import {
 const server = vi.hoisted(() => ({
   send: { status: 201, body: {} } as { status: number; body: unknown },
   calls: [] as Array<{ url: string; method: string; body: unknown }>,
+  /** What arming answers with; null = on for the asked-for duration. */
+  autoYes: null as unknown,
   /** Overrides the list payload's worktrees. */
   worktrees: null as unknown[] | null,
 }));
@@ -60,17 +64,35 @@ function OpenButton() {
   );
 }
 
-function renderShell(screenTarget: { worktreeId: string; instanceId: string }) {
+const LOCALES = path.resolve(__dirname, '../../../../locales');
+const messagesOf = (language: string) =>
+  Object.fromEntries(
+    readdirSync(path.join(LOCALES, language)).map((file) => [
+      path.basename(file, '.json'),
+      JSON.parse(readFileSync(path.join(LOCALES, language, file), 'utf8')),
+    ]),
+  );
+
+function renderShell(language: string, screenTarget: { worktreeId: string; instanceId: string }) {
   return render(
-    <ToastProvider>
-      <KeyboardShortcutsProvider>
-        <NewTaskProvider>
-          <ScreenTarget {...screenTarget} />
-          <OpenButton />
-          <NewTaskDialogHost />
-        </NewTaskProvider>
-      </KeyboardShortcutsProvider>
-    </ToastProvider>,
+    <NextIntlClientProvider
+      locale={language}
+      timeZone="UTC"
+      messages={messagesOf(language)}
+      onError={(error) => {
+        throw error;
+      }}
+    >
+      <ToastProvider>
+        <KeyboardShortcutsProvider>
+          <NewTaskProvider>
+            <ScreenTarget {...screenTarget} />
+            <OpenButton />
+            <NewTaskDialogHost />
+          </NewTaskProvider>
+        </KeyboardShortcutsProvider>
+      </ToastProvider>
+    </NextIntlClientProvider>,
   );
 }
 
@@ -84,6 +106,7 @@ beforeEach(() => {
   nav.push.mockClear();
   server.calls = [];
   server.send = { status: 201, body: SENT_MESSAGE };
+  server.autoYes = null;
   server.worktrees = null;
   vi.stubGlobal(
     'fetch',
@@ -95,7 +118,9 @@ beforeEach(() => {
         return jsonResponse({ worktrees: server.worktrees ?? buildWorktrees(), repositories: buildRepositories() });
       }
       if (url.endsWith('/auto-yes')) {
-        return jsonResponse({ enabled: true, expiresAt: Date.now() + Number(body?.duration ?? 3600000), pollingStarted: true });
+        return jsonResponse(
+          server.autoYes ?? { enabled: true, expiresAt: Date.now() + Number(body?.duration ?? 3600000), pollingStarted: true },
+        );
       }
       if (url.endsWith('/send')) {
         return jsonResponse(server.send.body, server.send.status);
@@ -111,17 +136,33 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-/** The fixture's worktrees, with `vibe-local` added where gemini is, and these instances on. */
+const NOW = new Date('2027-01-01T00:00:00Z').getTime();
+const SUPPORTED: readonly CLIToolType[] = [
+  'claude',
+  'codex',
+  'copilot',
+  'opencode',
+  'opencode-v2',
+  'antigravity',
+  'command-code',
+];
+const UNSUPPORTED = ['gemini', 'vibe-local'] as const;
+
+/** The fixture's worktrees, one of them with every tool on its roster, and these instances on. */
 function worktreesWith(...armed: string[]) {
   return buildWorktrees().map((worktree) =>
     worktree.id !== 'wt-b-main'
       ? worktree
       : {
           ...worktree,
-          agentInstances: [
-            ...(worktree.agentInstances ?? []),
-            { id: 'vibe-local', cliTool: 'vibe-local' as const, alias: '', order: 3 },
-          ],
+          agentInstances: [...SUPPORTED, ...UNSUPPORTED].map((tool, order) => ({
+            id: tool,
+            cliTool: tool,
+            alias: '',
+            order,
+          })),
+          // No session: every tool's row is then the same, whatever it does while one runs.
+          sessionStatusByInstance: {},
           autoYesByInstance: Object.fromEntries(
             armed.map((id) => [id, { enabled: true, expiresAt: Date.now() + 3_600_000 }]),
           ),
@@ -131,70 +172,145 @@ function worktreesWith(...armed: string[]) {
 
 const field = (): HTMLElement => screen.getByText('Auto-Yes', { selector: 'label' }).parentElement!;
 
+const READ_ATTRIBUTES = ['title', 'aria-label', 'placeholder'] as const;
+
+/** Every word under `root` in document order: one entry per text node, `[attribute]` before an attribute's. */
+function wordsOf(root: Element): string[] {
+  const words: string[] = [];
+  const visit = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = (node.textContent ?? '').trim();
+      if (text !== '') words.push(text);
+      return;
+    }
+    if (node instanceof Element) {
+      for (const attribute of READ_ATTRIBUTES) {
+        const value = node.getAttribute(attribute);
+        if (value) words.push(`[${attribute}] ${value}`);
+      }
+    }
+    node.childNodes.forEach(visit);
+  };
+  visit(root);
+  return words;
+}
+
+const HOURS = Array.from({ length: 24 }, (_, index) => index + 1);
+
 const LANGUAGES = [
   {
     language: 'ja',
-    notice: 'Auto-Yes はこの道具の確認に答えません（非対応）',
+    notices: {
+      gemini: 'Auto-Yes はこの道具の確認に答えません（非対応）。確認はあなたが答えます',
+      'vibe-local':
+        'Auto-Yes はこの道具の確認に答えません（非対応）。vibe-local は確認なしで実行する設定（`-y`）で起動しています',
+    },
+    keep: '変えない（無効のまま）',
+    keepUnknown: '変えない（状態は不明）',
+    durations: HOURS.map((hours) => `${hours}時間 有効にする`),
+    active: 'このエージェントで有効（残り 1:00:00）。変更しません。',
+    unknown: 'Auto-Yes の状態を確認できませんでした（有効になっている可能性があります）。',
+    scope: 'この依頼だけでなく、期限まで このエージェントに効きます。',
     promises: /自動で答え|自動応答|おまかせ|慎重/,
     risk: '自動応答により、意図しない操作',
   },
   {
     language: 'en',
-    notice: 'Auto-Yes does not answer the confirmations of this tool (not supported)',
+    notices: {
+      gemini: 'Auto-Yes does not answer the confirmations of this tool (not supported). You answer them',
+      'vibe-local':
+        'Auto-Yes does not answer the confirmations of this tool (not supported). vibe-local is started with the setting that runs without confirming (`-y`)',
+    },
+    keep: 'Leave off',
+    keepUnknown: 'Leave as it is (state unknown)',
+    durations: HOURS.map((hours) => (hours === 1 ? 'Turn on for 1 hour' : `Turn on for ${hours} hours`)),
+    active: 'On for this agent, 1:00:00 left. Left as it is.',
+    unknown: 'Could not confirm the Auto-Yes state; it may be on for this agent.',
+    scope: 'Applies to this agent until it expires, not only to this request.',
     promises: /are answered|answered automatically|Automatic responses|Careful|Recommended/i,
     risk: 'Automatic responses may result in unintended operations',
   },
 ] as const;
 
-describe.each(LANGUAGES)('[#3823] NewTaskDialog in $language', ({ language, notice, promises, risk }) => {
-  beforeEach(() => {
-    locale.current = language;
-  });
+describe.each(LANGUAGES)(
+  '[#3823] NewTaskDialog in $language',
+  ({ language, notices, keep, keepUnknown, durations, active, unknown, scope, promises, risk }) => {
+    beforeEach(() => {
+      // The time left is one of the words; only the clock stands still.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(NOW);
+    });
 
-  describe.each(['gemini', 'vibe-local'])('%s', (tool) => {
-    it('says so before and after a duration is picked, and offers no answer mode', async () => {
-      server.worktrees = worktreesWith();
-      renderShell({ worktreeId: 'wt-b-main', instanceId: tool });
-      await openDialog();
-      expect((await screen.findByTestId('new-task-auto-yes-unsupported')).textContent).toContain(notice);
-
+    async function openOn(tool: string, ...armed: string[]): Promise<HTMLElement> {
+      server.worktrees = worktreesWith(...armed);
+      renderShell(language, { worktreeId: 'wt-b-main', instanceId: tool });
+      return openDialog();
+    }
+    const pickOneHour = (): void => {
       fireEvent.change(screen.getByTestId('new-task-auto-yes'), { target: { value: '3600000' } });
+    };
 
-      expect(screen.getByTestId('new-task-auto-yes-unsupported').textContent).toContain(notice);
-      expect(screen.queryByTestId('new-task-auto-yes-answer-mode-options')).toBeNull();
-      expect(screen.queryByTestId('new-task-auto-yes-risk')).toBeNull();
-      expect(field().textContent).not.toMatch(promises);
+    describe.each(UNSUPPORTED)('%s', (tool) => {
+      const head = ['Auto-Yes', notices[tool]];
+
+      it('before a duration is picked: these words and no others', async () => {
+        await openOn(tool);
+        await screen.findByTestId('new-task-auto-yes');
+        expect(wordsOf(field())).toEqual([...head, keep, ...durations]);
+      });
+
+      it('once a duration is picked: these words and no others', async () => {
+        await openOn(tool);
+        await screen.findByTestId('new-task-auto-yes');
+        pickOneHour();
+        expect(wordsOf(field())).toEqual([...head, keep, ...durations]);
+      });
+
+      it('beside a grant that is already on: these words and no others', async () => {
+        await openOn(tool, tool);
+        await screen.findByTestId('new-task-auto-yes-active');
+        expect(wordsOf(field())).toEqual([...head, active]);
+      });
+
+      it('when the state could not be read: these words and no others', async () => {
+        const textarea = await openOn(tool);
+        // Armed with no expiry in the answer, and then the send is refused: the dialog stays up.
+        server.autoYes = { enabled: true };
+        server.send = { status: 500, body: { error: 'no' } };
+        pickOneHour();
+        fireEvent.change(textarea, { target: { value: 'go' } });
+        fireEvent.click(screen.getByTestId('new-task-send'));
+        await screen.findByTestId('new-task-auto-yes-unknown');
+        expect(wordsOf(field())).toEqual([...head, keepUnknown, ...durations, unknown]);
+      });
     });
 
-    it('says so beside a grant that is already on', async () => {
-      server.worktrees = worktreesWith(tool);
-      renderShell({ worktreeId: 'wt-b-main', instanceId: tool });
-      await openDialog();
-
-      expect(await screen.findByTestId('new-task-auto-yes-active')).toBeDefined();
-      expect(screen.getByTestId('new-task-auto-yes-unsupported').textContent).toContain(notice);
-      expect(field().textContent).not.toMatch(promises);
+    it.each(SUPPORTED)('%s: the field still says how long it applies, before and after a duration', async (tool) => {
+      await openOn(tool);
+      await screen.findByTestId('new-task-auto-yes');
+      expect(screen.queryByTestId('new-task-auto-yes-unsupported')).toBeNull();
+      expect(wordsOf(field())).toContain(scope);
+      pickOneHour();
+      expect(wordsOf(field())).toContain(scope);
     });
-  });
 
-  it('control: a supported tool shows no notice, and offers the answer mode', async () => {
-    server.worktrees = worktreesWith();
-    renderShell({ worktreeId: 'wt-b-main', instanceId: 'copilot' });
-    await openDialog();
-    fireEvent.change(await screen.findByTestId('new-task-auto-yes'), { target: { value: '3600000' } });
+    it('control: a supported tool shows no notice, and offers the answer mode', async () => {
+      await openOn('copilot');
+      await screen.findByTestId('new-task-auto-yes');
+      pickOneHour();
 
-    expect(screen.queryByTestId('new-task-auto-yes-unsupported')).toBeNull();
-    expect(screen.getByTestId('new-task-auto-yes-answer-mode-options')).toBeDefined();
-    expect(field().textContent).toMatch(promises);
-    expect(screen.getByTestId('new-task-auto-yes-risk').textContent).toContain(risk);
-  });
-});
+      expect(screen.queryByTestId('new-task-auto-yes-unsupported')).toBeNull();
+      expect(screen.getByTestId('new-task-auto-yes-answer-mode-options')).toBeDefined();
+      expect(field().textContent).toMatch(promises);
+      expect(screen.getByTestId('new-task-auto-yes-risk').textContent).toContain(risk);
+    });
+  },
+);
 
 describe('[#3823] NewTaskDialog — turning it on is not refused', () => {
   it('gemini: the grant is asked for, then the task is sent', async () => {
-    locale.current = 'ja';
     server.worktrees = worktreesWith();
-    renderShell({ worktreeId: 'wt-b-main', instanceId: 'gemini' });
+    renderShell('ja', { worktreeId: 'wt-b-main', instanceId: 'gemini' });
     const textarea = await openDialog();
     await screen.findByTestId('new-task-auto-yes-unsupported');
     fireEvent.change(screen.getByTestId('new-task-auto-yes'), { target: { value: '3600000' } });

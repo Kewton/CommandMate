@@ -214,6 +214,45 @@ describe('[#3823] commandmate send --auto-yes', () => {
   });
 });
 
+/**
+ * What an entry of the two responses reads as in `ls` and `instances`. A reason a
+ * later server sends is still a reason: neither may show it as Auto-Yes answering.
+ */
+const LATER_REASON = 'some-later-reason';
+const COUNTDOWN = /^\d+:\d\d(:\d\d)?$/;
+const READINGS: ReadonlyArray<{ name: string; entry: Record<string, unknown>; ls: string | RegExp; instances: string }> = [
+  { name: 'the reason this build knows', entry: { notAnswering: NOT_SUPPORTED }, ls: 'unsupported', instances: 'unsupported' },
+  { name: 'another reason', entry: { notAnswering: LATER_REASON }, ls: 'not-answering', instances: 'not-answering' },
+  {
+    name: 'the known reason under a contract that stops it',
+    entry: { notAnswering: NOT_SUPPORTED, blockedByContract: true },
+    ls: 'unsupported',
+    instances: 'unsupported',
+  },
+  {
+    name: 'another reason under a contract that stops it',
+    entry: { notAnswering: LATER_REASON, blockedByContract: true },
+    ls: 'not-answering',
+    instances: 'not-answering',
+  },
+  { name: 'no reason', entry: {}, ls: COUNTDOWN, instances: 'yes' },
+  { name: 'no reason under a contract that stops it', entry: { blockedByContract: true }, ls: 'blocked', instances: 'blocked' },
+  { name: 'a reason that is not a string (true)', entry: { notAnswering: true }, ls: COUNTDOWN, instances: 'yes' },
+  { name: 'a reason that is not a string (null)', entry: { notAnswering: null }, ls: COUNTDOWN, instances: 'yes' },
+  {
+    name: 'off, with the known reason',
+    entry: { enabled: false, expiresAt: null, notAnswering: NOT_SUPPORTED },
+    ls: 'off',
+    instances: 'no',
+  },
+  {
+    name: 'off, with another reason',
+    entry: { enabled: false, expiresAt: null, notAnswering: LATER_REASON },
+    ls: 'off',
+    instances: 'no',
+  },
+];
+
 describe('[#3823] ls', () => {
   const armed = (extra: Record<string, unknown> = {}) => ({ enabled: true, expiresAt: Date.now() + HOUR_MS, ...extra });
   const unsupported = () => armed({ notAnswering: NOT_SUPPORTED });
@@ -264,6 +303,24 @@ describe('[#3823] ls', () => {
     expect(cell(await runLs({ gemini: armed() }, 'gemini'))).toMatch(/^\d+:\d\d(:\d\d)?$/);
   });
 
+  it.each(READINGS)('$name', async ({ entry, ls }) => {
+    const printed = cell(await runLs({ gemini: armed(entry) }, 'gemini'));
+    if (typeof ls === 'string') expect(printed).toBe(ls);
+    else expect(printed).toMatch(ls);
+  });
+
+  it('claude with time left and another instance with another reason: that one is named', async () => {
+    const states = { claude: armed(), codex: armed({ notAnswering: LATER_REASON }) };
+    expect(cell(await runLs(states))).toBe('not-answering (codex)');
+  });
+
+  it('--json carries a reason this build does not know as it came', async () => {
+    const rows = JSON.parse(await runLs({ codex: armed({ notAnswering: LATER_REASON }) }, 'codex', '--json')) as Array<{
+      autoYesByInstance: Record<string, Record<string, unknown>>;
+    }>;
+    expect(rows[0].autoYesByInstance.codex.notAnswering).toBe(LATER_REASON);
+  });
+
   it('--json carries the reason, on the unsupported entry only', async () => {
     const rows = JSON.parse(await runLs({ claude: armed(), gemini: unsupported() }, 'claude', '--json')) as Array<{
       autoYesByInstance: Record<string, Record<string, unknown>>;
@@ -305,13 +362,28 @@ describe('[#3823] instances', () => {
     'vibe-local': { enabled: false, expiresAt: null },
   };
 
-  it('AUTO_YES reads yes, blocked, unsupported and no, each on its own row', async () => {
-    const lines = (await runInstances(STATES)).split('\n');
+  /** AUTO_YES by instance id. */
+  async function autoYesCells(states: Record<string, unknown>): Promise<Record<string, string>> {
+    const lines = (await runInstances(states)).split('\n');
     const column = lines[0].indexOf('AUTO_YES');
-    const cells = Object.fromEntries(
+    return Object.fromEntries(
       ROSTER.map((id) => [id, lines.find((line) => line.startsWith(`${id} `))!.slice(column).split(/\s+/)[0]])
     );
-    expect(cells).toEqual({
+  }
+
+  it.each(READINGS)('$name', async ({ entry, instances }) => {
+    expect((await autoYesCells({ gemini: on(entry) })).gemini).toBe(instances);
+  });
+
+  it('--json carries a reason this build does not know as it came', async () => {
+    const rows = JSON.parse(await runInstances({ claude: on({ notAnswering: LATER_REASON }) }, '--json')) as Array<
+      Record<string, unknown>
+    >;
+    expect(rows.find((r) => r.instanceId === 'claude')).toMatchObject({ autoYes: true, autoYesNotAnswering: LATER_REASON });
+  });
+
+  it('AUTO_YES reads yes, blocked, unsupported and no, each on its own row', async () => {
+    expect(await autoYesCells(STATES)).toEqual({
       claude: 'yes',
       antigravity: 'blocked',
       'command-code': 'yes',
