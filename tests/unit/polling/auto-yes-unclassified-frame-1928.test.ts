@@ -256,7 +256,7 @@ describe('[#1928] the gate does not switch Auto-Yes off', () => {
     expect(getLastPolicySuppression(WORKTREE_ID, 'antigravity')).toBeNull();
   });
 
-  it('can be put back to the pre-#1928 behaviour without a redeploy', async () => {
+  it('is not taken off by `legacy`: nothing is answered, and the reason is left (#3823)', async () => {
     process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = 'claude=legacy';
 
     const result = await detectAndRespondToPrompt(
@@ -266,10 +266,10 @@ describe('[#1928] the gate does not switch Auto-Yes off', () => {
       AGENT_WROTE_A_LIST,
     );
 
-    // The escape hatch §13.1 asks for: an operator who sees the rollout misfire
-    // gets the old behaviour back by flipping an env var, including the old
-    // behaviour's bug.
-    expect(result).toBe('responded');
-    expect(getLastPolicySuppression(WORKTREE_ID, 'claude')).toBeNull();
+    // The escape hatch §13.1 asked for brought the old behaviour's bug back with
+    // it, so #3823 retired it; an operator may stop the tool (`claude=stop`).
+    expect(result).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'claude')?.reason).toBe('unclassified-frame');
   });
 });

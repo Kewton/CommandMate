@@ -36,9 +36,14 @@ import {
 import {
   isBaseRuleSuppressionReason,
   QUESTION_LEFT_TO_HUMAN_SUPPRESSION_REASON,
+  STOPPED_BY_OPERATOR_SUPPRESSION_REASON,
   TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
 } from '@/lib/polling/auto-yes-suppression-reason';
-import { autoYesQuestionTreatment, classifyAutoYesQuestion } from '@/lib/polling/auto-yes-dialog-gate';
+import {
+  autoYesQuestionTreatment,
+  classifyAutoYesQuestion,
+  isAutoYesStoppedByOperator,
+} from '@/lib/polling/auto-yes-dialog-gate';
 import { detectPromptOnCleanFrame } from '@/lib/polling/response-checker';
 import { stripAnsi, stripBoxDrawing } from '@/lib/detection/cli-patterns';
 import { DEFAULT_AUTO_YES_ANSWER_MODE, type AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
@@ -307,6 +312,9 @@ function evaluateContract(
   // would answer `question-left-to-human`, which names a mode that changes nothing.
   if (isAutoYesUnsupported(cliToolId)) {
     return { state: 'base-withholds', reason: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON, contract };
+  }
+  if (isAutoYesStoppedByOperator(cliToolId)) {
+    return { state: 'base-withholds', reason: STOPPED_BY_OPERATOR_SUPPRESSION_REASON, contract };
   }
   // Issue #3863: a question, as the poller's base rules treat it under the answer mode.
   const question = questionTreatmentOf(input.payload, promptData, cliToolId);

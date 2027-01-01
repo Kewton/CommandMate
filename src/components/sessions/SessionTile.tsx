@@ -1188,6 +1188,8 @@ function SessionTileCard({
                 releasedByRestart={autoYes.releasedByRestart}
                 // Issue #3863: the answer mode while ON, as the worktree screen shows it.
                 answerMode={autoYes.answerMode}
+                // Issue #3823: ON, but the server answers nothing of this tool.
+                notAnswering={autoYes.notAnswering}
                 lastAutoResponse={null}
                 cliToolName={cliToolId}
                 inline

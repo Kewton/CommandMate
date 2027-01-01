@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach, onTestFinished } from 'vitest';
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 // Issue #2865: the poller answers only a session created in the worktree's own
 // directory. Ownership itself is covered by tests/unit/tmux/session-ownership.test.ts.
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
@@ -43,6 +46,7 @@ import {
   AUTO_STOP_ERROR_THRESHOLD,
 } from '@/config/auto-yes-config';
 import { buildClaude1000RowPermissionFrame } from '../../fixtures/claude-1000-row-prompt';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 // Mock modules for pollAutoYes testing (Issue #161)
 vi.mock('@/lib/session/cli-session', () => ({
@@ -93,17 +97,13 @@ vi.mock('@/lib/db/db-instance', () => ({
  * own dialog detector does not vouch for — the bare `Do you want to proceed?
  * (y/n)` these tests use as a stand-in prompt. What they pin is the poller's
  * machinery (duplicate prevention, the retry window, the cooldown, the send,
- * the stop condition), not the gate, so each one runs claude under the kill
- * switch's `legacy`, the setting an operator restores the old answer with.
+ * the stop condition), not the gate, so each one runs claude with the gate
+ * taken off (`ungated-dialog-gate`, #3823).
  * The gate's refusal itself: tests/unit/polling/auto-yes-generic-yes-no-3822.test.ts.
  */
 function useLegacyClaudeDialogGate(): void {
-  const original = process.env.CM_AUTOYES_DIALOG_GATE;
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
-  onTestFinished(() => {
-    if (original === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-    else process.env.CM_AUTOYES_DIALOG_GATE = original;
-  });
+  takeOffDialogGate('claude');
+  onTestFinished(() => putBackDialogGate());
 }
 
 describe('auto-yes-manager', () => {

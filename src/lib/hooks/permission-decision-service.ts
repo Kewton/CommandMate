@@ -40,6 +40,7 @@ import { getAutoYesState } from '@/lib/auto-yes-state';
 import { getDbInstance } from '@/lib/db/db-instance';
 import { createMessage } from '@/lib/db/chat-db';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { isAutoYesStoppedByOperator } from '@/lib/polling/auto-yes-dialog-gate';
 import { getSessionAutoYesPolicy } from '@/lib/polling/auto-yes-policy';
 import { autoYesToolPolicyDenial } from '@/lib/polling/auto-yes-tool-policy';
 import {
@@ -50,6 +51,7 @@ import {
   type AutoYesPolicyLookup,
   type AutoYesSuppressionReason,
 } from '@/lib/polling/auto-yes-resolver';
+import { STOPPED_BY_OPERATOR_SUPPRESSION_REASON } from '@/lib/polling/auto-yes-suppression-reason';
 import { recordPolicySuppression } from '@/lib/polling/auto-yes-suppression-state';
 import { decideLedgerHookRequest, observeLedgerCliMode } from '@/lib/polling/auto-yes-confirmation-ledger';
 import {
@@ -94,7 +96,10 @@ export type PermissionDecisionReason =
    * not support; both count as off here.
    */
   | 'auto-yes-disabled'
-  /** A contract policy withheld the approval; see `suppressedBy`. */
+  /**
+   * A contract policy withheld the approval, or (Issue #3823) the operator
+   * stopped the tool; see `suppressedBy`.
+   */
   | 'policy-suppressed'
   /** The (worktreeId, instanceId) pair named no worktree this server knows. */
   | 'worktree-unresolved';
@@ -193,6 +198,7 @@ function readContractPolicy(session: PermissionRequestSession): AutoYesPolicyLoo
  * | `AskUserQuestion` | no-decision |
  * | Auto-Yes off / expired, or its tool refused by the tool policy (Issue #4436) | no-decision |
  * | Auto-Yes does not support the tool (Issue #3823) | no-decision |
+ * | the operator stopped the tool (Issue #3823) | no-decision + suppression |
  * | contract lookup failed (Issue #3822) | no-decision + suppression |
  * | policy suppresses (mode off, deny pattern, type) | no-decision + suppression |
  * | otherwise | allow |
@@ -250,6 +256,19 @@ export function decidePermissionRequest(
   // the dialog is drawn, and the poller records one when it reads it.
   if (isAutoYesUnsupported(cliToolId)) {
     return NO_DECISION('auto-yes-disabled');
+  }
+
+  // Issue #3823: withheld as a contract withholds, not as an Auto-Yes that is
+  // off. opencode's permissions never reach the poller, so a verdict with no
+  // reason on it would leave the instance with none, and the notification
+  // waiting for an answer that is not coming. Before the contract, which says nothing here.
+  if (isAutoYesStoppedByOperator(cliToolId)) {
+    return {
+      behavior: null,
+      reason: 'policy-suppressed',
+      suppressedBy: STOPPED_BY_OPERATOR_SUPPRESSION_REASON,
+      mode: null,
+    };
   }
 
   const policy = (deps.readPolicy ?? readContractPolicy)({ worktreeId, cliToolId, instanceId });

@@ -138,41 +138,39 @@ describe('[#1928] the kill switch', () => {
     });
   });
 
-  it('puts one tool back to the pre-#1928 behaviour', () => {
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = 'codex=legacy';
+  it.each(['codex=legacy', '*=legacy'])('does not take `legacy` (%s): the tool stays at its default (#3823)', (setting) => {
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = setting;
 
     expect(evaluateAutoYesDialogGate('codex', 'multiple_choice', numberedTranscript)).toMatchObject({
+      allowed: false,
+      gated: true,
+      mode: 'enforce',
+    });
+    // Its default, not `enforce`: this tool's is `legacy`.
+    expect(evaluateAutoYesDialogGate('command-code', 'multiple_choice', numberedTranscript)).toMatchObject({
       allowed: true,
       gated: false,
       mode: 'legacy',
     });
-    // …and only that tool.
-    expect(
-      evaluateAutoYesDialogGate('claude', 'multiple_choice', numberedTranscript).allowed,
-    ).toBe(false);
   });
 
-  it('is read on every call, so flipping it does not need a restart', () => {
-    expect(evaluateAutoYesDialogGate('codex', 'multiple_choice', numberedTranscript).allowed).toBe(
-      false,
-    );
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=legacy';
-    expect(evaluateAutoYesDialogGate('codex', 'multiple_choice', numberedTranscript).allowed).toBe(
-      true,
-    );
+  it('is read on every call', () => {
+    // The variable is the server's, so an operator changes it with a restart.
+    const allowed = () => evaluateAutoYesDialogGate('command-code', 'multiple_choice', numberedTranscript).allowed;
+    expect(allowed()).toBe(true);
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=stop';
+    expect(allowed()).toBe(false);
     delete process.env[AUTO_YES_DIALOG_GATE_ENV_VAR];
-    expect(evaluateAutoYesDialogGate('codex', 'multiple_choice', numberedTranscript).allowed).toBe(
-      false,
-    );
+    expect(allowed()).toBe(true);
   });
 
   it('takes a wildcard, and a tool entry beats it in either order', () => {
     const envWith = (value: string): NodeJS.ProcessEnv =>
       ({ [AUTO_YES_DIALOG_GATE_ENV_VAR]: value }) as unknown as NodeJS.ProcessEnv;
 
-    for (const spelling of ['*=legacy,codex=enforce', 'codex=enforce,*=legacy']) {
+    for (const spelling of ['*=stop,codex=enforce', 'codex=enforce,*=stop']) {
       expect(resolveAutoYesDialogGateMode('codex', envWith(spelling))).toBe('enforce');
-      expect(resolveAutoYesDialogGateMode('claude', envWith(spelling))).toBe('legacy');
+      expect(resolveAutoYesDialogGateMode('claude', envWith(spelling))).toBe('stop');
     }
   });
 
@@ -193,7 +191,7 @@ describe('[#1928] only the numbered-list inference is gated', () => {
     // it. Issue #3822 (the user's decision of 2026-10-20) gates a `(y/n)` on an
     // `enforce` tool too — none draws one, so it is left to a human
     // (`auto-yes-generic-yes-no-3822.test.ts`). What stays "alone" is a `legacy`
-    // tool's, which is unchanged (#3823), and the kill switch's `legacy`.
+    // tool's, which is unchanged (#3823).
     const verdict = evaluateAutoYesDialogGate(
       'gemini',
       'yes_no',

@@ -317,6 +317,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     autoYesEnabled,
     autoYesExpiresAt,
     autoYesBlockedByContract,
+    autoYesNotAnswering,
     autoYesReleasedByRestart,
     autoYesAnswerMode,
     autoYesStateMap,
@@ -1352,6 +1353,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                       inline
                       showToolName={false}
                       blockedByContract={autoYesBlockedByContract}
+                      notAnswering={autoYesNotAnswering}
                       releasedByRestart={autoYesReleasedByRestart}
                       answerMode={autoYesAnswerMode}
                       // Issue #4456: a refusal belongs to the active instance.

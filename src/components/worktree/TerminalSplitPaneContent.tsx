@@ -95,6 +95,7 @@ import { ChatSurface, isChatCardSelectionListOpen } from '@/components/worktree/
 import { useChatSurfaceLiveState } from '@/hooks/useChatSurfaceLiveState';
 import { PaneResizer } from '@/components/worktree/PaneResizer';
 import { AutoYesToggle, type AutoYesInstanceState } from '@/components/worktree/AutoYesToggle';
+import type { AutoYesNotAnsweringReason } from '@/types/auto-yes';
 import type { AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import { useTerminalPanePolling } from '@/hooks/useTerminalPanePolling';
 import { useSplitMessages } from '@/hooks/useSplitMessages';
@@ -228,6 +229,12 @@ export interface TerminalSplitPaneContentProps extends TerminalSplitPaneCoreProp
    */
   autoYesBlockedByContract?: boolean;
   /**
+   * Issue #3823: why this split's enabled Auto-Yes answers nothing, as the
+   * server judged it. A sibling of `autoYes` for the same reason as
+   * `autoYesBlockedByContract`.
+   */
+  autoYesNotAnswering?: AutoYesNotAnsweringReason;
+  /**
    * Issue #3730: Auto-Yes is OFF on this split's instance because the last
    * server restart released its grant. A sibling of `autoYes` for the same
    * reason as `autoYesBlockedByContract`.
@@ -349,6 +356,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   cliStatusHeldSince,
   autoYes,
   autoYesBlockedByContract = false,
+  autoYesNotAnswering,
   autoYesReleasedByRestart = false,
   autoYesAnswerMode,
   autoYesInstances,
@@ -1368,6 +1376,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
                 cliToolName={cliToolId}
                 inline
                 blockedByContract={autoYesBlockedByContract}
+                notAnswering={autoYesNotAnswering}
                 releasedByRestart={autoYesReleasedByRestart}
                 answerMode={autoYesAnswerMode}
                 // Issue #4456: a refusal belongs to this pane's instance.
@@ -1521,6 +1530,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       autoYesEnabled,
       autoYesExpiresAt,
       autoYesBlockedByContract,
+      autoYesNotAnswering,
       autoYesReleasedByRestart,
       autoYesAnswerMode,
       lastAutoResponse,

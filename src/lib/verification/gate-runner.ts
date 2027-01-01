@@ -1824,14 +1824,14 @@ interface RequiredBuiltinGates {
  * gates" button, which by construction always sends a proper subset.
  *
  * The failure that closes: a run with `gateIds: ['unit']` executes `unit`
- * alone, {@link aggregateRunStatus} sees one `passed`, the run is `passed` — and
- * because a Web run carries no `taskId`, `getVerifiableTask` adopts the
- * worktree's `failed` contract task and walks it `verify_started` ->
- * `verify_passed` -> `succeeded`. A contract declaring `requireScopeClean: true`
- * would have been closed as done with `scope.allow` never evaluated and no work
- * evidence ever established. So the two gates that judge the *contract* (rather
- * than the repository's own criteria) are forced back in whenever the contract
- * asked for them.
+ * alone, {@link aggregateRunStatus} sees one `passed`, and the run is `passed` —
+ * recorded against the worktree's contract task, which `getVerifiableTask`
+ * adopts because a Web run carries no `taskId`. A contract declaring
+ * `requireScopeClean: true` would have a green run on its record with
+ * `scope.allow` never evaluated and no work evidence ever established. So the
+ * two gates that judge the *contract* (rather than the repository's own
+ * criteria) are forced back in whenever the contract asked for them. Whether
+ * such a run may move the task is a separate question: {@link coversContract}.
  *
  * `scope` becomes `explicit`, not `implicit`: the caller did not name it, but a
  * declaration did, and a skip of a gate somebody required has to count against
@@ -1884,6 +1884,38 @@ function selectGates(
     return 'gateIds selected no gates; a run with no gates has nothing to report.';
   }
   return selection;
+}
+
+/**
+ * Whether a narrowed run still contains everything its contract asks for (Issue #4978).
+ *
+ * Only such a run may move the task: a pass of a part closed it as `succeeded` for good. Decided by
+ * the sets, not by whether gates were named. A built-in the contract lists counts even with its flag
+ * off; the ones an un-narrowed run adds by default do not, as no declaration asked for them.
+ */
+function coversContract(
+  selection: GateSelection,
+  declared: ResolvedGate[],
+  contractGateIds: string[] | null,
+  required: RequiredBuiltinGates
+): boolean {
+  const full: GateSelection | string = contractGateIds
+    ? selectGates(declared, contractGateIds, required)
+    : {
+        runWorkEvidence: required.workEvidence,
+        scope: required.scope ? 'explicit' : 'off',
+        runEnvClean: required.envClean,
+        gates: declared,
+      };
+  if (typeof full === 'string') return false;
+
+  const selected = new Set(selection.gates.map((gate) => gate.id));
+  return (
+    (selection.runWorkEvidence || !full.runWorkEvidence) &&
+    (selection.scope !== 'off' || full.scope === 'off') &&
+    (selection.runEnvClean || !full.runEnvClean) &&
+    full.gates.every((gate) => selected.has(gate.id))
+  );
 }
 
 /**
@@ -2364,8 +2396,8 @@ export async function startVerification(
   const taskId = input.taskId ?? task?.id ?? null;
   // An explicit gateIds always wins: `verify --gates lint` must mean lint even
   // when the contract asks for more.
-  const gateIds =
-    input.gateIds ?? (task ? resolveContractGateIds(task.contract) ?? undefined : undefined);
+  const contractGateIds = task ? resolveContractGateIds(task.contract) : null;
+  const gateIds = input.gateIds ?? contractGateIds ?? undefined;
 
   let config: VerifyConfig | null = null;
   let configFailure: string | null = null;
@@ -2403,6 +2435,9 @@ export async function startVerification(
   };
 
   let selection: GateSelection | null = null;
+  // A narrowed run has to show it covers the contract, so one whose selection
+  // cannot be resolved (no config, an unknown id) never does (#4978).
+  let coversTask = !input.gateIds;
   if (config && !configFailure) {
     // Contract gates come from the task this run is actually about (#1791), so
     // a detached contract contributes none — the same rule `requireCommit`
@@ -2416,6 +2451,7 @@ export async function startVerification(
         configFailure = selected;
       } else {
         selection = selected;
+        coversTask ||= coversContract(selected, declared, contractGateIds, requiredBuiltins);
       }
     }
   }
@@ -2430,12 +2466,14 @@ export async function startVerification(
     baseRef,
   });
 
-  // Whether this run may move the task is the state machine's call (#1548).
+  // A run of only a part of what the contract asks for sends the task no event
+  // at all, whatever it ends as; its result stays in the run record (#4978).
+  // For the rest, whether the task moves is the state machine's call (#1548).
   // It refuses `verify_started` from `succeeded`/`cancelled`, so an unrelated
   // manual run still cannot walk back a recorded verdict — while a `failed`
   // task, which a retry legitimately reopens, is no longer excluded by a status
   // check that could not tell the two apart.
-  const trackedTask = task;
+  const trackedTask = coversTask ? task : null;
 
   if (!config || !selection) {
     // Closed synchronously: there is no work to schedule, and leaving the row

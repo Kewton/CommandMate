@@ -69,6 +69,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     unsupported - armed, but Auto-Yes does not support that instance's tool
                (gemini, vibe-local) and answers none of its confirmations
                (Issue #3823; --json: autoYesByInstance.<id>.notAnswering)
+    stopped  - armed, but the server's settings stop Auto-Yes for that
+               instance's tool, so nothing is answered there (Issue #3823;
+               --json: autoYesByInstance.<id>.notAnswering)
     not-answering - armed, but the server says Auto-Yes answers nothing there,
                for a reason this CLI does not know (Issue #3823; the reason is
                --json: autoYesByInstance.<id>.notAnswering)
@@ -542,7 +545,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   Up/Down + Enter: a number, --default, a label matching two options and an
   option off screen are refused. While the instance's Auto-Yes is on,
   antigravity-permission is refused (auto_yes_active): run auto-yes <id>
-  --disable first (the trust screen is answered either way). Retry with the
+  --disable first (the trust screen is answered either way). That holds for a
+  tool stopped with CM_AUTOYES_DIALOG_GATE too; for a stopped tool only, respond
+  without --expect-screen answers it with Auto-Yes on. Retry with the
   same --operation-id and arguments to read the result instead of sending
   twice; other arguments under a used id are operation_id_conflict (41).
   answeredBy in the record is self-reported by the CLI. Residual race: keys typed at the pane
@@ -625,6 +630,22 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   a 'Warning:' line and exit 0, 'ls' and 'instances' read AUTO_YES 'unsupported',
   and 'wait' exits 10 with reason=tool-not-supported. Answer gemini's with
   respond. vibe-local is started with -y, which runs without confirming.
+
+  CM_AUTOYES_DIALOG_GATE=<tool>=stop (or *=stop) in the server's environment
+  stops Auto-Yes for a tool (Issue #3823): it stays on and answers none of its
+  confirmations or questions. --enable and send --auto-yes print a 'Warning:'
+  line and exit 0, 'ls' and 'instances' read AUTO_YES 'stopped', and 'wait'
+  exits 10 with reason=stopped-by-operator. Answer with respond. It takes
+  effect, and is undone, when the server restarts; to stop at once use
+  --disable. A misspelt entry stops nothing, and one with quotes or an
+  end-of-line comment in .env may stop nothing. So after a restart check that the tool is
+  reported as stopped: turn Auto-Yes on and look for the 'Warning:' line that
+  says it is stopped, or 'stopped' in ls. If neither appears, Auto-Yes starts
+  answering: --disable at once. The server log names entries it could not read
+  (auto-yes:dialog-gate-entries-ignored), but only once Auto-Yes first reads the
+  setting: a clean log right after a restart does not show that it is stopped.
+  The value legacy is no longer accepted and is read as though it were not
+  written.
 
   A server restart turns every grant OFF and never turns one back on. After a
   graceful stop (SIGINT / SIGTERM, e.g. /rebuild or 'commandmate stop') each

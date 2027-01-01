@@ -28,7 +28,7 @@ scrollback of later frames.
 spelling `capturePollerFrame` produces. The live UAT on the same session also
 read `● 1. Yes, overwrite / 2. … / 3. Cancel` written in a reply as
 `multiple_choice`, refused by the gate under `enforce` and allowed under
-`CM_AUTOYES_DIALOG_GATE=opencode-v2=legacy`.
+`CM_AUTOYES_DIALOG_GATE=opencode-v2=legacy` (a value retired since, #3823).
 
 Pinned by `tests/unit/detection/tools/dialogs.test.ts` (`[#2984]`) and
 `tests/unit/polling/auto-yes-dialog-gate-opencode-v2-2984.test.ts`.

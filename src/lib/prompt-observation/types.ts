@@ -134,7 +134,8 @@ export interface PromptObservationPollerRecord {
  * mode in effect: `question-left-to-human` under `careful`, and
  * `recommended-option-unidentified` under `recommended` when the recommended
  * option cannot be told. Issue #3823: `tool-not-supported` on every prompt of a
- * tool Auto-Yes does not support.
+ * tool Auto-Yes does not support, and `stopped-by-operator` on every prompt of
+ * one the operator stopped.
  */
 export type PromptObservationContractEvaluation =
   | {

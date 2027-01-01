@@ -25,6 +25,9 @@ const { isRunning, sendPromptAnswer } = vi.hoisted(() => ({
   sendPromptAnswer: vi.fn(async (_params: unknown) => {}),
 }));
 
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
@@ -80,6 +83,7 @@ import { captureSessionOutput } from '@/lib/session/cli-session';
 import { buildCurrentOutput } from '@/lib/session/current-output-builder';
 import { detectWorktreeSessionStatus } from '@/lib/session/worktree-status-helper';
 import type { AgentInstance } from '@/lib/cli-tools/types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WT = 'wt-4839-pr3';
 const FIXTURES = path.resolve(__dirname, '../../fixtures');
@@ -240,7 +244,7 @@ async function autoYesTick(raw: string): Promise<string> {
 }
 
 function useGate(gate: 'default' | 'legacy'): void {
-  if (gate === 'legacy') vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+  if (gate === 'legacy') takeOffDialogGate('codex');
 }
 
 beforeEach(() => {
@@ -266,7 +270,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
+  putBackDialogGate();
   db?.close();
   db = undefined;
 });

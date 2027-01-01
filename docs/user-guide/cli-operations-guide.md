@@ -193,6 +193,7 @@ commandmate ls --json \
 | `off(restart)` | `off` のうち、**サーバーの再起動で許可が外れた** instance（Issue #3730）。再起動で許可は戻りません。元の許可の期限まで、または `--enable` / `--disable` するまでこの表示になります。根拠は `--json` の `autoYesStopReasonByInstance.<instanceId>: "server-restart"`（武装中の `autoYesByInstance` とは別の欄） |
 | `blocked` | 武装しているが、その instance で実行中の契約が `autoYes.mode: off` を指定しているため**何にも答えない**（Issue #3723）。`off` と同じく人が答えないと進まない。根拠は `--json` の `autoYesByInstance.<instanceId>.blockedByContract: true` |
 | `unsupported` | 武装しているが、その instance の道具（gemini・vibe-local）に Auto-Yes が**対応していない**ため、確認に答えない（Issue #3823）。契約や設定では変わらない。残り時間としては数えない（`blocked` と同じ）。根拠は `--json` の `autoYesByInstance.<instanceId>.notAnswering: "tool-not-supported"` |
+| `stopped` | 武装しているが、サーバーの設定（`CM_AUTOYES_DIALOG_GATE=<tool>=stop`）でその道具を**止めている**ため、何にも答えない（Issue #3823）。残り時間としては数えない（`blocked` と同じ）。解くには環境変数を変えてサーバーを再起動する（[止める設定](#自動で答えるのを止めるcm_autoyes_dialog_gateissue-3823)）。根拠は `--json` の `autoYesByInstance.<instanceId>.notAnswering: "stopped-by-operator"` |
 | `not-answering` | 武装しているが、この CLI が**知らない理由**で、Auto-Yes は確認に答えないとサーバーが言っている（Issue #3823）。残り時間としては数えない。理由の字は `--json` の `autoYesByInstance.<instanceId>.notAnswering` |
 | `on` | 武装しているが期限が無い（サーバーが `expiresAt: null` を返した場合。通常のサーバーでは出ません） |
 | `-` | **判定できない**。#2512 より古いサーバー（`autoYesByInstance` が無い）／`idle` 以外の行で STATUS を説明する instance が 1 つも無い |
@@ -611,7 +612,8 @@ commandmate wait <worktree-id> --fail-on-upstream-fault  # 上流障害で compo
 `wait` の成功条件を「エージェントが止まった」から「**検証に合格した**」へ引き上げます。
 
 - `--verify`: 全ゲート（work-evidence + `.commandmate/verify.yaml` の宣言ゲート）を実行
-- `--require-work`: work-evidence ゲートのみ実行。全ゲートを回す前の安価な事前確認に使う
+- `--require-work`: work-evidence ゲートのみ実行。全ゲートを回す前の安価な事前確認に使う。
+  契約が求めるゲートの一部だけの run なので、合格でも不合格でも task の状態は動かない（契約が求める全部が work-evidence だけのときは動く。[verify --gates と task の状態](#wait---verify-との連携)）
 - 両方を同時指定してもエラーにはならない。work-evidence は常に全ゲートに含まれるため `--verify` が包含する
 - **opencode を名指しした run だけ、work-evidence に第 2 の証跡が加わる（Issue #2043）**。
   git が「コミットも未コミット変更も無い」と判定した**その分岐でのみ**、opencode 自身の diff 台帳を参照し、
@@ -1592,6 +1594,7 @@ commandmate respond <worktree-id> "Yes" --instance antigravity \
   `antigravity-model-picker`（effort を読めない）・`antigravity-slash-menu`・`unknown` は送る前に拒否します
 - **対象 instance の Auto-Yes が ON の間は、`antigravity-permission` に厳格モードで答えられません**（exit 40、`auto_yes_active`）。
   poller が同じ確認に自分で答えるため、競合して次の画面に Enter が届きうるからです。先に `commandmate auto-yes <worktree-id> --disable` で止めてください。
+  サーバーの設定（`CM_AUTOYES_DIALOG_GATE=…=stop`）で止めた道具でも、ON の間は同じです。
   `antigravity-trust` は Auto-Yes が答えない画面なので、ON のままでも答えられます
 - 信頼の確認は、kind に加えて**フォルダ（`approvalTarget`）が `--expect-target` と一致すること**が条件です。
   `--expect-target` を省くと何も送らず、画面のフォルダを `observedTarget` で返します。フォルダを読めない信頼の確認は拒否します
@@ -1829,7 +1832,7 @@ commandmate verify init --cwd <path> --json            # 対象リポジトリ�
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
-| `--gates <id1,id2>` | 実行するゲートID（カンマ区切り） | work-evidence + 宣言された全ゲート |
+| `--gates <id1,id2>` | 実行するゲートID（カンマ区切り）。契約が求める全部を流したときだけ task の状態が動く。一部だけの結果は run の記録に残る | work-evidence + 宣言された全ゲート |
 | `--instance <id>` | run を紐づけるエージェントインスタンスID | なし（worktree 単位の run） |
 | `--timeout <sec>` | ポーリングを打ち切るまでの秒数。開始の POST の前から数え、開始の POST と run の取得も含め、応答しない取得は期限で打ち切って exit 124（Issue #3983）。期限の直前に終わった run も判定を返すよう、最後の 1 回は期限の時刻に読む（期限の 2 秒前より後に始まる読みは期限の 2 秒後まで待つ） | 無制限 |
 | `--json` | run と gate results を stdout に JSON 出力 | 無効 |
@@ -2262,9 +2265,10 @@ Error: invalid task contract:
 さらに、ダイアログの判定が `enforce` の道具（claude・codex・copilot・opencode・opencode-v2）では、
 **その道具のダイアログ検出が確認と認めない（根拠の無い）`yes_no` には答えません**（Issue #3822。返答の中に引用された `(y/n)` や、
 Auto-Yes を ON にする前から開いていた汎用の `(y/n)` を含む。記録は `unclassified-frame`）。
-ダイアログの判定が `legacy` の道具（既定で command-code、運用者が `CM_AUTOYES_DIALOG_GATE=<tool>=legacy` を立てた道具（非対応の道具は除く））は、
+ダイアログの判定が既定で `legacy` の道具（command-code。`CM_AUTOYES_DIALOG_GATE` で `enforce` にしていない時）は、
 汎用の `(y/n)` に従来どおり答えます。antigravity は hook の受信がある確認に答えます。
 gemini・vibe-local は Auto-Yes の**非対応**の道具で、契約・答え方のモード・環境変数が何であっても、どの確認にも答えません（`tool-not-supported`。Issue #3823）。
+サーバーの設定で止めた道具（`CM_AUTOYES_DIALOG_GATE=<tool>=stop`）も、契約・答え方のモードが何であっても、どの確認にも答えません（`stopped-by-operator`。Issue #3823）。
 **Claude の編集確認（`Do you want to make this edit …?`）は `multiple_choice` 型**
 （実質 Yes/No＋allow-all の 3 択）なので、safe のままだと編集のたびにワーカーが停止します。
 無人で走らせる契約は `allow-listed` に広げ、危険操作は `denyPatterns` でエスカレートさせてください。
@@ -2421,7 +2425,16 @@ commandmate wait <id> --on-prompt human --verify   # 合格 0 / 不合格 20 / �
 commandmate task show "$TASK"                      # succeeded / failed / not_started
 ```
 
-`verify --gates` を明示した場合は契約より明示指定が優先されます。
+`verify --gates` を明示した場合は契約より明示指定が優先されます（契約の `success.*` が求める組み込みゲートは、
+名指ししなくても走ります）。
+
+**task の状態が動くのは、契約が求める全部のゲートを流した run だけです**（Issue #4978）。`verify --gates`・
+`wait --require-work`・画面の「落ちたゲートだけ流し直す」で一部だけを流した run は、合格・不合格・作業証跡ゼロ・
+中止・判定不能のどれで終わっても task の状態を動かさず、結果は run の記録（`verify show` / `verify history`）と
+終了コードに残ります。「全部」は契約の `verify.gates`（無ければ宣言された全ゲート）と、契約か verify.yaml が
+求める組み込みゲートです。全部を名指しした run は、task を動かすかどうかの点では、名指しなしの run と同じです
+（verify.yaml が読めないときを除く。そのときは名指しなしの run だけが task を動かします）。落ちたゲートだけを
+流し直して合格しても task は `failed` のままなので、`succeeded` にするには `--gates` なしで流してください。
 
 契約ファイルは検証ゲートの変更集合から除外されるため、worktree に置いたまま（未コミットでも）`send` できます。詳細は [契約ファイルは作業証跡に数えない](#契約ファイルは作業証跡に数えない)。
 
@@ -2912,11 +2925,12 @@ then answer; an answer that goes through releases the hold)」と表示します
 | `unclassified-frame`（Issue #1924） | 汎用の推定は番号付きの一覧を読んだが、その道具のダイアログ検出が確認と認めなかったので何も送らない。返答の中の番号付きの一覧に `1` と答える事故（#1896）を防ぐ位置 | 「because no tool-specific dialog detector recognised the frame」 |
 | `startup-trust-unhandled`（Issue #3757） | agy の起動時のフォルダ信頼の確認（`Do you trust the contents of this project?`）が画面にある。起動の手順の側が答えるもので、番号が無いので poller はプロンプトとして読めない。起動の窓が終わった後に出た場合は、次の send の準備待ちが答える | 「because agy's startup folder-trust confirmation is the launch's to answer, not Auto-Yes's; the next send confirms it once, or answer it at the pane」 |
 | `question-confirm-page`（Issue #3748） | Command Code と Claude の `AskUserQuestion` の確認画面（`Submit` / `Cancel`）。`Submit` は選択ではなくその時点の回答を確定するので、Auto-Yes は答えず人に任せる | 「because the question's Submit/Cancel confirmation commits the answers as they stand, so Auto-Yes leaves it to a human」 |
-| `question-left-to-human`（Issue #3822 / #3863） | 道具が操作者に尋ねている質問が画面にあり、答え方のモードが `careful`（慎重）なので何も送らない（claude の `AskUserQuestion` の選択画面と command-code の質問）。OpenCode V2 の質問フォームは、どちらのモードでもこの理由で見送る。契約の判定ではないので、`allowPromptTypes` に `multiple_choice` を書いても答えない。`CM_AUTOYES_DIALOG_GATE=<tool>=legacy`（キルスイッチ）を立てても、ダイアログの判定が既定で `legacy` の道具（command-code など）でも、慎重なら質問は見送る（Issue #3863 で質問の判別をダイアログの判定から切り離した）。copilot の質問（`ask_user`）と codex の質問（`request_user_input`）は画面に質問の目印が無いので、選択肢の行が許可の文言（実機で採取した `Yes` / `Allow` など）として読めない copilot / codex の番号付きリストを、慎重なら質問かもしれないものとしてこの理由で見送る（おまかせでは従来どおり答える。Issue #3881）。質問の後の `Submit` / `Cancel` の確認画面は `question-confirm-page` のまま。おまかせ（`recommended`）では質問に推奨で答える（[答え方のモード](#答え方のモードおまかせ慎重issue-3863)） | 「because the agent is asking a question, and Auto-Yes answers permissions only (the careful answer mode, or a question form no mode answers); answer it at the pane (prompt --json, respond), or turn Auto-Yes on with --answer-mode recommended to have it pick the recommended option」 |
+| `question-left-to-human`（Issue #3822 / #3863） | 道具が操作者に尋ねている質問が画面にあり、答え方のモードが `careful`（慎重）なので何も送らない（claude の `AskUserQuestion` の選択画面と command-code の質問）。OpenCode V2 の質問フォームは、どちらのモードでもこの理由で見送る。契約の判定ではないので、`allowPromptTypes` に `multiple_choice` を書いても答えない。ダイアログの判定が既定で `legacy` の道具（command-code など）でも、慎重なら質問は見送る（Issue #3863 で質問の判別をダイアログの判定から切り離した）。copilot の質問（`ask_user`）と codex の質問（`request_user_input`）は画面に質問の目印が無いので、選択肢の行が許可の文言（実機で採取した `Yes` / `Allow` など）として読めない copilot / codex の番号付きリストを、慎重なら質問かもしれないものとしてこの理由で見送る（おまかせでは従来どおり答える。Issue #3881）。質問の後の `Submit` / `Cancel` の確認画面は `question-confirm-page` のまま。おまかせ（`recommended`）では質問に推奨で答える（[答え方のモード](#答え方のモードおまかせ慎重issue-3863)） | 「because the agent is asking a question, and Auto-Yes answers permissions only (the careful answer mode, or a question form no mode answers); answer it at the pane (prompt --json, respond), or turn Auto-Yes on with --answer-mode recommended to have it pick the recommended option」 |
 | `allow-once-unidentified`（Issue #3822） | 許可の確認が画面にあるが、「今回だけ許可」と読める選択肢が 1 つに決まらない（無い、または 2 つ以上ある）ので何も送らない。Auto-Yes が選ぶのは今回だけ許可の選択肢だけで、カーソルや既定がどこにあってもその番号を送る。永続の許可（`don't ask again`・`always allow`・`Persist to settings.json` など）・モードの変更（`allow all edits`・`Full Access` など）・拒否は選ばない。選択肢の読みは claude・codex・agy（antigravity）・command-code・copilot の実機の画面の文言から作ってあり、どの行も読めない番号付きの一覧は従来どおり（既定の選択肢、無ければ 1 番）。契約の判定ではないので `mode` は契約のまま記録され、`commandmate prompt --json` の `autoYes.contractEvaluation` は `policy-withholds` ではなく `base-withholds` になる | 「because no single option of the permission dialog allows this call only (the others save a rule, change the permission mode, or deny); Auto-Yes does not pick those, so answer it at the pane (prompt --json, respond)」 |
 | `recommended-option-unidentified`（Issue #3863） | 答え方のモードが `recommended`（おまかせ）で質問が画面にあるが、どの選択肢で答えるかが決まらないので何も送らない: 推奨（タイトルの末尾の `(Recommended)` / `（推奨）` / `(推奨)`）が 2 つ以上ある、タイトルと説明を区別できない選択肢がある、選ぶ選択肢が自由記述、複数選択の質問。契約の判定ではない（基本の規則の見送り）。`commandmate prompt --json` の `autoYes.contractEvaluation` も同じ画面・同じモードで読み直して `base-withholds`（`reason` はこの語）になり、慎重のときの質問は `base-withholds`（`question-left-to-human`）になる。毎回のポーリングで判定し直す | 「because the question's recommended option could not be told (two or more marked recommended, a title it could not tell from its description, a typed-text or multi-select answer); answer it at the pane (prompt --json, respond)」 |
 | `no-hook-receipt`（Issue #3767） | agy の承認ダイアログが画面にあるが、それに対応する hook の問い合わせ（`PreToolUse`）の受信が無い。(1) 受信が一度も無い、(2) ダイアログが最後の受信から窓（8 秒）より後に出た、(3) ダイアログが受信より前から出ていた（返答中の引用など）、(4) 受信が途絶えた、(5) 受信が前のダイアログに使い済み、(6) Auto-Yes が受信の確認へキーを送ってから 18 秒（窓＋観測の猶予＋応答後の待ち）を過ぎても確認が残っている（キーで閉じなかったか、受信の無い別の確認と入れ替わった。Issue #3789。送信が途中で切れた場合も、切れた時点から猶予（18 秒）を数え、過ぎても確認が残れば no-hook-receipt として記録する。入力欄にキーの一部が残っていることがある。ただし、中断の後に、より具体的な抑止の理由（partial-answer）が記録された場合は、その理由を保ち、no-hook-receipt としては記録しない）、のいずれか。サーバーのログ `antigravity-autoyes-withheld-no-hook-receipt` の `hint` が区別する。**止まったときの対処**: `commandmate auto-yes <worktree-id> --disable` → `commandmate prompt <worktree-id> --json` → `commandmate respond <worktree-id> --expect-screen …` で答える（または UI で答える）。一度も受信が無い・途絶えた場合は `~/.gemini/config/hooks.json` の向き先を確認 | 「because there is no unused agy hook permission question for this dialog (none arrived in time, or the last one was spent on keys that did not clear it); answer it yourself (auto-yes --disable, prompt --json, respond --expect-screen) or check hooks.json」 |
 | `tool-not-supported`（Issue #3823） | 道具が Auto-Yes の非対応の道具（gemini・vibe-local）なので、どの確認にも何も送らない。この 2 つには、確認と、同じ形のただの文字を見分ける規則が無い。契約の判定ではなく、契約・答え方のモード・`CM_AUTOYES_DIALOG_GATE` のどの値でも変わらない。**人が答える**（`prompt --json`・`respond`、または UI）。gemini では、以前は Auto-Yes が答えていた次の 2 つも人が答える: 起動の窓の後に残った・遅れて出た信頼の確認、サインインの方法の選択（起動の窓の中でも）。`commandmate prompt --json` の `autoYes.contractEvaluation` は `base-withholds`（`reason` はこの語） | 「because Auto-Yes does not support this tool and answers none of its confirmations; answer it yourself (prompt --json, respond)」 |
+| `stopped-by-operator`（Issue #3823） | サーバーの設定（`CM_AUTOYES_DIALOG_GATE=<tool>=stop` か `*=stop`）でその道具を止めているので、どの確認にも質問にも何も送らず、許可の hook にも `allow` を返さない。契約の判定ではなく、契約・答え方のモードでは変わらない。**人が答える**（`prompt --json`・`respond`、または UI）。また答えさせるには、環境変数を変えてサーバーを再起動する（[止める設定](#自動で答えるのを止めるcm_autoyes_dialog_gateissue-3823)）。起動の間の信頼の確認と、質問の後の `Submit` / `Cancel` の確認画面の理由は、止めていても元のまま。`commandmate prompt --json` の `autoYes.contractEvaluation` は `base-withholds`（`reason` はこの語） | 「because the server's settings stop Auto-Yes for this tool (CM_AUTOYES_DIALOG_GATE=…=stop); answer it yourself (prompt --json, respond), or change that environment variable and restart the server to have Auto-Yes answer again」 |
 
 [`commandmate prompt --json`](#commandmate-prompt) の `autoYes.pollerRecord`（poller の記録）と `autoYes.contractEvaluation`（契約の再評価）は別の項目ですが、どちらもこの表と上の `reason` と同じ語を使います。
 
@@ -3378,6 +3392,58 @@ commandmate auto-yes <worktree-id> --enable --answer-mode careful  # 質問は�
 
 セッションが動いていないインスタンスで有効にしても、Auto-Yes は期限（`--duration`）まで有効のまま待ち、セッションが起動したら答えます（Issue #3329）。待っている間の確認は 1 分ごとです。止まる（`consecutive_errors`）のは、セッションはあるのに画面が読めない・答えを送れない失敗や、tmux に問い合わせられない失敗が続いたときです。
 
+### 自動で答えるのを止める（`CM_AUTOYES_DIALOG_GATE`、Issue #3823）
+
+サーバーの環境変数 `CM_AUTOYES_DIALOG_GATE` に `<道具>=stop` を書くと、Auto-Yes はその道具の確認にも質問にも答えません。
+ON のままでも答えず、人の回答に任せます。
+
+書き方は、書く場所で違います。どちらも例を 2 つ載せるので、使う方を 1 行だけ書いてください。
+`.env` と `export` のどちらか片方だけに書きます（両方に在ると、上げ方によって勝つ方が違います）。
+
+**`.env` に貼る形。** `.env` には引用符も行末の注釈も付けません。`scripts/start.sh`・`restart-nobuild.sh` はそれも値として読むので、付けると**止まりません**。
+
+```dotenv
+# codex だけ止める
+CM_AUTOYES_DIALOG_GATE=codex=stop
+# claude 以外を全部止める
+CM_AUTOYES_DIALOG_GATE=*=stop,claude=enforce
+```
+
+**サーバーを起動するシェルで `export` する形。** `*` を含む値は引用符で囲みます。
+
+```bash
+# codex だけ止める
+export CM_AUTOYES_DIALOG_GATE=codex=stop
+# claude 以外を全部止める
+export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
+```
+
+- 値は `stop` と `enforce`（その道具のダイアログの規則が認めた確認だけに答える）の 2 つ。道具の名前の指定が `*` に勝ち、
+  同じ名前を 2 度書いたら後が勝ちます（`claude=enforce,*=stop` でも、claude は止まりません）。名前も値も小文字です
+- `opencode=stop` は `opencode-v2` を止めません。別の道具の名前なので、両方止めるなら両方書きます
+- **効くのはサーバーの再起動の後です。** 今すぐ止めるには `commandmate auto-yes <worktree-id> --disable` を使います
+- **書いて再起動した後、止まっていると出る事を確かめてください。** 止めた道具の Auto-Yes を ON にして、
+  `auto-yes --enable` が `Warning: Auto-Yes is stopped for <道具> …` を出すか、`ls` の `AUTO_YES` が `stopped` なら止まっています。
+  どちらも出なければ止まっておらず、ON にした Auto-Yes が答え始めるので、すぐ `--disable` してください
+- 打ち間違い（`claude=stpo`・`cluade=stop`・`claude=STOP`）は書いていない物として読まれ、**止まりません**。読めなかった項目の名前は、
+  サーバーのログに `auto-yes:dialog-gate-entries-ignored` として 1 回だけ出ます。この知らせは Auto-Yes が初めて設定を読んだ時に
+  出るので、**再起動の直後にログがきれいでも、止まった証拠にはなりません**
+- 止まっている間は、`ls` / `instances` の `AUTO_YES` が `stopped`、`auto-yes --enable` / `send --auto-yes` が `Warning:` を 1 行
+  （exit は 0 のまま）、画面のトグルの横に「停止中（サーバーの設定）」、`wait` / `capture --json` / `prompt --json` の理由が
+  `stopped-by-operator` になります
+- **止めないもの**: 人の回答（`respond`・画面の回答欄）、起動の間の信頼の確認に CommandMate が答える動き、
+  道具そのものの許可の設定（確認なしで動かす設定で起動した道具は、`stop` でも確認なしで動きます）
+- **人の回答の例外**: agy の厳格な回答（`respond --expect-screen antigravity-permission`）は、止めた道具でも Auto-Yes が ON の間は
+  今までどおり `auto_yes_active` で断ります。先に `--disable` してください。止めた道具の時だけは、`--expect-screen` を付けない `respond` か画面でも答えられます
+
+**`legacy` は廃止しました。** 書いていない物として読まれ（`enforce` に読み替えるのではありません）、上の知らせが 1 回出ます。
+残っていても害はありません。関わるのは次の 2 組だけで、ほかの人は何もしなくて構いません。
+
+| 書いていた値 | 変わる事 | 代わり |
+|------|------|------|
+| claude・codex・copilot・opencode・opencode-v2 に `=legacy`（`*=legacy` を含む） | その道具の規則が認めない（根拠の無い）`(y/n)` と番号の一覧に、自動で答えなくなる | `(y/n)` は `commandmate respond` か画面で答える。**規則が認めない番号の一覧は `respond` も断ります（前からです）。端末で直に答えてください** |
+| command-code に効く `enforce`（`*=enforce` か `command-code=enforce`）を、`legacy` で打ち消していた（`*=enforce` と `command-code=legacy` を並べる、または `*=enforce,*=legacy` のように同じ名前の `enforce` の後に書く） | command-code に `enforce` が効き、質問と、根拠の無い `(y/n)` に自動で答えなくなる（許可の確認には答える） | command-code に効く `enforce` をやめる（`*=enforce` なら、`enforce` にしたい道具を名前で書く） |
+
 ### 答え方のモード（おまかせ／慎重）（Issue #3863）
 
 Auto-Yes を有効にするとき、エージェントが尋ねる**質問**にどう答えるかを選べます。
@@ -3393,7 +3459,7 @@ Auto-Yes を有効にするとき、エージェントが尋ねる**質問**に�
 - 推奨が 1 つも無ければ既定（カーソルの選択肢、無ければ 1 番）
 - 次のときは答えない（`recommended-option-unidentified`）: 推奨が 2 つ以上、タイトルと説明を区別できない選択肢がある、選ぶ選択肢が自由記述（`Type something` など）、複数選択の質問。説明の末尾に同じ表記があっても推奨とは数えない
 
-どちらのモードでも次は自動で答えません: 質問の後の `Submit` / `Cancel` の確認画面（`question-confirm-page`）、OpenCode / V2 の質問（質問フォームと API の質問）、契約が抑止したもの。copilot の質問（`ask_user`）と codex の質問（`request_user_input`）は、画面に質問と判別する根拠がありません。そこで慎重では、選択肢の行が許可の文言（実機で採取した `Yes` / `Allow` / `Always allow` など）として読めない copilot / codex の番号付きリストを、質問かどうか決められないものとして答えず人へ渡します（`question-left-to-human`。Issue #3881）。許可の文言が読める確認画面は今までどおり「今回だけ許可」で答えます。おまかせでは、決められないリストも従来どおり答えます。`CM_AUTOYES_DIALOG_GATE=<tool>=legacy`（キルスイッチ）は質問の扱いを変えません（慎重なら質問には答えません）。
+どちらのモードでも次は自動で答えません: 質問の後の `Submit` / `Cancel` の確認画面（`question-confirm-page`）、OpenCode / V2 の質問（質問フォームと API の質問）、契約が抑止したもの。copilot の質問（`ask_user`）と codex の質問（`request_user_input`）は、画面に質問と判別する根拠がありません。そこで慎重では、選択肢の行が許可の文言（実機で採取した `Yes` / `Allow` / `Always allow` など）として読めない copilot / codex の番号付きリストを、質問かどうか決められないものとして答えず人へ渡します（`question-left-to-human`。Issue #3881）。許可の文言が読める確認画面は今までどおり「今回だけ許可」で答えます。おまかせでは、決められないリストも従来どおり答えます。`CM_AUTOYES_DIALOG_GATE=<tool>=stop` で止めた道具では、どちらのモードでも質問にも許可にも答えません（`stopped-by-operator`）。
 
 - **モードは有効にするたびに決まります**（worktree × instance）。無効（期限切れを含む）から有効にするときは新しく始まり、省略すれば `recommended`。有効中にもう一度有効にするときは、省略すれば今のモードのままです。モードを変えると、同じ画面のままでも前のモードの判断は残りません
 - **契約との関係**: 契約の `autoYes` が上限で、モードはその下です（[task-contract.md](../design/task-contract.md) §2.4）
@@ -3627,6 +3693,8 @@ opencode     opencode opencode yes      no        claude-sonnet-4.6          ses
   `--json` では `autoYes: true` のまま `autoYesBlockedByContract: true` が付きます（該当しない行には付きません）
 - 有効でも、Auto-Yes が対応していない道具（gemini・vibe-local）なら `unsupported` と出ます（Issue #3823）。
   `--json` では `autoYes: true` のまま `autoYesNotAnswering: "tool-not-supported"` が付きます（該当しない行には付きません）
+- 有効でも、サーバーの設定（`CM_AUTOYES_DIALOG_GATE=<tool>=stop`）で止めている道具なら `stopped` と出ます（Issue #3823）。
+  `--json` では `autoYes: true` のまま `autoYesNotAnswering: "stopped-by-operator"` が付きます
 - 有効でも、この CLI が知らない理由でサーバーが「答えない」と言っている instance は `not-answering` と出ます（Issue #3823）。理由の字は `--json` の `autoYesNotAnswering` です
 - サーバーの再起動で許可が外れた instance は `no(restart)` と出ます（Issue #3730）。`--json` では
   `autoYes: false` に `autoYesStopReason: "server-restart"` が付きます（該当しない行には付きません）。

@@ -8,6 +8,10 @@
  *  - `ls` and `instances` print `unsupported`, `--json` carries the reason, and
  *    every other tool's row keeps its shape.
  *
+ * And when the server's settings stop a tool (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`):
+ * the same `Warning:` and exit 0, `stopped` in both lists, and `wait` names the
+ * reason on a confirmation, but ends on no confirmation that is not there.
+ *
  * @vitest-environment node
  */
 
@@ -63,6 +67,9 @@ import { formatRestartReleaseNotice } from '../../../../src/cli/commands/wait-no
 const WT = 'wt-cli-3823';
 const HOUR_MS = 3_600_000;
 const NOT_SUPPORTED = 'tool-not-supported';
+const STOPPED = 'stopped-by-operator';
+const GATE_ENV = 'CM_AUTOYES_DIALOG_GATE';
+const originalGateEnv = process.env[GATE_ENV];
 const originalFetch = global.fetch;
 
 let db: Database.Database;
@@ -78,6 +85,7 @@ function jsonResponse(status: number, body: unknown): Response {
 }
 
 beforeEach(async () => {
+  delete process.env[GATE_ENV];
   db = new Database(':memory:');
   runMigrations(db);
   const { setMockDb } = await import('@/lib/db/db-instance');
@@ -99,6 +107,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  if (originalGateEnv === undefined) delete process.env[GATE_ENV];
+  else process.env[GATE_ENV] = originalGateEnv;
   global.fetch = originalFetch;
   clearAllAutoYesStates();
   clearAutoYesPolicyCache();
@@ -152,6 +162,24 @@ describe('[#3823] commandmate auto-yes --enable against the real route', () => {
     await runAutoYes('--agent', tool);
 
     expect(stderrLines()).toEqual([`Auto-yes enabled for ${WT} (${tool}).`]);
+    expect(mockExit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['claude', 'claude=stop'],
+    ['command-code', '*=stop'],
+  ])('%s under %s: turned on, one Warning that says how to undo it, exit 0', async (tool, setting) => {
+    process.env[GATE_ENV] = setting;
+    await runAutoYes('--agent', tool, '--answer-mode', 'careful');
+
+    const lines = stderrLines();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(`Auto-yes enabled for ${WT} (${tool}).`);
+    expect(lines[1]).toMatch(/^Warning: /);
+    expect(lines[1]).toContain(`stopped for ${tool} by the server's settings`);
+    expect(lines[1]).toContain(GATE_ENV);
+    expect(lines[1]).toContain('restart the server');
+    expect(lines[1]).not.toMatch(/does not support|careful|recommended/);
     expect(mockExit).not.toHaveBeenCalled();
   });
 });
@@ -219,6 +247,17 @@ describe('[#3823] commandmate send --auto-yes', () => {
     expect(mockExit).not.toHaveBeenCalled();
   });
 
+  it('stopped by the server\'s settings: warns once, still sends and exits 0', async () => {
+    stubSend({ enabled: true, expiresAt: 1, answerMode: 'recommended', cliToolId: 'claude', notAnswering: STOPPED });
+
+    await runSend();
+
+    const lines = stderrLines();
+    expect(lines.filter((line) => line.startsWith('Warning:'))).toEqual([expect.stringContaining('stopped for claude')]);
+    expect(lines).toContain('Message sent.');
+    expect(mockExit).not.toHaveBeenCalled();
+  });
+
   it('a server older than the field: what it printed before', async () => {
     stubSend({ enabled: true, expiresAt: 1, cliToolId: 'gemini' });
 
@@ -236,6 +275,19 @@ const LATER_REASON = 'some-later-reason';
 const COUNTDOWN = /^\d+:\d\d(:\d\d)?$/;
 const READINGS: ReadonlyArray<{ name: string; entry: Record<string, unknown>; ls: string | RegExp; instances: string }> = [
   { name: 'the reason this build knows', entry: { notAnswering: NOT_SUPPORTED }, ls: 'unsupported', instances: 'unsupported' },
+  { name: 'stopped by the operator', entry: { notAnswering: STOPPED }, ls: 'stopped', instances: 'stopped' },
+  {
+    name: 'stopped by the operator under a contract that stops it',
+    entry: { notAnswering: STOPPED, blockedByContract: true },
+    ls: 'stopped',
+    instances: 'stopped',
+  },
+  {
+    name: 'off, stopped by the operator',
+    entry: { enabled: false, expiresAt: null, notAnswering: STOPPED },
+    ls: 'off',
+    instances: 'no',
+  },
   { name: 'another reason', entry: { notAnswering: LATER_REASON }, ls: 'not-answering', instances: 'not-answering' },
   {
     name: 'the known reason under a contract that stops it',
@@ -421,5 +473,80 @@ describe('[#3823] instances', () => {
     const gemini = rows.find((r) => r.instanceId === 'gemini')!;
     expect(gemini).toMatchObject({ autoYes: true });
     expect(gemini).not.toHaveProperty('autoYesNotAnswering');
+  });
+});
+
+describe('[#3823] wait, on a tool the server\'s settings stop', () => {
+  const PROMPT = {
+    type: 'multiple_choice',
+    question: 'Do you want to proceed?',
+    options: [
+      { number: 1, label: 'Yes', isDefault: true },
+      { number: 2, label: 'No' },
+    ],
+    status: 'pending',
+  };
+
+  /** copilot's read, a withheld call on record; with or without a confirmation on screen. */
+  function stubWait(prompt: boolean): void {
+    global.fetch = vi.fn(async () =>
+      jsonResponse(200, {
+        isRunning: true,
+        isPromptWaiting: prompt,
+        content: 'row',
+        fullOutput: 'row',
+        realtimeSnippet: '',
+        lineCount: 1,
+        lastCapturedLine: 1,
+        thinking: !prompt,
+        cliToolId: 'copilot',
+        isSelectionListActive: false,
+        lastServerResponseTimestamp: null,
+        serverPollerActive: true,
+        sessionStatus: prompt ? 'waiting' : 'running',
+        sessionStatusReason: prompt ? 'prompt_detected' : 'thinking_indicator',
+        promptData: prompt ? PROMPT : null,
+        autoYes: {
+          enabled: true,
+          expiresAt: Date.now() + HOUR_MS,
+          lastSuppression: { reason: STOPPED, mode: null, promptType: 'multiple_choice', at: Date.now() },
+        },
+      })
+    ) as unknown as typeof fetch;
+  }
+
+  async function startWait(): Promise<void> {
+    const { createWaitCommand } = await import('../../../../src/cli/commands/wait');
+    void createWaitCommand().parseAsync(['node', 'wait', WT, '--instance', 'copilot', '--timeout', '600']);
+    await vi.advanceTimersByTimeAsync(20_000);
+  }
+
+  beforeEach(async () => {
+    await import('../../../../src/cli/commands/wait');
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('a confirmation: exit 10, with the reason and what undoes it', async () => {
+    stubWait(true);
+    await startWait();
+
+    expect(mockExit).toHaveBeenCalledWith(10);
+    const said = stderrLines().join('\n');
+    expect(said).toContain(`reason=${STOPPED}`);
+    expect(said).toContain("the server's settings stop Auto-Yes for this tool");
+    expect(said).not.toContain('by contract policy');
+  });
+
+  it('a withheld call and no confirmation (copilot asks before every call): it keeps waiting', async () => {
+    stubWait(false);
+    await startWait();
+
+    expect(mockExit).not.toHaveBeenCalled();
+    expect(vi.mocked(global.fetch).mock.calls.length).toBeGreaterThan(1);
   });
 });

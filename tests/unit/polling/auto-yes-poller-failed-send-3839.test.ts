@@ -16,6 +16,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
   checkWorktreeSessionOwnership: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
 }));
@@ -109,6 +112,7 @@ import {
   setAutoYesLedgerClockTimersForTests,
 } from '@/lib/polling/auto-yes-confirmation-ledger';
 import { AUTO_YES_LEDGER_EVENTS as EV } from '@/lib/polling/auto-yes-confirmation-ledger-types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3839';
 const T0 = new Date('2026-10-23T10:00:00.000Z').getTime();
@@ -154,14 +158,12 @@ const lines = (event: string): Array<Record<string, unknown>> =>
 /**
  * Issue #3822: an enforce tool's dialog gate refuses a `(y/n)` its own rules do
  * not vouch for, so the typed-answer path this file exercises (`y`, a wait,
- * Enter) is reached on claude only under the kill switch's `legacy` — the
- * setting an operator restores it with. What is pinned here is the send, not
+ * Enter) is reached on claude only with the gate taken off
+ * (`ungated-dialog-gate`, #3823). What is pinned here is the send, not
  * the gate (the gate's refusal: `auto-yes-generic-yes-no-3822.test.ts`).
  */
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   db = new Database(':memory:');
   runMigrations(db);
   vi.clearAllMocks();
@@ -181,8 +183,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   vi.restoreAllMocks();
   clearAllPollerStates();
   clearPolicySuppressions();

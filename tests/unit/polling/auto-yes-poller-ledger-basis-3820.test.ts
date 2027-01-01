@@ -14,6 +14,9 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
   checkWorktreeSessionOwnership: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
 }));
@@ -74,6 +77,7 @@ import {
 } from '@/lib/polling/auto-yes-confirmation-ledger';
 import { AUTO_YES_LEDGER_EVENTS as EV } from '@/lib/polling/auto-yes-confirmation-ledger-types';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3820-basis';
 const FIXTURE_DIR = path.resolve(__dirname, '../../fixtures/antigravity-live-2364');
@@ -148,14 +152,12 @@ describe('[#3820] agy: read by its own reader and let through on a receipt is L3
 
   it('keeps L4 for a yes/no prompt of another tool, which the dialog gate does not judge (negative control)', async () => {
     // Issue #3822: codex's gate (`enforce`) refuses a `(y/n)` its rules do not
-    // vouch for; under `legacy` it is not judged, which is the case pinned here.
-    const originalGateEnv = process.env.CM_AUTOYES_DIALOG_GATE;
-    process.env.CM_AUTOYES_DIALOG_GATE = 'codex=legacy';
+    // vouch for; with the gate taken off it is not judged, which is the case pinned here.
+    takeOffDialogGate('codex');
     try {
       expect(await respond('codex', 'Do you want to proceed? (y/n)')).toBe('responded');
     } finally {
-      if (originalGateEnv === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-      else process.env.CM_AUTOYES_DIALOG_GATE = originalGateEnv;
+      putBackDialogGate();
     }
 
     expect(settled()).toEqual([expect.objectContaining({ result: 'ok', basis: 'L4' })]);

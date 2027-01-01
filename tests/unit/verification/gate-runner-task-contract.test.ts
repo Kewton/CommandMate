@@ -426,15 +426,29 @@ describe('scope gate selection', () => {
     // A contract that names no gates runs every gate, so the flag has to be
     // honoured by the gate itself and not only by the selection above it.
     const task = seedTask({ allow: ['allowed/**'], requireScopeClean: false });
+    // #4978: every declared gate is named too, because a run of only a part does not move the task.
+    usePassingGatesOnly();
     addWork(); // outside allow
 
-    const run = getVerificationRun(db, await runToCompletion({ gateIds: ['scope'] }));
+    const run = getVerificationRun(db, await runToCompletion({ gateIds: ['scope', 'pass-gate'] }));
     const scope = run?.gates.find((gate) => gate.gateId === 'scope');
     expect(scope?.status).toBe('skipped');
     expect(scope?.logTail).toContain('requireScopeClean: false');
     // Asked for by name and declined, so the run must not read as a pass.
     expect(run?.status).toBe('error');
     expect(getTask(db, task.id)?.status).toBe('failed');
+  });
+
+  it('leaves the task as it was when the declined scope is the only gate asked for (#4978)', async () => {
+    const task = seedTask({ allow: ['allowed/**'], requireScopeClean: false });
+    addWork(); // outside allow
+
+    const run = getVerificationRun(db, await runToCompletion({ gateIds: ['scope'] }));
+    expect(run?.taskId).toBe(task.id);
+    expect(run?.gates.find((gate) => gate.gateId === 'scope')?.status).toBe('skipped');
+    expect(run?.status).toBe('error');
+    expect(getTask(db, task.id)).toEqual(task);
+    expect(listTaskEvents(db, task.id)).toEqual([]);
   });
 
   it('does not count the contract file against a scope that does not list it', async () => {
