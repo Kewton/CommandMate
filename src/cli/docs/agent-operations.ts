@@ -93,6 +93,32 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     Nothing here is derived in --json: it carries sessionStatusByInstance and
     autoYesByInstance raw, which is where the per-instance breakdown is.
 
+  HELD_SINCE values (Issue #5036):
+    A seventh column, printed only while a row of the table has a time. Such a
+    row has a session whose status was not just read: no answer came from tmux,
+    and it is the last confirmed one. HH:MM:SS is when it was confirmed, in this
+    machine's time zone. With several sessions it is the oldest time among those that
+    are not idle, and not necessarily that of the session STATUS comes from. To
+    see whose time it is, read sessionStatusByInstance.<id>.heldSince (epoch ms)
+    in --json; 'commandmate peers' shows it too, for a session that is in the
+    roster and in the same repository as the session that runs the command.
+
+    A session has a time for up to 60 seconds after its last confirmation. If
+    there is still no answer after that, the time goes, and the status of that
+    session is what the server can still tell: idle when the list of sessions
+    cannot be had from tmux, ready when it cannot be asked whether the agent is
+    there (REASON 'default (no evidence)', or '-' with two or more instances of
+    the same tool), running or ready when only the screen cannot be read.
+
+    No time does not mean that the status was just read, be it '-' or no column.
+    It can also mean that 60 seconds have passed since the last confirmation,
+    that nothing has been confirmed yet (right after the server starts, for
+    example), or that the server is older than v0.66.0 and sends no time. The CLI
+    cannot tell which.
+
+    The number of columns changes with the moment, so a script should use --json
+    or --quiet. Sending and stopping do not go by this time.
+
 ### commandmate sync
   Ask the server to re-scan repositories and sync worktrees to its database
   (same endpoint as the GUI sync button). Run it after 'git worktree add' so the
@@ -220,6 +246,16 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   other row with a ready-to-run 'ask' line. --json: self, serverUrl, peers[]
   (worktreeId, instanceId, cliTool, alias, status, isSelf, ask). Exit 3
   (NOT_IN_SESSION) outside a session.
+
+  'held since: HH:MM:SS' after the status (Issue #5036): no answer came from
+  tmux, and the status is the last confirmed one, from that time. --json: heldSince
+  (epoch ms) on such a row, and no such key on the others. Shown for up to 60
+  seconds after the confirmation, never on an idle row.
+  No time does not mean that the status was just read. It can also mean that 60
+  seconds have passed since the last confirmation, that nothing has been
+  confirmed yet (right after the server starts, for example), or that the server
+  is older than v0.66.0 and sends no time. The CLI cannot tell which. Sending and
+  stopping do not go by this time.
 
 ### commandmate ask <worktree-id> "<request>" [--instance <id>]
   send + wait + read the reply, in one command. Name the target with --instance

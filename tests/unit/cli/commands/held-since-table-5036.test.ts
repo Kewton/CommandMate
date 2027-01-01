@@ -449,6 +449,8 @@ describe('the size of the tables', () => {
       T2: peerRows.rows.length,
       T3: tables.rows.length,
       T5: surfaceRows.rows.length,
-    }).toStrictEqual({ T1: 80, T2: 80, T3: 6, T5: 80 });
+      noTimePlaces: NO_TIME_PLACES.length,
+      stale: Object.keys(STALE).length,
+    }).toStrictEqual({ T1: 80, T2: 80, T3: 6, T5: 80, noTimePlaces: 7, stale: 4 });
   });
 });

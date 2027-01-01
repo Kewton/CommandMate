@@ -99,8 +99,9 @@ there is no confirmed status to show (after the 60 seconds, or right after the s
 - When the clock is set back by a lot, the time shown can be later than the real one.
 - The header on a phone shows the oldest time of each tool. With a second agent of the same tool, it can differ from what
   the tab says to a screen reader.
-- The tables of `commandmate ls` and `commandmate peers` have no mark for this. `heldSince` in `commandmate ls --json`
-  tells it apart. `commandmate peers` does not have it in `--json` either. "Unknown" is `ready` in both tables.
+- `commandmate ls` and `commandmate peers` show the time of the confirmation too (the `HELD_SINCE` column and `held since:`;
+  `heldSince` in `--json`). In the tables it is in the time zone of the machine that runs the command. "Unknown" is `ready`
+  in both tables.
   The reason column of `commandmate ls` has a reason marked `(no evidence)`, such as `default (no evidence)` (`-` with two
   or more agents of the same tool); `commandmate peers` has no such column.
 - "+N" on the Sessions list shows only the oldest time among the agents folded into it.
