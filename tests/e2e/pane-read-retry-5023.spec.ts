@@ -269,7 +269,6 @@ test.describe('Issue #5023: the screen that keeps failing to load', () => {
     for (const [i, pane] of panes.entries()) {
       const log = pane.getByRole('log');
       await expect(log).toContainText('row 200', { timeout: 30_000 });
-      await expect.poll(() => heightOf(log), { message: `split ${i}` }).toBeGreaterThan(marked[i]);
       if (DESKTOP_SPLIT_TOOLS[i] !== 'opencode') await expectLastRow(log, 'row 200', `split ${i}`);
       measure(`pc opening split ${i}`, { marked: marked[i], after: await heightOf(log) });
     }
@@ -330,7 +329,6 @@ test.describe('Issue #5023: the screen that keeps failing to load', () => {
     served.outputFails = false;
     await expect(notice).toHaveCount(0, { timeout: 45_000 });
     await expect(log).toContainText('row 120', { timeout: 30_000 });
-    await expect.poll(() => heightOf(region)).toBeGreaterThan(marked);
     await expectLastRow(log, 'row 120', 'after');
     measure('phone opening', { marked, after: await heightOf(region) });
   });

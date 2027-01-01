@@ -34,8 +34,12 @@ export interface UseReadRetryMarkReturn {
   ask: () => ReadAsk;
   failed: (ask: ReadAsk) => void;
   ended: (ask: ReadAsk) => void;
-  /** Something was read: the run of failures is over. */
-  read: () => void;
+  /**
+   * Something was read: the run of failures is over. With the request that
+   * brought the news, it says so only if that request asked about the current
+   * target.
+   */
+  read: (ask?: ReadAsk) => void;
   /** The target changed: the count and every request so far are the previous one's. */
   reset: () => void;
 }
@@ -93,7 +97,8 @@ export function useReadRetryMark(enabled: boolean): UseReadRetryMarkReturn {
     request.spent = true;
   }, []);
 
-  const read = useCallback((): void => {
+  const read = useCallback((request?: ReadAsk): void => {
+    if (request && request.target !== targetRef.current) return;
     readsRef.current += 1;
     failuresRef.current = 0;
     publish(false);

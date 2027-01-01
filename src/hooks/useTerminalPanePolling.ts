@@ -751,7 +751,8 @@ export function useTerminalPanePolling({
           ) {
             screenNotRead(screenAsk);
             // The server answered for the screen: it has its own line (#5036).
-            screenWasRead();
+            // Passed along: the check above lets another worktree's answer by.
+            screenWasRead(readAsk);
           }
           return;
         }
