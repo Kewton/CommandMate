@@ -234,7 +234,7 @@ defineTableTest<SidecarObservation>({
     output: { values: ['default', 'stdout'], neutral: 'default' },
     flag: { values: ['none', 'replace'], neutral: 'none' },
   },
-  oracle: (row) => sidecarOracle(row as unknown as SidecarRow),
+  oracle: sidecarOracle,
   run: (row) => observe(row as unknown as SidecarRow),
 });
 
@@ -300,6 +300,28 @@ describe('the other ways out for the contract', () => {
     expect(run.status).toBe(1);
     expect(run.stderr).toContain('already exists with a different contract');
     expect(fs.readFileSync(at.contract, 'utf8')).toBe('a contract that was sent\n');
+    expect(snapshot(at.sidecar)).toStrictEqual(before);
+  });
+});
+
+// Root writes whatever the mode says, so the failure cannot be made then.
+describe.skipIf(process.getuid?.() === 0)('--replace-sidecar when the sidecar cannot be written or removed', () => {
+  it.each(KINDS)('exit 1, no line of a replacement, the sidecar as it was (%s)', (kind) => {
+    const at = otherTree(kind);
+    const before = snapshot(at.sidecar);
+    const tasks = path.dirname(at.sidecar);
+    // The file stops the write, the directory stops the removal. The contract goes to stdout.
+    fs.chmodSync(at.sidecar, 0o400);
+    fs.chmodSync(tasks, 0o500);
+    let run: ReturnType<typeof generate>;
+    try {
+      run = generate(at, ['--worktree', at.wt, '--stdout', FLAG]);
+    } finally {
+      fs.chmodSync(tasks, 0o700);
+    }
+    expect(run.status).toBe(1);
+    expect(run.stderr).not.toContain(`${FLAG}: item`);
+    expect(run.stderr).toMatch(/EACCES|EPERM/);
     expect(snapshot(at.sidecar)).toStrictEqual(before);
   });
 });

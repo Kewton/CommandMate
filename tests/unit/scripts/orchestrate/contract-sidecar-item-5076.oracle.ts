@@ -82,7 +82,9 @@ export function replacedLine(previous: string, next: string, removed: boolean): 
   return `contract: table: #${ISSUE}: --replace-sidecar: item ${previous} → ${next}${removed ? ' (removed)' : ''}`;
 }
 
-export function sidecarOracle({ sidecar, config, output, flag }: SidecarRow): SidecarObservation {
+/** Takes the table's row as it is, so the test names this function as its oracle. */
+export function sidecarOracle(row: Record<string, unknown>): SidecarObservation {
+  const { sidecar, config, output, flag } = row as unknown as SidecarRow;
   const refused = (stderr: 'other-item' | 'unreadable'): SidecarObservation => ({
     exit: 1,
     contract: 'none',
