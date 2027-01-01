@@ -43,6 +43,20 @@ export interface AutoYesToggleParams {
 }
 
 /**
+ * Why an Auto-Yes that is on answers nothing whatever the contract says
+ * (Issue #3823): its tool is one Auto-Yes does not support
+ * (`config/auto-yes-support`), or the operator stopped the tool on the server
+ * (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`). Judged by the server alone
+ * (`autoYesNotAnsweringReason`); a screen shows what it is given.
+ */
+export type AutoYesNotAnsweringReason = 'tool-not-supported' | 'stopped-by-operator';
+
+/** Whether a value off the wire is one of {@link AutoYesNotAnsweringReason}. */
+export function isAutoYesNotAnsweringReason(value: unknown): value is AutoYesNotAnsweringReason {
+  return value === 'tool-not-supported' || value === 'stopped-by-operator';
+}
+
+/**
  * One instance's Auto-Yes state as the worktree list carries it (Issue #2512).
  *
  * The same `{ enabled, expiresAt }` pair `GET /api/worktrees/:id/auto-yes`
@@ -62,11 +76,10 @@ export interface AutoYesInstanceSummary {
   blockedByContract?: boolean;
   /**
    * Issue #3823: on an ENABLED instance, why it answers nothing whatever the
-   * contract says — its tool is one Auto-Yes does not support
-   * (`config/auto-yes-support`). Omitted otherwise, so every other tool's entry
-   * is the shape it was.
+   * contract says ({@link AutoYesNotAnsweringReason}). Omitted otherwise, so
+   * every other entry is the shape it was.
    */
-  notAnswering?: 'tool-not-supported';
+  notAnswering?: AutoYesNotAnsweringReason;
   /**
    * Issue #3730: on a DISABLED instance, why — today only `server-restart`
    * (the grant was live when the previous server process shut down). Omitted

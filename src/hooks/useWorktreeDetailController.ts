@@ -68,7 +68,7 @@ import { useAppUpdate } from '@/contexts/AppUpdateContext';
 import { type AutoYesToggleParams } from '@/components/worktree/AutoYesToggle';
 import { isReleasedByRestart, type AutoYesStopReason } from '@/config/auto-yes-config';
 import { shouldDisableAutoFollow } from '@/config/terminal-surface-spec';
-import type { AutoYesInstanceSummary } from '@/types/auto-yes';
+import { isAutoYesNotAnsweringReason, type AutoYesInstanceSummary } from '@/types/auto-yes';
 import { parseToolPolicyRefusal, ToolPolicyRefusalError } from '@/lib/tool-policy/refusal-view';
 import { DEFAULT_AUTO_YES_ANSWER_MODE, isAutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import type { CurrentOutputResponseBody } from '@/lib/session/current-output-types';
@@ -624,6 +624,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
   // instance says `autoYes.mode: off`. Written by the two auto-yes responses
   // that carry it (the whole-worktree GET and the toggle POST); the
   // current-output poll keeps it while the instance stays armed.
+  // Issue #3823: `notAnswering` — armed, but the server answers nothing of the
+  // instance's tool — is written and kept in the same three places.
   const [autoYesStateMap, setAutoYesStateMap] = useState<Map<string, AutoYesInstanceSummary>>(new Map());
   // Issue #501: Track last server-side auto-yes response timestamp for duplicate prevention
   const [lastServerResponseTimestamp, setLastServerResponseTimestamp] = useState<number | null>(null);
@@ -789,6 +791,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
   const autoYesEnabled = autoYesStateMap.get(activeInstanceId)?.enabled ?? false;
   const autoYesExpiresAt = autoYesStateMap.get(activeInstanceId)?.expiresAt ?? null;
   const autoYesBlockedByContract = autoYesStateMap.get(activeInstanceId)?.blockedByContract === true;
+  // Issue #3823: armed, but the server answers nothing of the active instance's tool.
+  const autoYesNotAnswering = autoYesStateMap.get(activeInstanceId)?.notAnswering;
   // Issue #3730: OFF because the last server restart released the grant.
   const autoYesReleasedByRestart = isReleasedByRestart(autoYesStateMap.get(activeInstanceId));
   // Issue #3863: the active instance's answer mode; undefined when off or unknown.
@@ -1336,6 +1340,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           // Issue #3723: this poll does not carry the contract verdict, so the
           // last one read is kept for as long as the instance stays armed.
           const blocked = autoYes.enabled && prev.get(seedInstanceId)?.blockedByContract === true;
+          // Issue #3823: nor does it carry why nothing is answered.
+          const notAnswering = autoYes.enabled ? prev.get(seedInstanceId)?.notAnswering : undefined;
           // Issue #3863: the poll names the answer mode beside `autoYes` while
           // the session runs and Auto-Yes is on. When it does not (a stopped
           // session, an older server), the mode last read for this armed
@@ -1349,6 +1355,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
             enabled: autoYes.enabled,
             expiresAt: autoYes.expiresAt,
             ...(blocked ? { blockedByContract: true } : {}),
+            ...(notAnswering ? { notAnswering } : {}),
             ...(answerMode ? { answerMode } : {}),
             // Issue #3730: this poll carries the full stop reason, so the
             // restart notice the whole-worktree GET seeded survives it — and
@@ -1420,6 +1427,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
             enabled?: boolean;
             expiresAt?: number | null;
             blockedByContract?: boolean;
+            notAnswering?: unknown;
             stopReason?: string;
           };
           const enabled = s.enabled ?? false;
@@ -1429,6 +1437,8 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
             expiresAt: s.expiresAt ?? null,
             // Issue #3723
             ...(enabled && s.blockedByContract === true ? { blockedByContract: true } : {}),
+            // Issue #3823
+            ...(enabled && isAutoYesNotAnsweringReason(s.notAnswering) ? { notAnswering: s.notAnswering } : {}),
             // Issue #3863
             ...(enabled && isAutoYesAnswerMode(answerMode) ? { answerMode } : {}),
             // Issue #3730: a server older than the field sends none — plain OFF.
@@ -2103,6 +2113,10 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
               const next = new Map(prev);
               // Issue #3723: the arming response names the contract policy.
               const blocked = data.enabled === true && data.contractPolicy?.mode === 'off';
+              // Issue #3823: and why it answers nothing, when it does not.
+              const notAnswering = data.enabled === true && isAutoYesNotAnsweringReason(data.notAnswering)
+                ? data.notAnswering
+                : undefined;
               // Issue #3863: the mode the server armed with (an older server names none).
               const answerMode = data.enabled === true && isAutoYesAnswerMode(data.answerMode)
                 ? data.answerMode
@@ -2111,6 +2125,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
                 enabled: data.enabled,
                 expiresAt: data.expiresAt,
                 ...(blocked ? { blockedByContract: true } : {}),
+                ...(notAnswering ? { notAnswering } : {}),
                 ...(answerMode ? { answerMode } : {}),
               });
               return next;
@@ -3011,6 +3026,7 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
     autoYesEnabled,
     autoYesExpiresAt,
     autoYesBlockedByContract,
+    autoYesNotAnswering,
     autoYesReleasedByRestart,
     autoYesAnswerMode,
     autoYesStateMap,

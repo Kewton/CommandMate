@@ -125,7 +125,8 @@ vi.mock('@/lib/polling/response-checker', async (importOriginal) => ({
 // `/respond`'s reading of that frame is the prompt on screen (`screen.prompt`);
 // every other reading is the real one.
 vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/lib/polling/auto-yes-dialog-gate')>();
+  const { withRemovableGate } = await import('@tests/helpers/ungated-dialog-gate');
+  const original = withRemovableGate(await importOriginal());
   return {
     ...original,
     assessPromptAnswerability: (cliToolId: Parameters<typeof original.assessPromptAnswerability>[0], frame: string) => {
@@ -179,6 +180,7 @@ import {
   resetAutoYesConfirmationLedgerForTests,
   setAutoYesLedgerClockTimersForTests,
 } from '@/lib/polling/auto-yes-confirmation-ledger';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3907-respond';
 const T0 = new Date('2026-10-25T12:00:00.000Z').getTime();
@@ -245,10 +247,8 @@ async function personAnswersRow(
   return response.status;
 }
 
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   db = new Database(':memory:');
   runMigrations(db);
   upsertWorktree(db, {
@@ -281,8 +281,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   vi.restoreAllMocks();
   clearAllPollerStates();
   clearManualAnswers();

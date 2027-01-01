@@ -41,6 +41,9 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
 
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/tmux/session-ownership', async (importOriginal) =>
   (await import('@tests/unit/tmux/name-only-session-ownership')).nameOnlySessionOwnership(importOriginal)
 );
@@ -141,6 +144,7 @@ import {
   type GateRow,
   type Reach,
 } from './quoted-yes-no-4921.oracle';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const clean = (raw: string): string => stripBoxDrawing(stripAnsi(raw));
 
@@ -649,7 +653,7 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
     clearAutoYesPolicyCache();
   });
   // The two tests of the table itself open no database.
-  afterEach(() => { vi.unstubAllEnvs(); db?.close(); });
+  afterEach(() => { vi.unstubAllEnvs(); putBackDialogGate(); db?.close(); });
 
   let ticks = 0;
 
@@ -685,14 +689,14 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
   const LEGACY = ['command-code', 'antigravity', 'claude'] as const;
 
   it.each(LEGACY)('%s (gate off): nothing is typed at a quotation', async tool => {
-    if (tool === 'claude') vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'claude=legacy');
+    if (tool === 'claude') takeOffDialogGate('claude');
     for (const form of FORMS) {
       expect(await tick(tool, quotedInReply(idle(tool), form.row(SUBJECT), 1)), form.name).toEqual(noPrompt);
     }
   });
 
   it.each(LEGACY)('%s (gate off): a live question gets the answer it got', async tool => {
-    if (tool === 'claude') vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'claude=legacy');
+    if (tool === 'claude') takeOffDialogGate('claude');
     expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(typedY);
     expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], []))).toEqual(typedY);
     expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], ['━'.repeat(40)], FORMS[0].row(SUBJECT)))).toEqual(typedY);
@@ -797,7 +801,11 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
         expect(row[3], nameOf(row)).toEqual(NO_LONGER_ANSWERED.includes(nameOf(row)) ? typedY : noAnswer);
       }
       expect(NO_LONGER_ANSWERED.filter(name => quoted.some(row => nameOf(row) === name))).toHaveLength(11);
-      for (const row of GATE_ROWS.filter(r => r[2] !== 'quoted')) expect(row[3], nameOf(row)).toEqual(row[4]);
+      // Except where `legacy` was what had it answered: #3823 retired that value.
+      const answeredByLegacy = (row: GateRow) => ['claude', 'codex'].includes(row[0]) && row[1].endsWith('=legacy');
+      const live = GATE_ROWS.filter(row => row[2] !== 'quoted');
+      expect(live.filter(answeredByLegacy)).toHaveLength(8);
+      for (const row of live) expect(row[3], nameOf(row)).toEqual(answeredByLegacy(row) ? typedY : row[4]);
     });
 
     it('before the fix: each live question was read as it is after it, whole', () => {
@@ -828,19 +836,19 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
       expect(await tick(tool, screens[screen](tool))).toEqual(after);
     });
 
-    it('codex=legacy, footer folded to four rows: a one-row draft is no prompt', async () => {
-      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+    it('codex (gate off), footer folded to four rows: a one-row draft is no prompt', async () => {
+      takeOffDialogGate('codex');
       expect(await tick('codex', foldedCodexDraft('continued (y/n)'))).toEqual(noPrompt);
     });
 
     // Issue #4839 PR-3: the draft's second row stays inside the composer.
-    it('codex=legacy, footer folded to four rows: a two-row draft is no prompt', async () => {
-      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+    it('codex (gate off), footer folded to four rows: a two-row draft is no prompt', async () => {
+      takeOffDialogGate('codex');
       expect(await tick('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(noPrompt);
     });
 
-    it('codex=legacy, footer folded to four rows: a status-bar-shaped first draft row is no prompt', async () => {
-      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+    it('codex (gate off), footer folded to four rows: a status-bar-shaped first draft row is no prompt', async () => {
+      takeOffDialogGate('codex');
       expect(await tick('codex', foldedCodexDraft('compare a · ~/repo\n  continued (y/n)'))).toEqual(noPrompt);
     });
   });

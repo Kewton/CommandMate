@@ -364,6 +364,8 @@ const NO_ANSWER: GateOutcome = { result: 'no_answer', keys: [] };
  * Written out, not derived. `before` was measured on the src of 5f9a207e2 (the
  * commit with the tests only, so the src from before the fix). antigravity's
  * `enforce` rows answer because it declares no dialog rules for the gate to ask.
+ * Issue #3823: `legacy` is read as not written, so the live questions of claude
+ * and codex under it are left to a person (`after`, 8 rows); `before` is as measured.
  */
 export const GATE_ROWS: readonly GateRow[] = [
   ['command-code', 'unset', 'quoted', TYPED_Y, NO_PROMPT],
@@ -394,26 +396,26 @@ export const GATE_ROWS: readonly GateRow[] = [
   ['claude', 'unset', 'live in a shell', NO_ANSWER, NO_ANSWER],
   ['claude', 'unset', 'live under the box', NO_ANSWER, NO_ANSWER],
   ['claude', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
-  ['claude', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
-  ['claude', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['claude', 'tool=legacy', 'live in a shell', TYPED_Y, NO_ANSWER],
+  ['claude', 'tool=legacy', 'live under the box', TYPED_Y, NO_ANSWER],
   ['claude', 'tool=enforce', 'quoted', NO_ANSWER, NO_PROMPT],
   ['claude', 'tool=enforce', 'live in a shell', NO_ANSWER, NO_ANSWER],
   ['claude', 'tool=enforce', 'live under the box', NO_ANSWER, NO_ANSWER],
   ['claude', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
-  ['claude', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
-  ['claude', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['claude', '*=legacy', 'live in a shell', TYPED_Y, NO_ANSWER],
+  ['claude', '*=legacy', 'live under the box', TYPED_Y, NO_ANSWER],
   ['codex', 'unset', 'quoted', NO_ANSWER, NO_PROMPT],
   ['codex', 'unset', 'live in a shell', NO_ANSWER, NO_ANSWER],
   ['codex', 'unset', 'live under the box', NO_ANSWER, NO_ANSWER],
   ['codex', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
-  ['codex', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
-  ['codex', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['codex', 'tool=legacy', 'live in a shell', TYPED_Y, NO_ANSWER],
+  ['codex', 'tool=legacy', 'live under the box', TYPED_Y, NO_ANSWER],
   ['codex', 'tool=enforce', 'quoted', NO_ANSWER, NO_PROMPT],
   ['codex', 'tool=enforce', 'live in a shell', NO_ANSWER, NO_ANSWER],
   ['codex', 'tool=enforce', 'live under the box', NO_ANSWER, NO_ANSWER],
   ['codex', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
-  ['codex', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
-  ['codex', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['codex', '*=legacy', 'live in a shell', TYPED_Y, NO_ANSWER],
+  ['codex', '*=legacy', 'live under the box', TYPED_Y, NO_ANSWER],
 ];
 
 /** A live question as Auto-Yes reads it: the fields an answer or a deny pattern is decided on. */

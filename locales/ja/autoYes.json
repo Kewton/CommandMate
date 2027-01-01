@@ -5,6 +5,8 @@
   "timeRemaining": "残り時間",
   "blockedByContract": "契約で停止中（mode: off）",
   "blockedByContractTitle": "実行中の契約が autoYes.mode: off を指定しているため、Auto Yes は ON でもこのセッションのプロンプトに応答しません。",
+  "stoppedByOperator": "停止中（サーバーの設定）",
+  "stoppedByOperatorTitle": "サーバーの設定で止めているため、Auto Yes は ON でもこの道具の確認に答えません。確認はあなたが答えます。また答えさせるには、サーバーの設定を変えて再起動します。",
   "unsupported": "非対応",
   "unsupportedNotice": {
     "gemini": "Auto-Yes はこの道具の確認に答えません（非対応）。確認はあなたが答えます",

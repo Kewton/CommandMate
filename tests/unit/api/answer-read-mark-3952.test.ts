@@ -22,6 +22,9 @@ import path from 'node:path';
 
 /** Every key that reached the pane, in order. */
 let delivered: string[] = [];
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/tmux/tmux', () => ({
   // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
   readPaneForeground: async () => 'other' as const,
@@ -63,6 +66,7 @@ import type { ValidatedPromptResponse } from '@/app/api/worktrees/[id]/prompt-re
 import type { ResolvedAnswer } from '@/app/api/worktrees/[id]/prompt-response/answer-resolution';
 import { screenAtSend } from '@/app/api/worktrees/[id]/respond/screen-at-send';
 import type Database from 'better-sqlite3';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3952-mark';
 const SESSION = `cm-${WORKTREE_ID}-claude`;
@@ -124,11 +128,9 @@ async function verifyAndDeliver(): Promise<Record<string, unknown> | null> {
   return failure === null ? null : ((await failure.json()) as Record<string, unknown>);
 }
 
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  // As auto-yes-poller-input-lock-3952: claude's generic (y/n) is answerable under `legacy`.
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  // As auto-yes-poller-input-lock-3952: claude's generic (y/n) is answerable with the gate taken off.
+  takeOffDialogGate('claude');
   delivered = [];
   capture.frame = YES_NO_FRAME;
   capture.during = null;
@@ -137,8 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   resetInstanceInputLocks();
 });
 

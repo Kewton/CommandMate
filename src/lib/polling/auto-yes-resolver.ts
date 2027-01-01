@@ -3,7 +3,8 @@
  *
  * Base rules (unchanged since Issue #479):
  * - Issue #3823: a tool Auto-Yes does not support -> null, before the prompt is
- *   looked at; withheld as `tool-not-supported`
+ *   looked at; withheld as `tool-not-supported`. A tool the operator stopped
+ *   (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`) likewise, as `stopped-by-operator`
  * - yes/no prompt -> 'y'
  * - multiple_choice with `multiSelect: true`, or option labels that wear a
  *   checkbox (Issue #3397) -> null (Issue #2755: the number ticks a box, the
@@ -28,9 +29,11 @@
  * omitting it (or passing one that states nothing) reproduces the pre-#1547
  * behaviour exactly, which is what keeps contract-less operation untouched.
  *
- * Client-safe: no server-only imports. A 'use client' hook
+ * Server-only since Issue #3823: the operator's setting is read through
+ * `auto-yes-dialog-gate`, which reaches the logger. A 'use client' hook
  * (`hooks/useAutoYes.ts`) imported this module until Issue #3821 retired the
- * browser's answers; the guard `use-auto-yes-client-imports-3748` still walks it.
+ * browser's answers; no client file reaches it now, and the guard
+ * `use-auto-yes-client-imports-3748` holds every one of them to it.
  */
 
 import { executeRegexWithTimeout, validateStopPattern } from '@/config/auto-yes-config';
@@ -40,11 +43,13 @@ import {
   ALLOW_ONCE_UNIDENTIFIED_SUPPRESSION_REASON,
   POLICY_LOOKUP_FAILED_SUPPRESSION_REASON,
   RECOMMENDED_OPTION_UNIDENTIFIED_SUPPRESSION_REASON,
+  STOPPED_BY_OPERATOR_SUPPRESSION_REASON,
   TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
   type AutoYesSuppressionReason,
 } from './auto-yes-suppression-reason';
 import { isMultiSelectPrompt } from '@/lib/prompt-answer-semantic';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { isAutoYesStoppedByOperator } from './auto-yes-dialog-gate';
 import { selectAllowOnceOption } from './auto-yes-option-effect';
 import { chooseRecommendedOption } from './auto-yes-question-choice';
 import type { OptionRecommendation } from '@/lib/detection/option-recommendation';
@@ -170,6 +175,10 @@ function resolveBaseAnswer(
   // below answer with nothing (a checkbox list) is withheld for this reason too.
   if (isAutoYesUnsupported(cliToolId)) {
     return { answer: null, withheldBy: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON };
+  }
+  // Likewise a tool the operator stopped. With no tool named, `*=stop` still stops it.
+  if (isAutoYesStoppedByOperator(cliToolId)) {
+    return { answer: null, withheldBy: STOPPED_BY_OPERATOR_SUPPRESSION_REASON };
   }
 
   if (promptData.type === 'yes_no') {

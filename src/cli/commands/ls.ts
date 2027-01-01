@@ -4,6 +4,7 @@
  */
 
 import { Command } from 'commander';
+import { notAnsweringCell } from './instances';
 import type { LsOptions } from '../types';
 import type { WorktreeListResponse, WorktreeItem } from '../types/api-responses';
 import { ApiClient } from '../utils/api-client';
@@ -66,13 +67,14 @@ export type CliStatusEntry = NonNullable<WorktreeItem['sessionStatusByCli']>[str
  * Omitted otherwise (and by a server older than #3723).
  *
  * Issue #3823: `notAnswering` is set when the instance is armed and Auto-Yes does
- * not support its tool. Omitted otherwise (and by a server older than #3823).
+ * not support its tool, or the server's settings stop it. Omitted otherwise (and
+ * by a server older than #3823).
  */
 export type AutoYesInstanceWire = {
   enabled: boolean;
   expiresAt: number | null;
   blockedByContract?: boolean;
-  notAnswering?: 'tool-not-supported';
+  notAnswering?: 'tool-not-supported' | 'stopped-by-operator';
 };
 
 /**
@@ -353,11 +355,11 @@ function deriveAutoYesCell(wt: LsWorktreeItem, status: string, now: number): str
   // off`) has no Auto-Yes in effect, whatever its countdown says. It counts as
   // 0 above (see remainingAutoYesMs) and is named `blocked` here, so the cell
   // stops printing a time beside a prompt only a human will answer.
-  // Issue #3823: `unsupported` likewise, and before `blocked` — no change to the
-  // contract would make Auto-Yes answer there. `not-answering` is any other reason.
+  // Issue #3823: `unsupported` and `stopped` likewise, and before `blocked` — no change
+  // to the contract would make Auto-Yes answer there. `not-answering` is any other reason.
   const withoutAutoYes = (): string => {
     const reason = notAnsweringReason(armedByInstance[pick]);
-    if (reason !== null) return reason === 'tool-not-supported' ? 'unsupported' : 'not-answering';
+    if (reason !== null) return notAnsweringCell(reason);
     if (isBlockedByContract(armedByInstance[pick])) return 'blocked';
     return releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off';
   };
@@ -549,6 +551,11 @@ AUTO_YES column (Issue #2575):
     unsupported
                armed, but Auto-Yes does not support that instance's tool and
                answers none of its confirmations (Issue #3823).
+               --json: autoYesByInstance.<id>.notAnswering
+    stopped    armed, but the server's settings stop Auto-Yes for that
+               instance's tool (CM_AUTOYES_DIALOG_GATE=<tool>=stop), so it
+               answers nothing there (Issue #3823). Undone by changing the
+               variable and restarting the server.
                --json: autoYesByInstance.<id>.notAnswering
     not-answering
                armed, but the server says Auto-Yes answers nothing there, for a

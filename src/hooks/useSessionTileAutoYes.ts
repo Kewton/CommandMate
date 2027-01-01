@@ -54,6 +54,12 @@
  * an omitted mode on an instance that is already on as "keep the current one",
  * and the tile may not have seen another tab turn it on.
  *
+ * ## Why nothing is answered (Issue #3823)
+ *
+ * An armed entry of the row, and the route's answer, say in `notAnswering` when
+ * the server answers nothing of the tool, so the tile labels its toggle as the
+ * worktree screen does. The tile judges nothing itself.
+ *
  * ## A tool-policy refusal (Issue #4456)
  *
  * An enabling the tool policy refuses (409 `TOOL_POLICY_DENIED`, antigravity
@@ -75,7 +81,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOptionalWorktreesCacheContext } from '@/components/providers/WorktreesCacheProvider';
-import type { AutoYesInstanceSummary, AutoYesToggleParams } from '@/types/auto-yes';
+import {
+  isAutoYesNotAnsweringReason,
+  type AutoYesInstanceSummary,
+  type AutoYesToggleParams,
+} from '@/types/auto-yes';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { Worktree } from '@/types/models';
 import { isReleasedByRestart } from '@/config/auto-yes-config';
@@ -128,6 +138,7 @@ export function readTileAutoYes(
     enabled: true,
     expiresAt: typeof entry.expiresAt === 'number' ? entry.expiresAt : null,
     ...(isAutoYesAnswerMode(answerMode) ? { answerMode } : {}),
+    ...(isAutoYesNotAnsweringReason(entry.notAnswering) ? { notAnswering: entry.notAnswering } : {}),
   };
 }
 
@@ -189,6 +200,8 @@ export interface UseSessionTileAutoYesResult {
   releasedByRestart: boolean;
   /** Issue #3863: the answer mode while ON, when the server named one. */
   answerMode?: AutoYesInstanceSummary['answerMode'];
+  /** Issue #3823: why nothing is answered while ON, when the server said so. */
+  notAnswering?: AutoYesInstanceSummary['notAnswering'];
   /**
    * `AutoYesToggle`'s `onToggle`. Rejects only with `ToolPolicyRefusalError`
    * (Issue #4456: an enabling refused by the tool policy); never otherwise.
@@ -252,12 +265,18 @@ export function useSessionTileAutoYes({
           }
           return;
         }
-        const data = (await response.json()) as { enabled?: unknown; expiresAt?: unknown; answerMode?: unknown };
+        const data = (await response.json()) as {
+          enabled?: unknown;
+          expiresAt?: unknown;
+          answerMode?: unknown;
+          notAnswering?: unknown;
+        };
         const enabled = data.enabled === true;
         answer = {
           enabled,
           expiresAt: enabled && typeof data.expiresAt === 'number' ? data.expiresAt : null,
           ...(enabled && isAutoYesAnswerMode(data.answerMode) ? { answerMode: data.answerMode } : {}),
+          ...(enabled && isAutoYesNotAnsweringReason(data.notAnswering) ? { notAnswering: data.notAnswering } : {}),
         };
       } catch (err) {
         if (err instanceof ToolPolicyRefusalError) throw err;
@@ -284,6 +303,7 @@ export function useSessionTileAutoYes({
     expiresAt: shown.expiresAt,
     releasedByRestart: isReleasedByRestart(shown),
     ...(shown.enabled && shown.answerMode ? { answerMode: shown.answerMode } : {}),
+    ...(shown.enabled && shown.notAnswering ? { notAnswering: shown.notAnswering } : {}),
     toggle,
   };
 }

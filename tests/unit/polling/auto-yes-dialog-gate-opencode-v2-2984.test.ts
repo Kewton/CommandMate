@@ -83,14 +83,14 @@ describe('[#2984] a v2 reply that quotes a dialog is not answered', () => {
     expect(verdict).toMatchObject({ allowed: false, gated: true, dialog: null, mode: 'enforce' });
   });
 
-  it('would have been answered under legacy, which is what the kill switch restores', () => {
+  it('is refused with `legacy` written for the tool too: it is read as not written (#3823)', () => {
     process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = 'opencode-v2=legacy';
     const verdict = evaluateAutoYesDialogGate(
       'opencode-v2',
       'multiple_choice',
       asAutoYesSees(read(DIR_2984, 'quoted-dialog-reply')),
     );
-    expect(verdict).toMatchObject({ allowed: true, gated: false });
+    expect(verdict).toMatchObject({ allowed: false, gated: true, dialog: null, mode: 'enforce' });
   });
 
   it('is refused by `/prompt-response` as no prompt, rather than typed into the composer', () => {

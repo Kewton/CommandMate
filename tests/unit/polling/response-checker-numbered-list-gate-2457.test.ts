@@ -312,15 +312,22 @@ describe('[#2457] the save gate is independent of Auto-Yes', () => {
   });
 
   it('is not widened by CM_AUTOYES_DIALOG_GATE', async () => {
-    // The kill switch exists so an operator whose unattended pipeline stopped
-    // answering prompts can undo the Auto-Yes gate without a redeploy. What
+    // The variable lets an operator stop Auto-Yes's answers (#3823). What
     // belongs in History is not a thing they are saying anything about, so the
     // save path must not read it — in either direction.
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=legacy';
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=stop';
     captureSessionOutput.mockResolvedValue(reply('reply-numbered-list-idle'));
 
     await checkForResponse(WT, 'claude');
 
     expect(savedMessageTypes()).toEqual(['normal']);
+  });
+
+  it('a real dialog of a stopped tool is still saved (Issue #3823)', async () => {
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=stop';
+    captureSessionOutput.mockResolvedValue(dialog('bash-approval-taskpanel'));
+
+    expect(await checkForResponse(WT, 'claude')).toBe(true);
+    expect(savedMessageTypes()).toEqual(['prompt']);
   });
 });

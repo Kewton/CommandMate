@@ -32,11 +32,12 @@ import {
   DECLINED_QUESTION_SUPPRESSION_REASON,
   QUESTION_CONFIRM_PAGE_SUPPRESSION_REASON,
   STARTUP_TRUST_UNHANDLED_SUPPRESSION_REASON,
+  STOPPED_BY_OPERATOR_SUPPRESSION_REASON,
   TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
 } from './auto-yes-suppression-reason';
 import { isAutoYesDeclinedConfirmPage } from './auto-yes-confirm-page';
 import { recordPolicySuppression, type AutoYesPolicySuppression } from './auto-yes-suppression-state';
-import { evaluateAutoYesDialogGate, type AutoYesDialogGateVerdict } from './auto-yes-dialog-gate';
+import { evaluateAutoYesDialogGate, isAutoYesStoppedByOperator, type AutoYesDialogGateVerdict } from './auto-yes-dialog-gate';
 import { warnOncePerFrame, type AutoYesPollerState } from './auto-yes-poller-state';
 import { observeLedgerScreen, withholdLedgerConfirmation } from './auto-yes-confirmation-ledger';
 
@@ -390,6 +391,19 @@ export function suppressIfNotOursToAnswer(prompt: JudgedPrompt, frame: Normalize
       `${frameKey}\u0000${TOOL_NOT_SUPPORTED_SUPPRESSION_REASON}`,
       'poller:auto-yes-skipped-unsupported-tool',
       { reason: TOOL_NOT_SUPPORTED_SUPPRESSION_REASON, promptType: promptData.type },
+    );
+    return { kind: 'left-alone' };
+  }
+
+  // Issue #3823: a tool the operator stopped, at the same place for the same
+  // reasons. After the unsupported tool: starting it again would change nothing there.
+  if (isAutoYesStoppedByOperator(cliToolId)) {
+    suppressAndWarnOnce(
+      prompt,
+      { reason: STOPPED_BY_OPERATOR_SUPPRESSION_REASON, mode: null, promptType: promptData.type },
+      `${frameKey}\u0000${STOPPED_BY_OPERATOR_SUPPRESSION_REASON}`,
+      'poller:auto-yes-skipped-stopped-by-operator',
+      { reason: STOPPED_BY_OPERATOR_SUPPRESSION_REASON, promptType: promptData.type },
     );
     return { kind: 'left-alone' };
   }
