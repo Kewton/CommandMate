@@ -36,15 +36,15 @@ function dbPath(root, env) {
 /** Titles and IDs come from the database: one line each. */
 const clean = (text) => String(text ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').slice(0, 80);
 
-/** Whether the task has its baseline, env-snapshots/<task>.json beside the database. */
+/** Whether env-snapshots/<task>.json is beside the path the server was given, or beside the file it links to. */
 function baselines(file) {
-  const dir = path.join(path.dirname(file), 'env-snapshots');
-  let names;
-  try {
-    names = new Set(fs.readdirSync(dir));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`基準の控えの置き場を読めません (${error.code}): ${dir}`);
-    names = new Set();
+  const names = new Set();
+  for (const dir of new Set([file, fs.realpathSync(file)].map((one) => path.join(path.dirname(one), 'env-snapshots')))) {
+    try {
+      for (const name of fs.readdirSync(dir)) names.add(name);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`基準の控えの置き場を読めません (${error.code}): ${dir}`);
+    }
   }
   return (task) => names.has(`${task.id}.json`);
 }
@@ -55,9 +55,11 @@ function read(file) {
     const Database = require('better-sqlite3');
     db = new Database(file, { readonly: true, fileMustExist: true, timeout: 5000 });
   } catch (error) {
-    if (['MODULE_NOT_FOUND', 'ERR_DLOPEN_FAILED'].includes(error.code)) {
+    if (error.code === 'MODULE_NOT_FOUND') throw new Error(`better-sqlite3 がありません（${error.code}）。npm install してから流し直してください`);
+    // No code: `bindings` could not find the built part.
+    if (error.code === 'ERR_DLOPEN_FAILED' || (!error.code && /Could not locate the bindings file/.test(error.message))) {
       throw new Error(
-        `better-sqlite3 を読めません（無いか Node の版が違う: ${error.code}）。まずサーバーと同じ Node で流し直し、` +
+        `better-sqlite3 を読めません（無いか Node の版が違う: ${error.code ?? '部品がありません'}）。まずサーバーと同じ Node で流し直し、` +
           'それでもだめならサーバーを止めてから npm rebuild better-sqlite3'
       );
     }
@@ -119,7 +121,9 @@ function classify({ tasks: allTasks, runs: allRuns }, hasBaseline, now) {
 const named = (one) => `${one.token}  作業木 ${clean(one.worktree)}  ${one.what}${one.title ? `  ${clean(one.title)}` : ''}`;
 
 function judge(file, use, port, why, env, say) {
-  const unknown = why ? [why] : [];
+  const unknown = use === 'unknown' && why ? [why] : [];
+  // Who has the database open, when no server on the port accounts for it.
+  const holders = () => use === 'using' && why && say(`  ${why}`);
   let found = { blockers: [], failed: [], unread: [] };
   const missing = !fs.existsSync(file);
   if (!missing) {
@@ -140,6 +144,12 @@ function judge(file, use, port, why, env, say) {
     );
   };
   const seen = () => say(`見た DB: ${file}`);
+  const cancel = (items) => {
+    const tasks = items.filter((one) => one.id);
+    if (tasks.length === 0) return;
+    say('捨てた task は外せます（この DB を使っているサーバーのポートで打ちます。認証が在れば token を付け、https なら https にします）:');
+    for (const one of tasks) say(`  curl -X POST http://localhost:${port}/api/tasks/${clean(one.id)}/cancel`);
+  };
 
   // Nobody uses the database: nothing is held up, so that a server that went down can be brought back.
   if (use === 'none') {
@@ -151,6 +161,7 @@ function judge(file, use, port, why, env, say) {
       for (const one of blockers) say(`  ${named(one)}`);
     }
     note();
+    cancel(failed);
     if (missing) say(`DB のファイルが無いので task は無いと読みました: ${file}`);
     else if (unknown.length + blockers.length + failed.length > 0) seen();
     return 0;
@@ -159,7 +170,11 @@ function judge(file, use, port, why, env, say) {
   const held = [...blockers.map((one) => one.token), ...(unknown.length > 0 ? ['unknown'] : [])];
   if (held.length === 0) {
     note();
-    if (failed.length > 0) seen();
+    cancel(failed);
+    if (failed.length > 0) {
+      holders();
+      seen();
+    }
     return 0;
   }
   const given = new Set(String(env.CM_REBUILD_OVER_TASKS ?? '').split(',').map((token) => token.trim()));
@@ -167,6 +182,8 @@ function judge(file, use, port, why, env, say) {
     for (const one of blockers) say(`WARNING: 検証の終わっていない作業を承知で進めます: ${named(one)}`);
     for (const reason of unknown) say(`WARNING: 確かめられないことを承知で進めます: unknown  ${reason}`);
     note();
+    cancel(failed);
+    holders();
     seen();
     return 0;
   }
@@ -177,12 +194,11 @@ function judge(file, use, port, why, env, say) {
   );
   for (const one of blockers) say(`  ${named(one)}`);
   for (const reason of unknown) say(`  unknown  確かめられません: ${reason}`);
+  holders();
   note();
-  say('検証が終わるのを待ってください。承知で進める時は、同じ呼び出しに次の値を付けます:');
+  say(`${blockers.length > 0 ? '検証が終わるのを待ってください。' : ''}承知で進める時は、同じ呼び出しに次の値を付けます:`);
   say(`  CM_REBUILD_OVER_TASKS=${held.join(',')}`);
-  for (const one of blockers.filter((blocker) => blocker.id)) {
-    say(`捨てた task は外せます: curl -X POST http://localhost:${port}/api/tasks/${clean(one.id)}/cancel`);
-  }
+  cancel([...blockers, ...failed]);
   seen();
   return 1;
 }
@@ -196,4 +212,6 @@ function main([mode, ...args]) {
   return judge(file, use, port, why, process.env, (line) => process.stderr.write(`${line}\n`));
 }
 
-process.exitCode = main(process.argv.slice(2));
+if (require.main === module) process.exitCode = main(process.argv.slice(2));
+
+module.exports = { TASK_STATUSES, ENDED_RUNS };

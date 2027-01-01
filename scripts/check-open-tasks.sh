@@ -6,8 +6,8 @@
 # restarted between the registration of a task and the end of its verification
 # fails that verification's env-clean gate.
 #
-# This only reads. It stops no process, writes nothing to the database, leaves no
-# file and rebuilds nothing. What cannot be told is never read as "there is none".
+# This only reads: no process is stopped, no row written, no file of its own made
+# (SQLite may leave -wal and -shm). What cannot be told is never "there is none".
 #
 # Usage: ./scripts/check-open-tasks.sh
 #   CM_PORT / MCBD_PORT     the port of the server that is about to be stopped
@@ -38,9 +38,10 @@ source "$SCRIPT_DIR/lib/port-pids.sh"
 
 JUDGE="$SCRIPT_DIR/lib/open-tasks.cjs"
 PORT=${CM_PORT:-${MCBD_PORT:-3000}}
-# The stop that follows refuses such a port before it does anything.
+# Not left to the stop that follows: PM2's stops without looking at a port.
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-    exit 0
+    echo "ERROR: サーバーを止めていません。CM_PORT または MCBD_PORT がポート番号ではないので、検証の終わっていない作業の有無を確かめられません。" >&2
+    exit 1
 fi
 
 # The server resolves a relative path against its working directory: this checkout.
@@ -59,12 +60,25 @@ unknown() {
     USE=unknown
     WHY="${WHY:+$WHY / }$1"
 }
+# A server, by its PID; with where it runs and what it is when that can be read.
+party() {
+    local verdict detail
+    IFS=$'\t' read -r _ _ _ verdict detail <<< "$(judge_owners "$PROJECT_DIR" "$1")"
+    case "$verdict" in
+        own) detail=$PROJECT_DIR ;;
+        other) ;;
+        *) echo "PID $1"; return ;;
+    esac
+    echo "PID $1（作業ディレクトリ ${detail}: $(describe_pid "$1")）"
+}
 
 # The server about to be stopped: who listens on the port, and the server that
 # logs/server.pid names (its `npm start` and everything that came out of it).
-if ! SERVER=$(LISTEN_LOOKUP_STRICT=1 find_listen_pids_by_port "$PORT"); then
-    unknown "ポート $PORT の待ち受けを読めません"
+if ! LISTENERS=$(LISTEN_LOOKUP_STRICT=1 find_listen_pids_by_port "$PORT"); then
+    unknown "ポート ${PORT} の待ち受けを読めません"
 fi
+SERVER=$LISTENERS
+NAMED=""
 PID_FILE="$PROJECT_DIR/logs/server.pid"
 if [ -f "$PID_FILE" ]; then
     WRITTEN=$(stat -c %Y "$PID_FILE" 2>/dev/null || stat -f %m "$PID_FILE" 2>/dev/null)
@@ -103,10 +117,16 @@ else
         unknown "DB を開いている process を lsof で読めません"
     elif [ -z "$SERVER" ]; then
         [ -z "$HOLDERS" ] || USE=${USE:-using}
+        # Told with the reason when something stops; not a reason by itself.
+        [ "$USE" != using ] || WHY="この DB を開いている process: PID ${HOLDERS//$'\n'/, }（ポート ${PORT} の待ち受けも logs/server.pid のサーバーもありません）"
     elif [ -n "$HOLDERS" ] && printf '%s\n' "$HOLDERS" | grep -qxF "$SERVER"; then
         USE=${USE:-using}
     else
-        unknown "ポート $PORT（または logs/server.pid）のサーバーが、この DB を開いていません"
+        WHO=""
+        for pid in ${LISTENERS:-$NAMED}; do
+            WHO="${WHO:+${WHO}、}$(party "$pid")"
+        done
+        unknown "ポート ${PORT}（または logs/server.pid）のサーバーが、この DB を開いていません: ${WHO}"
     fi
 fi
 

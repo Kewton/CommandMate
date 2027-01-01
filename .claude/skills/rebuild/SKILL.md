@@ -40,7 +40,7 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 直し方は 2 つです。継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では、外すのと流し直しを同じ 1 回の呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。
 
-`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh` が判定して止まり、起動へ進みません。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
+`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（先に中の `check-open-tasks.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh` が判定して止まり、起動へ進みません。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
 
 ## 使用方法
 
@@ -84,7 +84,7 @@ cd {TARGET_DIR} && if [ -f ./scripts/check-open-tasks.sh ]; then CM_PORT={port} 
 
 - exit 1 なら、出力をそのまま報告して終わる（止めない・起こさない）。
 - `NOTE: 検証が不合格で終わった task` が出た時だけ、人へ見せて返事をもらってから次へ進む。
-- 人が承知した時だけ、`ERROR` に出た `CM_REBUILD_OVER_TASKS=<値>` をそのまま使う（値を自分で作らない）。この Step は `./scripts/check-open-tasks.sh` の直前に付けて流し直す。Step 2 は `cd {TARGET_DIR} &&` の直後に `export CM_REBUILD_OVER_TASKS=<値> &&` を足す。ビルドしない道は `cd {TARGET_DIR} && CM_REBUILD_OVER_TASKS=<値> ./scripts/restart-nobuild.sh`。
+- 人が承知した時だけ、`ERROR` に出た `CM_REBUILD_OVER_TASKS=<値>` をそのまま使う（値を自分で作らない）。付け方は 3 つの道（この Step・Step 2・ビルドしない道）で同じ: **`then` の後の呼び出し `./scripts/check-open-tasks.sh` の直前（`[ -f … ]` の中ではない）に `CM_REBUILD_OVER_TASKS=<値>` を足す。ビルドしない道は `./scripts/restart-nobuild.sh` の直前に足す。行に在る `CM_PORT={port}` は残す**。`export` はしない（断られた時にシェルへ値が残る）。Step 2 の行の `unset CM_REBUILD_OVER_TASKS` は消さない（継いだ値のため）。
 
 ### Step 2: サーバー停止・ビルド・再起動
 

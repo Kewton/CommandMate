@@ -46,12 +46,12 @@ const rebuildLine = (form: Form): string => pick(blocks('### Step 2', '## 完了
 const noBuildLine = (form: Form): string =>
   pick(blocks('## ⚠️ 最初に決めること', '## ⚠️ 継いだ')[0].split('\n').map((line) => line.replace(/\s+#.*$/, '')), form);
 
-/** What the skill says to add when a person has agreed. */
+/** The one rule of the skill: right before the check (without a build, before restart-nobuild.sh). */
 const VALUE = shortId(1);
-const agreed = {
-  check: (line: string): string => line.replace('./scripts/check-open-tasks.sh;', `CM_REBUILD_OVER_TASKS=${VALUE} ./scripts/check-open-tasks.sh;`),
-  rebuild: (line: string): string => line.replace('cd {TARGET_DIR} && ', `cd {TARGET_DIR} && export CM_REBUILD_OVER_TASKS=${VALUE} && `),
-  noBuild: (line: string): string => line.replace('./scripts/restart-nobuild.sh', `CM_REBUILD_OVER_TASKS=${VALUE} ./scripts/restart-nobuild.sh`),
+const agreed = (line: string): string => {
+  const added = line.replace(/\.\/scripts\/(check-open-tasks\.sh;|restart-nobuild\.sh)/, `CM_REBUILD_OVER_TASKS=${VALUE} $&`);
+  expect(added).not.toBe(line);
+  return added;
 };
 
 /** Without a port on the line `.env` says it; with one, `.env` says another, so that only the line gets it right. */
@@ -64,12 +64,14 @@ function withTask(form: Form): Box {
 }
 
 /** As an agent runs it: nothing in the environment says the port, the database is in use. */
-const flow = (box: Box, line: string): Ran =>
+const flow = (box: Box, line: string, env: Record<string, string> = {}): Ran =>
   run(box, `unset CM_PORT; ${line.replaceAll('{TARGET_DIR}', box.project).replaceAll('{port}', PORT)}`, {
     listeners: [4111],
     holders: [4111],
-    env: { CM_PORT: '' },
+    env: { CM_PORT: '', ...env },
   });
+/** Inherited by the shell the line is typed in, not written on it. */
+const INHERITED = { CM_REBUILD_OVER_TASKS: VALUE };
 
 const portsLookedAt = (box: Box): string[] => [
   ...new Set(lsofCallsOf(box).flatMap((line) => /-iTCP:(\d+)/.exec(line)?.[1] ?? [])),
@@ -86,9 +88,13 @@ describe('Issue #5054: where the skill puts the check', () => {
     expect(SKILL.slice(0, at[0])).toContain('Step 1.5 の確認の後で');
   });
 
-  it('tells how to add the consent the way these tests add it', () => {
-    expect(SKILL).toContain('export CM_REBUILD_OVER_TASKS=<値> &&');
-    expect(SKILL).toContain('cd {TARGET_DIR} && CM_REBUILD_OVER_TASKS=<値> ./scripts/restart-nobuild.sh');
+  it('tells one way to add the consent, for the three roads: the way these tests add it', () => {
+    expect(SKILL).toContain(
+      '`then` の後の呼び出し `./scripts/check-open-tasks.sh` の直前（`[ -f … ]` の中ではない）に `CM_REBUILD_OVER_TASKS=<値>` を足す。' +
+        'ビルドしない道は `./scripts/restart-nobuild.sh` の直前に足す。行に在る `CM_PORT={port}` は残す'
+    );
+    expect(SKILL).not.toContain('export CM_REBUILD_OVER_TASKS');
+    expect(SKILL).not.toContain('CM_REBUILD_OVER_TASKS=<値> ./scripts/restart-nobuild.sh');
   });
 });
 
@@ -108,43 +114,61 @@ describe.each(FORMS)('Issue #5054: the lines of the skill (%s)', (form) => {
     expect(contentsOf(box)).toEqual(before);
   });
 
-  it('with the consent: the check, then Step 2, to the start, which does not get the value', () => {
+  const passed = (names: string[], port: string): string[] => names.map((name) => `${name}|${port}|unset`);
+  const STARTS = ['stop.sh', 'build-and-start.sh'];
+  const NO_BUILD = ['stop-server.sh', 'start.sh'];
+  // Without a port on the line, the stop and the start of restart-nobuild.sh read .env themselves.
+  const noBuildPort = form === 'plain' ? 'unset' : PORT;
+
+  it.each([
+    ['Step 1.5', checkLine, [] as string[]],
+    ['Step 2', rebuildLine, passed(STARTS, PORT)],
+    ['without a build', noBuildLine, passed(NO_BUILD, noBuildPort)],
+  ] as const)('with the consent, %s: looks at the port of the line, and the value goes no further', (_step, line, called) => {
     const box = withTask(form);
-    expect(flow(box, agreed.check(checkLine(form))).code).toBe(0);
-    const ran = flow(box, agreed.rebuild(rebuildLine(form)));
+    const ran = flow(box, agreed(line(form)));
     expect(ran.code, ran.stderr).toBe(0);
     expect(ran.stderr).toContain('承知で進めます');
-    expect(names(box)).toEqual(['stop.sh', 'build-and-start.sh']);
-    expect(consents(box)).toEqual(['unset', 'unset']);
+    expect(portsLookedAt(box)).toEqual([PORT]);
+    expect(calledOf(box)).toEqual(called);
   });
 
-  it('with the consent: the check, then the road without a build, to the start', () => {
+  it('with the consent: the check, then Step 2, to the start', () => {
     const box = withTask(form);
-    expect(flow(box, agreed.check(checkLine(form))).code).toBe(0);
-    const ran = flow(box, agreed.noBuild(noBuildLine(form)));
-    expect(ran.code, ran.stderr).toBe(0);
-    expect(names(box)).toEqual(['stop-server.sh', 'start.sh']);
-    expect(consents(box)).toEqual(['unset', 'unset']);
+    expect(flow(box, agreed(checkLine(form))).code).toBe(0);
+    expect(flow(box, agreed(rebuildLine(form))).code).toBe(0);
+    expect(calledOf(box)).toEqual(passed(STARTS, PORT));
   });
 
-  it('an older branch without the script: one warning, then as before, and the value is not passed on', () => {
+  it('an older branch without the script: one warning, then as before, and an inherited value is not passed on', () => {
     const box = withTask(form);
     fs.rmSync(path.join(box.project, 'scripts/check-open-tasks.sh'));
-    for (const line of [checkLine(form), agreed.rebuild(rebuildLine(form))]) {
-      const ran = flow(box, line);
+    for (const line of [checkLine(form), rebuildLine(form)]) {
+      const ran = flow(box, line, INHERITED);
       expect(ran.code, ran.stderr).toBe(0);
       expect(ran.stderr).toBe('WARNING: scripts/check-open-tasks.sh is not in this branch; continuing without the check.\n');
     }
-    expect(names(box)).toEqual(['stop.sh', 'build-and-start.sh']);
+    expect(names(box)).toEqual(STARTS);
     expect(consents(box)).toEqual(['unset', 'unset']);
   });
 
-  it('M10b without the unset the start gets the value', () => {
-    const box = withTask(form);
+  it('M10b without the unset the start gets an inherited value', () => {
     const line = rebuildLine(form);
     expect(line).toContain('&& unset CM_REBUILD_OVER_TASKS ');
-    flow(box, agreed.rebuild(line.replace('&& unset CM_REBUILD_OVER_TASKS ', '')));
-    expect(consents(box)).toEqual([VALUE, VALUE]);
+    const right = withTask(form);
+    expect(flow(right, line, INHERITED).code).toBe(0);
+    expect(consents(right)).toEqual(['unset', 'unset']);
+    const wrong = withTask(form);
+    flow(wrong, line.replace('&& unset CM_REBUILD_OVER_TASKS ', ''), INHERITED);
+    expect(consents(wrong)).toEqual([VALUE, VALUE]);
+  });
+});
+
+describe('Issue #5054: the wording before, on the road without a build', () => {
+  it('left CM_PORT off the line, and so looked at the port of .env', () => {
+    const box = withTask('withPort');
+    flow(box, `cd {TARGET_DIR} && CM_REBUILD_OVER_TASKS=${VALUE} ./scripts/restart-nobuild.sh`);
+    expect(portsLookedAt(box)).toEqual(['39111']);
   });
 });
 

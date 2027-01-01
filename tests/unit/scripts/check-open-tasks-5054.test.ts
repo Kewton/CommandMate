@@ -10,11 +10,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { runMigrations } from '@/lib/db/db-migrations';
+import { TASK_STATUSES } from '@/lib/db/tasks-db';
 import {
   HOUR,
   PORT,
@@ -383,11 +385,169 @@ describe('Issue #5054: what cannot be read', () => {
     expect(down.stderr).toContain(named);
   });
 
-  it('no better-sqlite3: says how to put it right, and does not rebuild it', () => {
+  it('better-sqlite3 not installed: npm install', () => {
     const box = makeBox();
     writeDb(box);
     fs.unlinkSync(path.join(box.project, 'node_modules'));
-    expectStop(check(box, USED), 'better-sqlite3', 'npm rebuild better-sqlite3', 'サーバーを止めてから');
+    const ran = check(box, USED);
+    expectStop(ran, 'better-sqlite3', 'MODULE_NOT_FOUND', 'npm install');
+    expect(ran.stderr).not.toContain('npm rebuild');
+  });
+
+  // Both are thrown when a database is opened, not when the module is required.
+  it.each([
+    ['built for another Node', "Object.assign(new Error('NODE_MODULE_VERSION 115'), { code: 'ERR_DLOPEN_FAILED' })", 'ERR_DLOPEN_FAILED'],
+    ['without its built part', "new Error('Could not locate the bindings file. Tried:\\n -> build/better_sqlite3.node')", '部品がありません'],
+  ])('better-sqlite3 %s: run it with the server\'s Node, rebuild after the server is stopped', (_label, thrown, named) => {
+    const box = makeBox();
+    writeDb(box);
+    const modules = path.join(box.project, 'node_modules');
+    fs.unlinkSync(modules);
+    fs.mkdirSync(path.join(modules, 'better-sqlite3'), { recursive: true });
+    fs.writeFileSync(path.join(modules, 'better-sqlite3/index.js'), `module.exports = function () { throw ${thrown}; };\n`);
+    expectStop(check(box, USED), named, 'サーバーと同じ Node', 'サーバーを止めてから npm rebuild better-sqlite3');
+  });
+});
+
+describe('Issue #5054: a database given by a link', () => {
+  /** data/cm.db links to a file in another directory, which holds the tables and what `beside` says. */
+  function linked(baseline: boolean): { box: Box; real: string } {
+    const box = makeBox();
+    const real = path.join(box.root, 'real/cm.db');
+    writeDb(box, [{ n: 1, status: 'running', baseline }], [], real);
+    fs.symlinkSync(real, box.db);
+    return { box, real };
+  }
+
+  it('the baseline beside the file it links to counts', () => {
+    expectStop(check(linked(true).box, USED), shortId(1), 'title-1');
+  });
+
+  it('the baseline beside the link, where the server puts it, counts too', () => {
+    const { box } = linked(false);
+    const dir = path.join(path.dirname(box.db), 'env-snapshots');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, `${taskId(1)}.json`), '{}');
+    expectStop(check(box, USED), shortId(1));
+  });
+
+  it('with neither, there is nothing; with one of the two unreadable, it is unknown', () => {
+    const { box } = linked(false);
+    expectSilent(check(box, USED));
+    fs.writeFileSync(path.join(path.dirname(box.db), 'env-snapshots'), 'not a directory');
+    expectStop(check(box, USED), 'ENOTDIR', 'CM_REBUILD_OVER_TASKS=unknown');
+  });
+});
+
+describe('Issue #5054: a port that is not one', () => {
+  it.each(['abc', '0', '70000'])('CM_PORT=%s: one ERROR line, nothing looked at, nothing stopped', (port) => {
+    const box = makeBox();
+    writeDb(box);
+    const ran = check(box, { env: { CM_PORT: port } });
+    expect(ran.code).toBe(1);
+    expect(ran.stderr).toMatch(/^ERROR: サーバーを止めていません。CM_PORT または MCBD_PORT がポート番号ではない[^\n]*\n$/);
+    expect(lsofCallsOf(box)).toEqual([]);
+    expect(run(box, './scripts/restart-nobuild.sh', { env: { CM_PORT: port } }).code).toBe(1);
+    expect(calledOf(box)).toEqual([]);
+  });
+});
+
+describe('Issue #5054: who is there, and what to do about it', () => {
+  const WAIT = '検証が終わるのを待ってください';
+  const HEAD = /捨てた task は外せます（[^\n]*ポート[^\n]*token[^\n]*https[^\n]*）:/g;
+  const cancelLine = (n: number): string => `curl -X POST http://localhost:${PORT}/api/tasks/${taskId(n)}/cancel`;
+
+  it('a server on the port that has not the database: its PID and working directory', async () => {
+    const box = makeBox();
+    writeDb(box);
+    const { parent } = await serverInPidFile(box);
+    fs.rmSync(path.join(box.project, 'logs/server.pid'));
+    expectStop(check(box, { listeners: [parent] }), `PID ${parent}（作業ディレクトリ ${box.project}: `);
+  });
+
+  it('the server of logs/server.pid alone is named the same way', async () => {
+    const box = makeBox();
+    writeDb(box);
+    const { parent } = await serverInPidFile(box);
+    expectStop(check(box), `PID ${parent}（作業ディレクトリ ${box.project}: `);
+  });
+
+  it('one whose directory cannot be told: the PID alone', () => {
+    const box = makeBox();
+    writeDb(box);
+    // Above any PID the machine gives out, so that it is nobody's.
+    const ran = check(box, { listeners: [999999999] });
+    expectStop(ran, 'この DB を開いていません: PID 999999999\n');
+    expect(ran.stderr).not.toContain('作業ディレクトリ');
+  });
+
+  it('no server, but the database is open: who has it', () => {
+    const box = makeBox();
+    writeDb(box, [], [{ id: 7 }]);
+    const ran = check(box, { holders: [4242, 4243] });
+    expectStop(ran, 'この DB を開いている process: PID 4242, 4243（');
+    expect(ran.stderr).not.toContain('unknown');
+  });
+
+  it('says to wait only when there is something to wait for', () => {
+    const nothing = makeBox();
+    const unknown = check(nothing, { listeners: [4111] });
+    expectStop(unknown, 'CM_REBUILD_OVER_TASKS=unknown');
+    expect(unknown.stderr).not.toContain(WAIT);
+
+    const box = makeBox();
+    writeDb(box, [], [{ id: 7 }]);
+    expectStop(check(box, USED), WAIT);
+  });
+
+  it('gives one cancel line a task, and says once how to use them', () => {
+    const box = makeBox();
+    writeDb(box, [
+      { n: 1, status: 'running', baseline: true },
+      { n: 2, status: 'pending', baseline: true },
+      { n: 3, status: 'failed', baseline: true },
+    ]);
+    const ran = check(box, USED);
+    expect(ran.code).toBe(1);
+    for (const n of [1, 2, 3]) expect(ran.stderr).toContain(cancelLine(n));
+    expect(ran.stderr.match(HEAD)).toHaveLength(1);
+  });
+
+  it('a failed and a not_started task can be cancelled too, and are quiet after', () => {
+    const box = makeBox();
+    writeDb(box, [
+      { n: 1, status: 'failed', baseline: true },
+      { n: 2, status: 'not_started', baseline: true },
+    ]);
+    const ran = check(box, USED);
+    expect(ran.code, ran.stderr).toBe(0);
+    for (const n of [1, 2]) expect(ran.stderr).toContain(cancelLine(n));
+    expect(ran.stderr.match(HEAD)).toHaveLength(1);
+
+    const db = new Database(box.db);
+    db.prepare("UPDATE tasks SET status = 'cancelled'").run();
+    db.close();
+    expectSilent(check(box, USED));
+  });
+});
+
+describe('Issue #5054: the states the script knows are the ones the product writes', () => {
+  const script = createRequire(__filename)('../../../scripts/lib/open-tasks.cjs') as {
+    TASK_STATUSES: string[];
+    ENDED_RUNS: string[];
+  };
+
+  it('of a task', () => {
+    expect([...script.TASK_STATUSES].sort()).toEqual([...TASK_STATUSES].sort());
+  });
+
+  it('of a verification run', () => {
+    // A type only, so its text is read.
+    const source = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/db/verification-db.ts'), 'utf8');
+    const union = /export type VerificationRunStatus =([^;]*);/.exec(source)?.[1] ?? '';
+    const product = [...union.matchAll(/'([a-z_]+)'/g)].map((match) => match[1]);
+    expect(product).toContain('running');
+    expect(['running', ...script.ENDED_RUNS].sort()).toEqual(product.sort());
   });
 });
 
@@ -583,6 +743,7 @@ describe.skipIf(SKIP)('Issue #5054: with the real check, the stop keeps its orde
     expect(ran.code).toBe(1);
     // The check ends it: that server has not opened this checkout's database.
     expect(ran.stderr).toContain('CM_REBUILD_OVER_TASKS=unknown');
+    expect(ran.stderr).toContain(`（作業ディレクトリ ${box.there}: `);
     expect(ran.stdout).not.toContain('Stopping');
     expect(sentTo(box)).toEqual([]);
     expect(callsOf(box)).toEqual([]);
