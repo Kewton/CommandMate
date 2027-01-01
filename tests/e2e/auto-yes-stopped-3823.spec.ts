@@ -30,6 +30,7 @@ import {
   mockComposerApi,
   seedComposerSplits,
 } from './fixtures/composer-height-helpers';
+import { mockStartPreview } from './fixtures/start-preview-helpers';
 
 const BADGE = 'auto-yes-stopped-by-operator';
 /** One line of meta row, as `composer-two-row-2598.spec.ts` has it. */
@@ -47,6 +48,7 @@ const LANGUAGES = [
 /** Every instance ON and stopped; `/current-output` says ON and not why, as the route does. */
 async function mockStopped(page: Page): Promise<void> {
   await mockComposerApi(page);
+  await mockStartPreview(page);
   const expiresAt = Date.now() + TIME_LEFT_MS;
   const tools = COMPOSER_SPLITS.map((split) => split.cliTool);
   // Registered after the fixture's catch-all, so these win for the two paths.
