@@ -118,7 +118,8 @@ vi.mock('@/lib/polling/auto-yes-policy', async (importOriginal) => {
 /** Lets a row take something out of the reading the sender makes of the screen, or make that reading fail. */
 const reading = vi.hoisted(() => ({ dropApprovalTarget: false, failsAfterForeground: false }));
 vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/polling/auto-yes-dialog-gate')>();
+  const { withRemovableGate } = await import('@tests/helpers/ungated-dialog-gate');
+  const actual = withRemovableGate(await importOriginal());
   return {
     ...actual,
     assessPromptAnswerability: (...args: Parameters<typeof actual.assessPromptAnswerability>) => {
@@ -180,6 +181,7 @@ import type { PromptData } from '@/types/models';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { AXES, EXCLUDE, expectedFor, expectedReads, KEYS, PATHS, READ_AXES, READ_EXCLUDE, UNSUPPORTED_PATHS } from './auto-yes-fresh-frame-5044.oracle';
 import type { Change, Observed, Path, Reads, Wait } from './auto-yes-fresh-frame-5044.oracle';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -405,6 +407,7 @@ beforeEach(() => {
 afterEach(() => {
   if (originalGateEnv === undefined) delete process.env[GATE_ENV];
   else process.env[GATE_ENV] = originalGateEnv;
+  putBackDialogGate();
   vi.restoreAllMocks();
   clearAllAutoYesStates();
   clearAllPollerStates();
@@ -963,7 +966,7 @@ describe('[#5044] the way the answer is typed is read off the same screen', () =
     '%s: the dialog no longer takes a number — nothing typed',
     async (rowPath) => {
       const { tool, screen } = SPECS[rowPath];
-      process.env[GATE_ENV] = '*=legacy';
+      takeOffDialogGate('*');
       resetPane(screen);
       const detector = getToolStatusDetector(tool);
       const detectDialog = detector.detectDialog.bind(detector);
@@ -1337,7 +1340,7 @@ describe('[#5044] every recorded screen, unchanged between the two readings', ()
   }, 180_000);
 
   it('gets the keys it got with every dialog gate set back to legacy', async () => {
-    process.env[GATE_ENV] = '*=legacy';
+    takeOffDialogGate('*');
     const seen = await answerRecordedScreens();
     expect(seen.differ).toEqual([]);
     // Another tool's screen, read by copilot as its picker: refused today as well.

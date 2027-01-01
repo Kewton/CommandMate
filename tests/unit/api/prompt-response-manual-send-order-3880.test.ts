@@ -30,6 +30,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Held open by a test while a manual answer ends under a tick waiting on it. */
 const ownership = vi.hoisted(() => ({ gate: null as Promise<void> | null, entered: () => {} }));
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
   checkWorktreeSessionOwnership: vi.fn(async () => {
     ownership.entered();
@@ -213,6 +216,7 @@ import {
   resetAutoYesConfirmationLedgerForTests,
   setAutoYesLedgerClockTimersForTests,
 } from '@/lib/polling/auto-yes-confirmation-ledger';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3880-order';
 const KEY = buildCompositeKey(WORKTREE_ID, 'claude', 'claude');
@@ -307,10 +311,8 @@ async function personAnswersHeld(
   return { release: held.release, status };
 }
 
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   db = new Database(':memory:');
   runMigrations(db);
   vi.clearAllMocks();
@@ -339,8 +341,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   stopAllAutoYesPolling();
   clearAllAutoYesStates();
   vi.restoreAllMocks();

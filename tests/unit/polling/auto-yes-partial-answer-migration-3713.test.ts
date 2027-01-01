@@ -66,6 +66,9 @@ function session(name: string): FakeSession {
   return found;
 }
 
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/tmux/tmux')>();
   return {
@@ -170,6 +173,7 @@ import {
 } from '@/lib/session/worktree-session-reconcile';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const A = 'wt-alpha';
 const B = 'wt-bravo';
@@ -294,14 +298,12 @@ function addWorktree(id: string): void {
 /**
  * Issue #3822: an enforce tool's dialog gate refuses a `(y/n)` its own rules do
  * not vouch for, so the typed-answer path this file exercises (`y`, a wait,
- * Enter) is reached on claude only under the kill switch's `legacy` — the
- * setting an operator restores it with. What is pinned here is the send, not
+ * Enter) is reached on claude only with the gate taken off
+ * (`ungated-dialog-gate`, #3823). What is pinned here is the send, not
  * the gate (the gate's refusal: `auto-yes-generic-yes-no-3822.test.ts`).
  */
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   vi.useFakeTimers();
   vi.setSystemTime(1_800_000_000_000);
   db = new Database(':memory:');
@@ -323,8 +325,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   typedKeyGate?.resolve();
   typedKeyGateOnce?.resolve();
   guardReadGate?.resolve();
