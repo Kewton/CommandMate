@@ -102,6 +102,8 @@ const FILES: Record<string, string> = {
   'tests/unit/reach/h/round-c.ts': `import './round-b';\n// ${TARGET}\n`,
   [REACHES['helper-parent']]: imports('./h/parent'),
   'tests/unit/reach/h/parent.ts': names('scripts/product/'),
+  [REACHES['name-only']]: imports('./h/name-only'),
+  'tests/unit/reach/h/name-only.ts': names(path.posix.basename(TARGET)),
   [REACHES['not-imported']]: '// its neighbour h/lonely.ts holds the words, and nothing imports that\n',
   'tests/unit/reach/h/lonely.ts': names(TARGET),
   [REACHES.nothing]: "test('x', () => {});\n",
@@ -276,6 +278,7 @@ defineTableTest<Reached>({
       label: String,
       alike: [
         { value: 'helper-parent', reason: 'through a helper the path is the only word: the parent directory names nothing' },
+        { value: 'name-only', reason: 'a file name without its directory is not the path: the answer of a test with no words' },
         { value: 'not-imported', reason: 'a file nothing imports names nothing: the answer of a test with no words' },
       ],
     },

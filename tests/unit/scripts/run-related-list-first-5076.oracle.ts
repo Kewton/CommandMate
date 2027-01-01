@@ -7,6 +7,7 @@
  *   - a test that reaches, by imports inside tests/, a file whose text holds the path is in both lists
  *   - through helpers the path is the only word: a helper holding just the parent directory names nothing
  *   - a file nothing imports names nothing
+ *   - a helper holding only the name of the file, without its directory, names nothing
  *   - edited, deleted, renamed (the old path and the new one) and added files are all "changed"
  */
 
@@ -25,6 +26,7 @@ export const REACHES = {
   dynamic: 'tests/unit/reach/dynamic.test.ts',
   cycle: 'tests/unit/reach/cycle.test.ts',
   'helper-parent': 'tests/unit/reach/helper-parent.test.ts',
+  'name-only': 'tests/unit/reach/name-only.test.ts',
   'not-imported': 'tests/unit/reach/not-imported.test.ts',
   nothing: 'tests/unit/reach/nothing.test.ts',
 } as const;
