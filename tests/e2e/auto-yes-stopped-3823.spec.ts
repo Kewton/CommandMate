@@ -39,6 +39,10 @@ const ONE_LINE_META_ROW_PX = 24;
 const TIME_LEFT_MS = 24 * 3_600_000 - 60_000;
 /** The pane shares of `composer-two-row-2598.spec.ts`. */
 const NARROW_SPLITS = [218, 455, 272] as const;
+/** The switch, "Auto Yes", the label and the countdown. */
+const PHONE_PARTS = 4;
+/** And the tool's name, which a pane also says. */
+const PANE_PARTS = PHONE_PARTS + 1;
 
 const LANGUAGES = [
   { language: 'ja', label: '停止中（サーバーの設定）' },
@@ -105,7 +109,7 @@ interface Measured {
   /** The Auto-Yes half of the meta row: how wide its content is, and how wide it is drawn. */
   content: number;
   drawn: number;
-  /** The toggle's own parts, in order. */
+  /** The toggle's own parts, in order, but for the switch's unseen input. */
   row: Part[];
   badge: Part;
   badgeLines: number;
@@ -156,6 +160,19 @@ function measure(
         return { name: nameOf(el), box: rect(r), painted: painted(el, r) };
       };
 
+      // Inside a form, Radix's switch puts an unseen input beside its button; it does
+      // not scroll with the row. All four are asked for, not transparency alone: a part
+      // of ours that turned transparent by mistake must still be counted.
+      const isUnseenSwitchInput = (el: Element) => {
+        const style = getComputedStyle(el);
+        return (
+          el.tagName === 'INPUT' &&
+          el.getAttribute('aria-hidden') === 'true' &&
+          style.opacity === '0' &&
+          style.pointerEvents === 'none'
+        );
+      };
+
       const rootEl = document.querySelector(rootSelector)!;
       const half = rootEl.querySelector('[data-testid="composer-auto-yes"]') as HTMLElement;
       const badge = rootEl.querySelector(`[data-testid="${badgeId}"]`) as HTMLElement;
@@ -193,7 +210,7 @@ function measure(
         meta: rect(rootEl.querySelector('[data-testid="composer-meta-row"]')!.getBoundingClientRect()),
         content: half.scrollWidth,
         drawn: half.clientWidth,
-        row: [...badge.parentElement!.children].map(partOf),
+        row: [...badge.parentElement!.children].filter((el) => !isUnseenSwitchInput(el)).map(partOf),
         badge: badgePart,
         badgeLines: range.getClientRects().length,
         badgeOnTop: hit === badge,
@@ -205,7 +222,7 @@ function measure(
 }
 
 /** What holds wherever the row is scrolled to. */
-function expectNothingOverlaps(measured: Measured, where: string): void {
+function expectNothingOverlaps(measured: Measured, parts: number, where: string): void {
   // eslint-disable-next-line no-console -- the measurement is the deliverable
   console.log(
     `MEASURE-3823 ${where} ` +
@@ -222,8 +239,7 @@ function expectNothingOverlaps(measured: Measured, where: string): void {
   expect.soft(measured.meta.height, `${where}: one line`).toBeLessThanOrEqual(ONE_LINE_META_ROW_PX);
   expect.soft(measured.badgeLines, `${where}: the label on one line`).toBe(1);
 
-  // Switch, "Auto Yes", the label and the countdown at least.
-  expect(measured.row.length, `${where}: parts of the row`).toBeGreaterThanOrEqual(4);
+  expect(measured.row.length, `${where}: parts of the row`).toBe(parts);
   const overlapping = measured.row.flatMap((a, i) =>
     measured.row.slice(i + 1).filter((b) => boxesIntersect(a.box, b.box)).map((b) => `${a.name} × ${b.name}`),
   );
@@ -267,12 +283,12 @@ test.describe('[#3823] the label of a stopped tool', () => {
           const scopes = [root, '[data-testid="mobile-header"]'];
 
           const atStart = await measure(page, root, scopes, 'start');
-          expectNothingOverlaps(atStart, `${language} phone ${width}`);
+          expectNothingOverlaps(atStart, PHONE_PARTS, `${language} phone ${width}`);
           expectLabelWhole(atStart, `${language} phone ${width}`);
 
           // The countdown may be past the edge; it is a sideways scroll away.
           const atEnd = await measure(page, root, scopes, 'end');
-          expectNothingOverlaps(atEnd, `${language} phone ${width}, scrolled`);
+          expectNothingOverlaps(atEnd, PHONE_PARTS, `${language} phone ${width}, scrolled`);
           const countdown = atEnd.row.at(-1)!;
           expect(countdown.painted, 'the countdown is drawn').not.toBeNull();
           expect.soft(boxContains(countdown.painted!, countdown.box), 'the whole countdown').toBe(true);
@@ -294,9 +310,9 @@ test.describe('[#3823] the label of a stopped tool', () => {
           const scopes = [root, `[data-testid="split-header-${index}"]`, '[data-testid="desktop-header"]'];
           const where = `${language} pane ${index}`;
 
-          expectNothingOverlaps(await measure(page, root, scopes, 'start'), where);
+          expectNothingOverlaps(await measure(page, root, scopes, 'start'), PANE_PARTS, where);
           const atBadge = await measure(page, root, scopes, 'badge');
-          expectNothingOverlaps(atBadge, `${where}, scrolled`);
+          expectNothingOverlaps(atBadge, PANE_PARTS, `${where}, scrolled`);
           expectLabelWhole(atBadge, `${where}, scrolled`);
         }
       });
