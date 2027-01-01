@@ -217,7 +217,7 @@ npm run start
 |-------------|---------|--------|
 | `.env` だけ変えた（ビルドの入力は変えていない）、クラッシュから復帰したい | `./scripts/restart-nobuild.sh` | **しない** |
 | 停止中のサーバーをバックグラウンドで起こしたい | `./scripts/start.sh --daemon` | **しない** |
-| ビルドの入力（下記の規則。`src/`・`server.ts`・`package.json` の版など）が変わった | `./scripts/stop-server.sh && ./scripts/build-and-start.sh --daemon` | する |
+| ビルドの入力（下記の規則。`src/`・`server.ts`・`package.json` の版など）が変わった | `./scripts/check-open-tasks.sh && ./scripts/stop-server.sh && ./scripts/build-and-start.sh --daemon` | する |
 
 ```bash
 # ビルドせずに再起動（.env の変更を反映する標準手段）
@@ -235,6 +235,10 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 ```
 
 `--daemon` は `nohup npm start` をバックグラウンドで起動し、PID を `logs/server.pid`（`chmod 600`）に、ログを `logs/server.log` に書きます。停止は `./scripts/stop-server.sh` です（`CM_PORT` を付けて起動したなら、起動の表示のとおり `CM_PORT=<ポート> ./scripts/stop-server.sh`）。
+
+> **Note（検証の終わっていない作業、Issue #5054）**: 作業（task）の登録から正式な検証が終わるまでの間にサーバーを作り直すと、その検証の `env-clean` が不合格になります。`restart-nobuild.sh` と `/rebuild` は、サーバーを止める前に `./scripts/check-open-tasks.sh` で DB を読むだけの確認をし、走っている検証か、これから検証する登録済みの task が在れば、作業木と task を名指しして止まります。手で作り直す時も、止める前にこの台本を流してください（ポートを指定するなら `CM_PORT=<ポート>` を付けます）。検証が不合格で終わった task は 1 行で知らせて進みます。この DB を使っているサーバーが無いと確かめられた時（落ちた後の復旧など）は、名指しして進みます。使っている・確かめられない時に DB が読めなければ、「無い」とは言わずに止まります。承知で進める時は、出力の `CM_REBUILD_OVER_TASKS=<値>` をそのまま付けます（使った事は出力に残ります）。`stop.sh` / `stop-server.sh` / `build-and-start.sh` / `restart.sh` と、`commandmate update`・画面の更新ボタンは、この確認をしません。
+>
+> この確認で防げないもの: 別の DB の task、ほかの利用者の process、合格で終わった task を作り直しの後に同じ基準で検証し直す形。
 
 > **Note（止める相手、Issue #4919）**: `stop.sh` / `stop-server.sh` は、**打った作業木で動いているサーバーだけ**を止めます。ポートや `logs/server.pid` のプロセスの作業ディレクトリがこの作業木でない・確かめられない（`node` が PATH に無い場合も）ときは、1 つも止めずに相手の PID と場所を出して 0 以外で終わり、`restart-nobuild.sh` / `restart.sh` も起動へ進みません。別の作業木のサーバーは、その作業木で止めてください。この作業木のサーバーが別のポートで動いているときは、触らずにそのポートを知らせて 0 で終わります。PM2 が入っている機械の `stop.sh` / `restart.sh` は対象外で、今までどおり PM2 の `commandmate` を、どの作業木の物でも操作します。
 

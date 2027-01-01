@@ -23,7 +23,7 @@ allowed-tools: Bash(./scripts/*), Bash(git worktree list)
 | クラッシュしたサーバーを復帰させたい | `./scripts/restart-nobuild.sh` | **しない** |
 | 停止中のサーバーを起こすだけ | `./scripts/start.sh --daemon` | **しない** |
 
-ビルド不要と判断したら Step 2 の代わりに次を 1 回の Bash 呼び出しで実行し、完了報告形式はそのまま使う:
+ビルド不要と判断したら、**Step 1.5 の確認の後で**、Step 2 の代わりに次を 1 回の Bash 呼び出しで実行し、完了報告形式はそのまま使う:
 
 ```bash
 cd {TARGET_DIR} && ./scripts/restart-nobuild.sh
@@ -68,21 +68,41 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 2. **ブランチ名が未指定の場合**:
    - 現在の作業ディレクトリ（プロジェクトルート）を `TARGET_DIR` とする
 
+### Step 1.5: 検証の終わっていない作業を確かめる（Issue #5054）
+
+作業の登録から正式な検証が終わるまでの間にサーバーを作り直すと、その検証の `env-clean` が不合格になる。**ビルドする道（Step 2）と、しない道（`restart-nobuild.sh`・`start.sh`）の両方の前に**、別の 1 回の Bash 呼び出しで実行する。
+
+ポート指定なし:
+```bash
+cd {TARGET_DIR} && if [ -f ./scripts/check-open-tasks.sh ]; then ./scripts/check-open-tasks.sh; else echo 'WARNING: scripts/check-open-tasks.sh is not in this branch; continuing without the check.' >&2; fi
+```
+
+ポート指定あり:
+```bash
+cd {TARGET_DIR} && if [ -f ./scripts/check-open-tasks.sh ]; then CM_PORT={port} ./scripts/check-open-tasks.sh; else echo 'WARNING: scripts/check-open-tasks.sh is not in this branch; continuing without the check.' >&2; fi
+```
+
+- exit 1 なら、出力をそのまま報告して終わる（止めない・起こさない）。
+- `NOTE: 検証が不合格で終わった task` が出た時だけ、人へ見せて返事をもらってから次へ進む。
+- 人が承知した時だけ、`ERROR` に出た `CM_REBUILD_OVER_TASKS=<値>` をそのまま使う（値を自分で作らない）。この Step は `./scripts/check-open-tasks.sh` の直前に付けて流し直す。Step 2 は `cd {TARGET_DIR} &&` の直後に `export CM_REBUILD_OVER_TASKS=<値> &&` を足す。ビルドしない道は `cd {TARGET_DIR} && CM_REBUILD_OVER_TASKS=<値> ./scripts/restart-nobuild.sh`。
+
 ### Step 2: サーバー停止・ビルド・再起動
 
 停止とビルド・再起動を **1回のBash呼び出し** で実行する（ユーザーへの許可確認を1回に抑えるため）。
 
 **ポート指定なしの場合:**
 ```bash
-cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then CM_PORT="$(./scripts/check-live-checkout.sh --except-port auto)" && export CM_PORT; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then CM_PORT="$(./scripts/check-live-checkout.sh --except-port auto)" && export CM_PORT; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && { if [ -f ./scripts/check-open-tasks.sh ]; then ./scripts/check-open-tasks.sh; elif [ -f ./scripts/check-live-checkout.sh ]; then echo 'WARNING: scripts/check-open-tasks.sh is not in this branch; continuing without the check.' >&2; fi; } && unset CM_REBUILD_OVER_TASKS && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
 ```
 
 **ポート指定ありの場合:**
 ```bash
-cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/check-live-checkout.sh --except-port {port}; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/check-live-checkout.sh --except-port {port}; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && { if [ -f ./scripts/check-open-tasks.sh ]; then CM_PORT={port} ./scripts/check-open-tasks.sh; elif [ -f ./scripts/check-live-checkout.sh ]; then echo 'WARNING: scripts/check-open-tasks.sh is not in this branch; continuing without the check.' >&2; fi; } && unset CM_REBUILD_OVER_TASKS && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
 ```
 
 先頭の `check-live-checkout.sh` は、**止める前に**、同じディレクトリから動いている本番のうち、止めるポート以外のものを探す（Issue #4572。`auto` は `stop.sh` と同じ決め方のポートで、そのポートを `CM_PORT` として停止と起動にも渡す）。`CM_BUILD_OVER_LIVE_PID` はここでは効かない。見つかったら何も止めずに断るので、出た `ERROR` をそのまま報告して止まる（別のポートの本番を勝手に止めない）。このファイルが無い古いブランチでは、警告を 1 行出して今までどおり進む。
+
+続く `check-open-tasks.sh` は Step 1.5 と同じ確認を、止める直前にもう一度行う。止まったら、何も止めずに出力をそのまま報告して終わる。
 
 **注意**: `stop.sh` が止めるのは `{TARGET_DIR}` で動いているサーバーだけ（Issue #4919）。停止・起動が断られたら（ポートが別の作業木の物・持ち主が分からない・ポート競合）、**止めずに、出た PID と場所をそのまま報告して終わる**。`lsof -nP -iTCP:{port} -sTCP:LISTEN -t` で待ち受け中のプロセスを見るのはよいが、手で kill しない・別の作業木で止め直さない。
 `-sTCP:LISTEN` を外すと、そのポートに接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで返り、止めると CommandMate 以外のタブの通信も一斉に切れる（Issue #2473）。

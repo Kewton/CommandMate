@@ -226,7 +226,7 @@ npm run start
 |---------------|---------|--------|
 | You changed `.env` or a setting, or the server crashed | `./scripts/restart-nobuild.sh` | **no** |
 | Start a stopped server in the background | `./scripts/start.sh --daemon` | **no** |
-| The application code changed | `./scripts/stop-server.sh && ./scripts/build-and-start.sh --daemon` | yes |
+| The application code changed | `./scripts/check-open-tasks.sh && ./scripts/stop-server.sh && ./scripts/build-and-start.sh --daemon` | yes |
 
 ```bash
 # Restart without building (the supported way to apply an .env change)
@@ -244,6 +244,10 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 ```
 
 `--daemon` starts `nohup npm start` in the background, writes the PID to `logs/server.pid` (`chmod 600`) and the output to `logs/server.log`. Stop it with `./scripts/stop-server.sh` (if you started it with `CM_PORT`, use `CM_PORT=<port> ./scripts/stop-server.sh`, as the start prints).
+
+> **Note (tasks whose verification is not finished, Issue #5054)**: Restarting the server between the registration of a task and the end of its verification fails that verification's `env-clean` gate. Before they stop the server, `restart-nobuild.sh` and `/rebuild` run `./scripts/check-open-tasks.sh`, which only reads the database: when a verification is running, or a registered task is still to be verified, they name the worktree and the task and stop. When you rebuild by hand, run this script before you stop the server (add `CM_PORT=<port>` if you use one). A task whose verification ended in a failure is told in one line, and the script goes on. When it is confirmed that no server uses this database (for example when bringing back a server that went down), it names what is there and goes on. When the database is in use, or that cannot be told, and it cannot be read, the script does not say there is none: it stops. To go on knowingly, add the `CM_REBUILD_OVER_TASKS=<value>` it printed, as printed (that you did is left in the output). `stop.sh`, `stop-server.sh`, `build-and-start.sh`, `restart.sh`, `commandmate update` and the update button do not make this check.
+>
+> What this check does not prevent: tasks in another database, processes of other users, and verifying again, after a restart and against the same baseline, a task that had already passed.
 
 > **Note (what a stop reaches, Issue #4919)**: `stop.sh` and `stop-server.sh` stop **only the server that runs from the checkout they are run in**. When the process on the port, or the one in `logs/server.pid`, has another working directory, or it cannot be determined (also when `node` is not on PATH), they stop nothing, print its PID and location and exit non-zero, and `restart-nobuild.sh` / `restart.sh` do not go on to the start. Stop another checkout's server from that checkout. When this checkout's server is running on another port, they leave it alone, tell you that port and exit 0. On a machine with PM2, `stop.sh` and `restart.sh` are outside this rule: as before, they act on PM2's `commandmate`, whichever checkout it runs from.
 
