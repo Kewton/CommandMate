@@ -15,22 +15,29 @@ import { isDeepStrictEqual } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
-import { normalizeConfig, syncTableSidecar } from '../../../../scripts/orchestrate/contract.mjs';
+import { contractYaml, normalizeConfig, syncTableSidecar } from '../../../../scripts/orchestrate/contract.mjs';
 import {
   type ConfigCase,
+  type GateFlagCase,
+  type GateObservation,
+  type GateRow,
   type SidecarCase,
   type SidecarObservation,
   type SidecarRow,
   ISSUE,
   NEXT_ITEM,
   PREVIOUS_ITEM,
+  gateOracle,
   otherItems,
+  replacedLine,
   sidecarOracle,
 } from './contract-sidecar-item-5076.oracle';
 
 const SCRIPT = path.resolve(__dirname, '../../../../scripts/orchestrate/contract.mjs');
 const KEY = `${ISSUE}-next`;
 const CHILD_TIMEOUT_MS = 60_000;
+/** For a child that might hang on what is at the sidecar's path: killed, so the test is red. */
+const HANG_TIMEOUT_MS = 20_000;
 const FLAG = '--replace-sidecar';
 
 const dirs: string[] = [];
@@ -89,11 +96,12 @@ function tree(raw: Record<string, unknown>): Tree {
   return { wt, cwd, config, sidecar: path.join(tasks, `table-${ISSUE}.json`), contract: path.join(tasks, `issue-${KEY}.yaml`) };
 }
 
-function generate(at: Tree, args: string[]) {
+function generate(at: Tree, args: string[], timeout = CHILD_TIMEOUT_MS) {
   return spawnSync(process.execPath, [SCRIPT, 'generate', '--config', at.config, ...args], {
     cwd: at.cwd,
     encoding: 'utf8',
-    timeout: CHILD_TIMEOUT_MS,
+    timeout,
+    killSignal: 'SIGKILL',
   });
 }
 
@@ -110,6 +118,8 @@ function snapshot(file: string): unknown {
     return { link: target, bytes: fs.existsSync(target) ? fs.readFileSync(target, 'base64') : null };
   }
   if (stat.isDirectory()) return { directory: fs.readdirSync(file) };
+  // Not read: opening a FIFO with no writer does not return.
+  if (stat.isFIFO()) return { fifo: true };
   return { bytes: (stat.mode & 0o400) === 0 ? `unreadable:${stat.size}` : fs.readFileSync(file, 'base64') };
 }
 
@@ -127,8 +137,8 @@ function ownLines(stderr: string): string[] {
 }
 
 /**
- * The kind of stderr. A refusal is one line: the one of another item names both items, the sidecar's
- * path and the flag; the one of an unreadable sidecar names the path and says to remove it by hand,
+ * The kind of stderr. A refusal is one line: the one of another item names both items (the one in the
+ * tree before this generation's), the sidecar's path and the flag; the one of an unreadable sidecar names the path and says to remove it by hand,
  * and never calls it another item's. Anything short of that stays as the text, so a row shows it.
  */
 function stderrKind(stderr: string, sidecar: string, items: { previous: string; next: string } | null): string {
@@ -139,7 +149,13 @@ function stderrKind(stderr: string, sidecar: string, items: { previous: string; 
   const rest = text.split(sidecar).join('');
   const named = text.includes(sidecar);
   if (text.includes('別の item') && !text.includes('読めない')) {
-    const whole = named && items !== null && rest.includes(items.previous) && rest.includes(items.next) && rest.includes(FLAG);
+    const whole =
+      named &&
+      items !== null &&
+      rest.includes(items.previous) &&
+      rest.includes(items.next) &&
+      rest.indexOf(items.previous) < rest.indexOf(items.next) &&
+      rest.includes(FLAG);
     return whole ? 'other-item' : text;
   }
   if (text.includes('読めない') && !text.includes('別の item')) {
@@ -239,7 +255,56 @@ defineTableTest<SidecarObservation>({
 });
 
 // ---------------------------------------------------------------------------
-// Outside the table
+// The second table: a contract is at the target already
+// ---------------------------------------------------------------------------
+
+const GATE_FLAGS: Record<GateFlagCase, string[]> = {
+  none: [],
+  replace: [FLAG],
+  force: ['--force'],
+  both: [FLAG, '--force'],
+};
+
+function observeGate(row: GateRow): GateObservation {
+  const raw = rawConfig(row.config, NEXT_ITEM);
+  const at = tree(raw);
+  const item = row.sidecar === 'same' ? NEXT_ITEM : PREVIOUS_ITEM;
+  fs.writeFileSync(at.sidecar, oldSidecar({ item }));
+  const before = snapshot(at.sidecar);
+  const generated = contractYaml(normalizeConfig(raw, { worktree: at.wt }));
+  const existing = row.contract === 'same' ? generated : 'a contract that was sent\n';
+  fs.writeFileSync(at.contract, existing);
+  const run = generate(at, ['--worktree', at.wt, ...GATE_FLAGS[row.flag]]);
+
+  const bytes = fs.readFileSync(at.contract, 'utf8');
+  let contract = `other: ${bytes.slice(0, 80)}`;
+  if (bytes === existing) contract = 'before';
+  else if (bytes === generated) contract = 'new';
+
+  const needsForce = `${at.contract} already exists with a different contract (pass --force to replace it)`;
+  const items = row.sidecar === 'other' ? { previous: PREVIOUS_ITEM, next: NEXT_ITEM } : null;
+  return {
+    exit: run.status,
+    contract,
+    sidecar: sidecarAfter(at.sidecar, before, NEXT_ITEM),
+    stderr: ownLines(run.stderr).join('\n') === needsForce ? 'needs-force' : stderrKind(run.stderr, at.sidecar, items),
+  };
+}
+
+defineTableTest<GateObservation>({
+  name: 'contract.mjs generate --worktree: the sidecar and a contract that is there (#5076)',
+  axes: {
+    contract: { values: ['same', 'different'], neutral: 'same' },
+    sidecar: { values: ['same', 'other'], neutral: 'same' },
+    config: { values: ['writes', 'removes'] satisfies ConfigCase[], neutral: 'writes' },
+    flag: { values: ['none', 'replace', 'force', 'both'] satisfies GateFlagCase[], neutral: 'none' },
+  },
+  oracle: gateOracle,
+  run: (row) => observeGate(row as unknown as GateRow),
+});
+
+// ---------------------------------------------------------------------------
+// Outside the tables
 // ---------------------------------------------------------------------------
 
 const KINDS = ['writes', 'removes'] as const;
@@ -277,10 +342,34 @@ describe('the other ways out for the contract', () => {
     expect(stderrKind(run.stderr, at.sidecar, ITEMS)).toBe('other-item');
   });
 
+  it.each(KINDS)('--out with --replace-sidecar (%s): the file at the target, the sidecar of this item', (kind) => {
+    const at = otherTree(kind);
+    const before = snapshot(at.sidecar);
+    const out = path.join(at.cwd, 'sub', 'out.yaml');
+    const run = generate(at, ['--worktree', at.wt, '--out', out, FLAG]);
+    expect(run.status).toBe(0);
+    expect(fs.readFileSync(out, 'utf8')).toBe(contractYaml(normalizeConfig(rawConfig(kind, NEXT_ITEM), { worktree: at.wt })));
+    expect(sidecarAfter(at.sidecar, before, NEXT_ITEM)).toBe(kind === 'writes' ? 'new' : 'absent');
+    expect(ownLines(run.stderr)).toEqual([replacedLine(PREVIOUS_ITEM, NEXT_ITEM, kind === 'removes')]);
+  });
+
+  it.each(KINDS)('without --worktree the sidecar of another item under cwd is not asked (%s)', (kind) => {
+    for (const output of [[], ['--stdout']]) {
+      const at = tree(rawConfig(kind, NEXT_ITEM));
+      const underCwd = path.join(at.cwd, '.commandmate', 'tasks', `table-${ISSUE}.json`);
+      fs.mkdirSync(path.dirname(underCwd), { recursive: true });
+      fs.writeFileSync(underCwd, oldSidecar({ item: PREVIOUS_ITEM }));
+      const before = snapshot(underCwd);
+      const run = generate(at, output);
+      expect(run.status).toBe(0);
+      expect(snapshot(underCwd)).toStrictEqual(before);
+    }
+  });
+
   it('--replace-sidecar without --worktree is a usage error and writes nothing', () => {
     const at = otherTree('writes');
     const out = path.join(at.cwd, 'out.yaml');
-    for (const output of [['--stdout'], ['--out', out]]) {
+    for (const output of [['--stdout'], ['--out', out], []]) {
       const run = generate(at, [...output, FLAG]);
       expect(run.status).toBe(2);
       expect(run.stdout).toBe('');
@@ -391,6 +480,17 @@ describe('other things that cannot be read', () => {
     ['a JSON array', (at) => fs.writeFileSync(at.sidecar, '[]')],
     ['a JSON null', (at) => fs.writeFileSync(at.sidecar, 'null')],
     ['a JSON string', (at) => fs.writeFileSync(at.sidecar, '"item-next"')],
+    ['an `item` of 0', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: 0 }))],
+    ['an `item` of false', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: false }))],
+    ['an `issue` that is a string', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: NEXT_ITEM, issue: '5076' }))],
+    ['an `issue` that is null', (at) => fs.writeFileSync(at.sidecar, oldSidecar({ item: NEXT_ITEM, issue: null }))],
+    [
+      'a FIFO',
+      (at) => {
+        const made = spawnSync('mkfifo', [at.sidecar], { encoding: 'utf8' });
+        if (made.status !== 0) throw new Error(`mkfifo: ${made.status} ${made.stderr}`);
+      },
+    ],
     // Root reads a file of mode 0, so the thing is not there to be tested then.
     ...(process.getuid?.() === 0
       ? []
@@ -411,7 +511,7 @@ describe('other things that cannot be read', () => {
     put(at);
     const before = snapshot(at.sidecar);
     for (const flag of [[], [FLAG]]) {
-      const run = generate(at, ['--worktree', at.wt, ...flag]);
+      const run = generate(at, ['--worktree', at.wt, ...flag], HANG_TIMEOUT_MS);
       expect(run.status).toBe(1);
       expect(run.stdout).toBe('');
       expect(stderrKind(run.stderr, at.sidecar, null)).toBe('unreadable');

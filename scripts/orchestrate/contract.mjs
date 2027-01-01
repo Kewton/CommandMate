@@ -951,7 +951,7 @@ function checkTableSidecar(config, worktree, { replaceSidecar = false } = {}) {
   const at = `contract: table: #${config.issue}:`;
   const file = sidecarPath(worktree, config.issue);
   const unreadable = (why) =>
-    new Error(`${at} ${file} が読めない（${why}）ので、契約も sidecar も書かずに止めた。中を見てから手で消す`);
+    new Error(`${at} ${file} が読めない（${why}）ので、sidecar は変えずに止めた。中を見てから手で消す`);
 
   // lstat, not existsSync: a link to nothing is there, and it is not read through.
   let text;
@@ -978,7 +978,7 @@ function checkTableSidecar(config, worktree, { replaceSidecar = false } = {}) {
   const items = { previous: previous ?? '(none)', next: config.item ?? '(none)' };
   if (replaceSidecar) return items;
   throw new Error(
-    `${at} ${file} は別の item の sidecar（item ${items.previous}、今回は item ${items.next}）なので、契約も sidecar も書かずに止めた（置き換えるなら --replace-sidecar）`
+    `${at} ${file} は別の item の sidecar（item ${items.previous}、今回は item ${items.next}）なので、sidecar は変えずに止めた（前の item の作業が済んでいて置き換えるなら --replace-sidecar）`
   );
 }
 

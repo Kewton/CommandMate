@@ -27,6 +27,15 @@
  *   | item-number    | `item` is a number                          | item-next  |
  *   | other-issue    | `issue` is another Issue's number           | item-next  |
  *   | link           | a symbolic link to a sidecar of item-next   | item-next  |
+ *
+ * A second, smaller table ({@link gateOracle}) has a contract at the target already, and reads the two
+ * gates together: the sidecar is asked first, then the contract.
+ *
+ *   1. a sidecar of another item without `--replace-sidecar`: exit 1, nothing changes (`--force` is
+ *      not that flag);
+ *   2. else a contract that differs, without `--force`: exit 1, the contract and the sidecar as they
+ *      were, and no line of a replacement (`--replace-sidecar` is not that flag either);
+ *   3. else exit 0.
  */
 
 export type SidecarCase =
@@ -99,5 +108,46 @@ export function sidecarOracle(row: Record<string, unknown>): SidecarObservation 
     contract: output === 'stdout' ? 'stdout' : 'file',
     sidecar: config === 'writes' ? 'new' : 'absent',
     stderr: other ? replacedLine(other.previous, other.next, config === 'removes') : 'nothing',
+  };
+}
+
+/** The contract already at the target: the bytes this generation writes, or others. */
+export type ExistingContractCase = 'same' | 'different';
+export type HolderCase = 'same' | 'other';
+export type GateFlagCase = 'none' | 'replace' | 'force' | 'both';
+
+export interface GateRow {
+  contract: ExistingContractCase;
+  sidecar: HolderCase;
+  config: ConfigCase;
+  flag: GateFlagCase;
+}
+
+export interface GateObservation {
+  exit: number | null;
+  /** The contract's bytes: as they were, or the ones this generation writes. */
+  contract: 'before' | 'new' | string;
+  sidecar: 'before' | 'new' | 'absent' | string;
+  stderr: 'nothing' | 'other-item' | 'needs-force' | string;
+}
+
+export function gateOracle(row: Record<string, unknown>): GateObservation {
+  const { contract, sidecar, config, flag } = row as unknown as GateRow;
+  const replace = flag === 'replace' || flag === 'both';
+  const force = flag === 'force' || flag === 'both';
+  const other = sidecar === 'other';
+  const refused = (stderr: 'other-item' | 'needs-force'): GateObservation => ({
+    exit: 1,
+    contract: 'before',
+    sidecar: 'before',
+    stderr,
+  });
+  if (other && !replace) return refused('other-item');
+  if (contract === 'different' && !force) return refused('needs-force');
+  return {
+    exit: 0,
+    contract: contract === 'same' ? 'before' : 'new',
+    sidecar: config === 'writes' ? 'new' : 'absent',
+    stderr: other ? replacedLine(PREVIOUS_ITEM, NEXT_ITEM, config === 'removes') : 'nothing',
   };
 }
