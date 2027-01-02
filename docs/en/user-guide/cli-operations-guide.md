@@ -166,7 +166,7 @@ commandmate ls --json \
 | `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including when the screen could not be read) |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | The scraper's reason code. Whether the pane is working (`isProcessing`) also folds in the agent's own hooks (`Stop` and the rest) by the rules `capture --json` applies, so right after a `Stop` it can read `isProcessing: false` while the working row is still on screen and this reason still says `thinking_indicator` (Issue #3377) |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | The last **positively confirmed** status and when. Held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
-| `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. The `ls` table has no mark for it (Issue #5027) |
+| `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. Each instance has its own in `sessionStatusByInstance.<instanceId>.heldSince`. The table shows the oldest one among the sessions that are not `idle`, in the [HELD_SINCE column](#held_since-column-issue-5036) (Issue #5027) |
 
 ### AUTO_YES Column (Issue #2575)
 
@@ -217,6 +217,37 @@ commandmate ls | awk -F'  +' '$3 == "waiting" && $6 ~ /^off/'
 
 > `$6`, not `$NF`: the parenthesis in `off (codex-2)` is joined by **a single space**, so `$NF`
 > would pick up `(codex-2)` and silently skip exactly the multi-agent rows.
+
+### HELD_SINCE Column (Issue #5036)
+
+While tmux does not answer for a moment, the server keeps the last confirmed status for up to 60 seconds. HELD_SINCE is **when
+that status was confirmed** (`HH:MM:SS` in the time zone of the machine that runs `ls`, with no date). A row with a time has a
+session whose status was not just read. With several sessions, it is not necessarily the one STATUS comes from.
+
+```
+ID           NAME     STATUS   REASON              DEFAULT  AUTO_YES  HELD_SINCE
+-----------  -------  -------  ------------------  -------  --------  ----------
+commandmate  develop  running  thinking_indicator  claude   1:05:33   10:21:33
+localllm     main     idle     -                   claude   off       -
+```
+
+- The column is printed after AUTO_YES, and **only while at least one row of the table has a time**. The usual table keeps its
+  six columns. A row with no time reads `-`.
+- With several sessions in one worktree it is the **oldest time** among those that are not `idle`. To see whose time it is,
+  read `sessionStatusByInstance.<instanceId>.heldSince` (epoch ms) in `--json`. `commandmate peers` shows it too, for
+  a session that is in the roster and in the same repository as the session that runs the command.
+- A session has a time for up to 60 seconds after its last confirmation. If tmux still does not answer after that, the time goes,
+  and the status of that session is what the server can still tell: `idle` when tmux does not list its sessions, `ready` when it
+  cannot be asked whether the agent is there (the reason is `default (no evidence)`, or `-` with two or more instances of the same
+  tool), and `running` or `ready` when only the screen cannot be read.
+- **No time does not mean that the status was just read**, be it `-` or no column. It can also mean that 60 seconds have passed
+  since the last confirmation, that nothing has been confirmed yet (right after the server starts, for example), or that the
+  server is older than v0.66.0 and sends no time. The CLI cannot tell which.
+- Sending and stopping do not go by this time. They ask tmux on the spot.
+
+> **The number of columns changes with the moment, so a script should use `--json` or `--quiet`.** With this column there,
+> columns 1 to 6 keep their order and where they begin, but reading the last column (`$NF`) reads another one for as long as a
+> time is shown.
 
 ---
 
@@ -1020,6 +1051,25 @@ it adds `serverMismatch: true` and a stderr warning. With no other session in th
 `status` (`waiting` / `running` / `ready` / `idle`, the words `ls` uses) is **that row's own session** (Issue #4346): a session that
 is not running reads `idle` even while another session of the same worktree is up. Against an older server that does not send each
 session's status, it is the worktree's overall status, as before.
+
+When tmux does not answer for a moment and `status` is the last confirmed one, it is followed by when it was confirmed
+(Issue #5036).
+
+```text
+commandmate-issue-102 / codex
+  alias: Codex   tool: codex   status: ready   held since: 10:21:33
+  commandmate ask commandmate-issue-102 --instance codex "<request>"
+```
+
+In `--json` only a row with a time has `heldSince` (a number, epoch ms). On the others the key is absent, not `null`. The
+time comes from the same record that decided `status`, and an `idle` row has none. It is there for up to 60 seconds after the
+last confirmation.
+
+**No time does not mean that the status was just read.** It can also mean that 60 seconds have passed since the last
+confirmation, that nothing has been confirmed yet (right after the server starts, for example), or that the server is older than
+v0.66.0 and sends no time. The CLI cannot tell which. What `status` reads after the 60 seconds is the same as in the
+[HELD_SINCE column of `ls`](#held_since-column-issue-5036), except that `peers` has no reason column. Sending and stopping do not
+go by this time.
 
 ### Exit codes
 
@@ -2797,6 +2847,7 @@ commandmate instances <worktree-id> set-role <instance-id> --role reviewer  # Sa
 
 `kill` also disables Auto-Yes for the instances it stops (Auto-Yes of instances it did not stop is kept).
 A successful `instances <worktree-id> kill <instance-id>` prints one line to stderr saying that Auto-Yes for that instance was also disabled and how to resume it (`commandmate auto-yes <worktree-id> --instance <instance-id> --enable`; the default `--duration` is 1h). It does not query whether Auto-Yes was on before; stdout and the exit code are unchanged.
+If the instance is not running, it stops nothing, says so on stderr and ends in exit 30 (`NO_ACTIVE_SESSIONS`, Issue #4765; a worktree that is not found is still exit 99). `remove --kill` of an instance that is not running still removes it from the roster and exits 0.
 A successful `kill` (and `remove --kill`) appends one line to `~/.commandmate/session-kills/<UTC date>.jsonl`
 (kept 30 days): the worktree and instance, the tmux sessions the server says it stopped (`killedSessions`),
 and where it was asked from (cwd and tmux session). The server records its own kills there too — the
@@ -4118,7 +4169,7 @@ commandmate ls --token your-token
 | 11 | UPSTREAM_FAULT | An upstream API fault was on the screen when the turn ended (`wait --fail-on-upstream-fault`; `ask` always). stderr / `--json` carry `id=...`; `id=context-limit` means the conversation is over the model's context limit — kill the instance (`commandmate instances <wt> kill <instance>`) and send again in a fresh session; `id=model-capacity` means the selected model is at capacity and will not answer — send to another instance or model (#3936) |
 | 20 | VERIFY_FAILED | A verification gate failed (`verify`, `wait --verify`) |
 | 21 | NOT_STARTED | Nothing to verify: no commits and no uncommitted changes (`verify`, `wait --verify`); also `ask` when nothing was running |
-| 30 | NO_ACTIVE_SESSIONS | `interrupt` found no running session to interrupt |
+| 30 | NO_ACTIVE_SESSIONS | `interrupt` / `instances <wt> kill` found no running session to interrupt or stop |
 | 31 | ROLE CONFLICT | A role or roster conflict (`name_conflict` / `name_changed` / `version_conflict` / `role_in_use` / `instance_exists` / `roster_changed`); nothing changed or sent. Also from `instances add` / `remove` / `alias` without a role. The exception: `remove --kill` may have stopped the session |
 | 32 | ROLE NOT_SENT | The role condition does not hold, or the start was refused because of its role; the body was not typed (`send` / `ask`) |
 | 33 | TOOL POLICY DENIED | Refused by the tool usage policy; nothing was typed (`send` / `ask` / `respond` and relay creation: `TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`, see [Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result. A `send` refused this way (with `--auto-yes` too) writes no `--register` instance, no `--role` setting and no `--contract` task either (the write itself is refused, Issue #4449), except that with `--reply-to`, if the target changes mid-send, the task (or the role setting or roster entry) may be written and then the relay refused (the task is marked `failed`; nothing typed; a known limitation, to be fixed in Issue #4466). A refused `auto-yes --enable` (Auto-Yes is not enabled; [`commandmate auto-yes`](#commandmate-auto-yes)) is also 33 |
