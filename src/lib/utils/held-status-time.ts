@@ -1,6 +1,7 @@
 /**
- * The clock time shown beside a status that tmux has not re-confirmed, and
- * whether the PC header has room for it (Issue #5027).
+ * Whether the PC header has room for the clock time shown beside a status that
+ * tmux has not re-confirmed (Issue #5027). The time itself is written by
+ * `confirmed-time.ts`, which the CLI reads too; the screens import it from here.
  *
  * @module lib/utils/held-status-time
  */
@@ -11,21 +12,7 @@ import { useLayoutEffect, useState } from 'react';
 import type React from 'react';
 import { flushSync } from 'react-dom';
 
-function twoDigits(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-/**
- * Epoch milliseconds → `HH:MM:SS` in the viewer's own time zone, 24-hour.
- *
- * Built from the local parts rather than `toLocaleTimeString`: some engines
- * answer `24:05:09` for five past midnight when asked for a 24-hour clock, and
- * the result must not change with the display language.
- */
-export function formatConfirmedTime(epochMs: number): string {
-  const date = new Date(epochMs);
-  return [date.getHours(), date.getMinutes(), date.getSeconds()].map(twoDigits).join(':');
-}
+export { formatConfirmedTime } from './confirmed-time';
 
 /**
  * Whether the PC header is wide enough to draw the time whole. Narrower, the
