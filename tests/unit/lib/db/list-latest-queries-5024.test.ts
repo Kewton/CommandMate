@@ -18,6 +18,7 @@ import { deleteMessageById, getLastMessageAtByInstance } from '@/lib/db/chat-db'
 import { deleteWorktreesByIds, getWorktrees, upsertWorktree } from '@/lib/db/worktree-db';
 import {
   AFTER_VALUES,
+  ARCHIVED_VALUES,
   expectedObservation,
   KEYS_VALUES,
   storedRows,
@@ -186,6 +187,14 @@ defineTableTest<Observation>({
   axes: {
     keys: { values: KEYS_VALUES, neutral: 'instance' },
     when: { values: WHEN_VALUES, neutral: 'newer' },
+    archived: {
+      values: ARCHIVED_VALUES,
+      neutral: 'neither',
+      alike: [
+        { value: 'B', reason: 'an archived row counts like any other' },
+        { value: 'both', reason: 'so does an instance that has only archived rows' },
+      ],
+    },
     after: { values: AFTER_VALUES, neutral: 'keep' },
   },
   oracle: expectedObservation,
@@ -402,6 +411,14 @@ describe('[#5024] how the worktree list reads the messages', () => {
     const scans = statements.flatMap((sql) => messageSteps(db, sql)).filter((step) => step.startsWith('SCAN '));
 
     expect({ prepared: statements.length > 0, scans }).toEqual({ prepared: true, scans: [] });
+  });
+
+  it('[対照] a statement that reads them from end to end is told apart, by alias or by name', () => {
+    expect({
+      alias: messageSteps(db, 'SELECT c.content FROM worktrees w CROSS JOIN chat_messages c'),
+      name: messageSteps(db, 'SELECT content FROM chat_messages WHERE +worktree_id = ?'),
+      seek: messageSteps(db, 'SELECT content FROM chat_messages WHERE id = ?').map((step) => step.split(' ', 1)[0]),
+    }).toEqual({ alias: ['SCAN c'], name: ['SCAN chat_messages'], seek: ['SEARCH'] });
   });
 
   // Issue #5050: the list once ranked every user message for an answer nobody read.

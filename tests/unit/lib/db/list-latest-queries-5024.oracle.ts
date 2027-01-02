@@ -8,11 +8,13 @@
 
 export type KeysAxis = 'instance' | 'cli-only' | 'none' | 'empty';
 export type WhenAxis = 'newer' | 'same' | 'older';
+export type ArchivedAxis = 'neither' | 'B' | 'both';
 export type AfterAxis = 'keep' | 'delete-B';
 
 /** The axis values, in order; the first of each is the neutral one. */
 export const KEYS_VALUES: readonly KeysAxis[] = ['instance', 'cli-only', 'none', 'empty'];
 export const WHEN_VALUES: readonly WhenAxis[] = ['newer', 'same', 'older'];
+export const ARCHIVED_VALUES: readonly ArchivedAxis[] = ['neither', 'B', 'both'];
 export const AFTER_VALUES: readonly AfterAxis[] = ['keep', 'delete-B'];
 
 /** One stored message. */
@@ -43,11 +45,19 @@ const B_TIMESTAMP: Record<WhenAxis, number> = { newer: 2000, same: 1000, older: 
 /** The rows a table row stores, in insertion order. */
 export function storedRows(row: Record<string, unknown>): StoredRow[] {
   const keys = KEY_COLUMNS[row.keys as KeysAxis];
+  const archived = row.archived as ArchivedAxis;
   return [
     { id: 'F1', role: 'user', timestamp: 100, cli: 'claude', instance: 'claude', archived: 0, content: 'claude base' },
     { id: 'F2', role: 'user', timestamp: 150, cli: 'codex', instance: 'codex', archived: 0, content: 'codex base' },
-    { id: 'A', role: 'user', timestamp: 1000, ...keys, archived: 0, content: 'A text' },
-    { id: 'B', role: 'user', timestamp: B_TIMESTAMP[row.when as WhenAxis], ...keys, archived: 0, content: 'B text' },
+    { id: 'A', role: 'user', timestamp: 1000, ...keys, archived: archived === 'both' ? 1 : 0, content: 'A text' },
+    {
+      id: 'B',
+      role: 'user',
+      timestamp: B_TIMESTAMP[row.when as WhenAxis],
+      ...keys,
+      archived: archived === 'neither' ? 0 : 1,
+      content: 'B text',
+    },
   ];
 }
 
@@ -58,8 +68,9 @@ function ascending(a: string, b: string): number {
 }
 
 /**
- * A row belongs to its instance; with none, to its tool; with neither, to
- * `claude`. An empty string is an instance of its own.
+ * Every row counts, archived or not. A row belongs to its instance; with none,
+ * to its tool; with neither, to `claude`. An empty string is an instance of its
+ * own.
  */
 function expectedTimes(rows: readonly StoredRow[]): [string, number][] {
   const latest = new Map<string, number>();
