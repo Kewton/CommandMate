@@ -43,6 +43,7 @@
  *
  * Usage:
  *   node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]
+ *     [--replace-sidecar]    # with --worktree: write over / remove the table sidecar of another item (#5076)
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -478,7 +479,7 @@ export function literalBrackets(pattern) {
  * Validate a parsed config and fill in the defaults.
  *
  * @param {Record<string, unknown>} raw
- * @param {{ baseDir?: string }} [options] where `issueBodyFile` is resolved from
+ * @param {{ baseDir?: string, worktree?: string }} [options] `baseDir`: where `issueBodyFile` is resolved from; `worktree`: the `--worktree` of the run
  */
 export function normalizeConfig(raw, options = {}) {
   const problems = [];
@@ -937,11 +938,65 @@ export function tableNotes(config, { worktree } = {}) {
   return notes;
 }
 
-/** Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree calls this). */
-export function syncTableSidecar(config, worktree) {
+/**
+ * Whether the config's generation may write or remove the sidecar that is in `worktree` (#5076): the
+ * file name holds the Issue number alone, so two work items of one Issue share it. Only `item` is
+ * compared (a missing one reads as null; `key` changes with a re-instruction). Returns null when there
+ * is no sidecar or it is of the same item, the two items when `replaceSidecar` got past another
+ * item's, and throws otherwise — for one that cannot be read, whatever the flag says.
+ *
+ * @returns {{ previous: string, next: string } | null}
+ */
+function checkTableSidecar(config, worktree, { replaceSidecar = false } = {}) {
+  const at = `contract: table: #${config.issue}:`;
+  const file = sidecarPath(worktree, config.issue);
+  const unreadable = (why) =>
+    new Error(`${at} ${file} が読めない（${why}）ので、sidecar は変えずに止めた。中を見てから手で消す`);
+
+  // lstat, not existsSync: a link to nothing is there, and it is not read through.
+  let text;
+  try {
+    if (!fs.lstatSync(file).isFile()) throw unreadable('ふつうのファイルでない');
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error.code === undefined ? error : unreadable(error.code);
+  }
+  let found;
+  try {
+    found = JSON.parse(text);
+  } catch {
+    // Not the parser's words: they quote the file, over several lines.
+    throw unreadable('JSON でない');
+  }
+  if (found === null || typeof found !== 'object' || Array.isArray(found)) throw unreadable('オブジェクトでない');
+  if (Object.hasOwn(found, 'item') && found.item !== null && typeof found.item !== 'string') throw unreadable('item が字でも null でもない');
+  if (Object.hasOwn(found, 'issue') && found.issue !== config.issue) throw unreadable(`issue が ${config.issue} でない`);
+
+  const previous = found.item ?? null;
+  if (previous === config.item) return null;
+  const items = { previous: previous ?? '(none)', next: config.item ?? '(none)' };
+  if (replaceSidecar) return items;
+  throw new Error(
+    `${at} ${file} は別の item の sidecar（item ${items.previous}、今回は item ${items.next}）なので、sidecar は変えずに止めた（前の item の作業が済んでいて置き換えるなら --replace-sidecar）`
+  );
+}
+
+/**
+ * Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree calls
+ * this). {@link checkTableSidecar} is asked again here, so a direct call does not write over another
+ * item's either; the line of a flag that got past one comes after the write or the removal.
+ */
+export function syncTableSidecar(config, worktree, { replaceSidecar = false } = {}) {
   const sidecar = tableSidecar(config);
+  const passed = checkTableSidecar(config, worktree, { replaceSidecar });
   if (sidecar) writeSidecar(worktree, sidecar);
   else removeSidecar(worktree, config.issue);
+  if (passed) {
+    console.error(
+      `contract: table: #${config.issue}: --replace-sidecar: item ${passed.previous} → ${passed.next}${sidecar ? '' : ' (removed)'}`
+    );
+  }
 }
 
 function extraTokens(value, name, known, problems) {
@@ -1250,7 +1305,7 @@ export function writeContract({ configFile, worktree = process.cwd(), out, force
 }
 
 const USAGE =
-  'Usage: node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]';
+  'Usage: node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force] [--replace-sidecar]';
 
 export const SCOPE_PINS_SCRIPT = path.join(HERE, 'scope-pins.mjs');
 
@@ -1310,7 +1365,7 @@ function main(argv) {
     console.error(USAGE);
     return 2;
   }
-  const options = { force: false, stdout: false };
+  const options = { force: false, stdout: false, replaceSidecar: false };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === '--config') options.configFile = rest[++i];
@@ -1318,6 +1373,7 @@ function main(argv) {
     else if (arg === '--out') options.out = rest[++i];
     else if (arg === '--force') options.force = true;
     else if (arg === '--stdout') options.stdout = true;
+    else if (arg === '--replace-sidecar') options.replaceSidecar = true;
     else {
       console.error(`unknown argument: ${arg}\n${USAGE}`);
       return 2;
@@ -1327,11 +1383,17 @@ function main(argv) {
     console.error(USAGE);
     return 2;
   }
+  if (options.replaceSidecar && options.worktree === undefined) {
+    console.error(`--replace-sidecar needs --worktree\n${USAGE}`);
+    return 2;
+  }
   try {
     const config = loadConfig(options.configFile, { worktree: options.worktree });
     for (const note of [fullUnitNote(config), cliTypesNote(config), ...tableNotes(config, { worktree: options.worktree })]) {
       if (note) console.error(note);
     }
+    // #5076: before any byte of the contract, to a file or to stdout.
+    if (options.worktree !== undefined) checkTableSidecar(config, options.worktree, options);
     if (options.stdout) {
       process.stdout.write(contractYaml(loadConfig(options.configFile, { worktree: options.worktree })));
     } else {
@@ -1339,7 +1401,7 @@ function main(argv) {
       console.log(`contract ${result.status}: ${result.path}`);
     }
     // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
-    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
+    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree, options);
     // #4985: report tests that pin files of the scope; stderr only, after the contract and sidecar are written.
     for (const line of runScopePinsChild(config, { worktree: options.worktree, goal: () => renderGoal(config) })) {
       console.error(line);
