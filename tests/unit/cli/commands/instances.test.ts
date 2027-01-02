@@ -3,6 +3,8 @@
  * Issue #1000
  */
 
+import fs from 'fs';
+import path from 'path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mockFetchResponse, mockFetchSequence, mockFetchError, restoreFetch } from '../../../helpers/mock-api';
 
@@ -245,6 +247,27 @@ describe('instances command: remove', () => {
     expect(global.fetch).toHaveBeenCalledTimes(3);
   });
 
+  it('remove --kill of a stopped instance says it was not running, and still removes it (#4765)', async () => {
+    mockFetchSequence([
+      { data: { id: 'wt1', name: 'main', agentInstances: [
+        { id: 'claude', cliTool: 'claude', alias: 'Claude', order: 0 },
+        { id: 'claude-2', cliTool: 'claude', alias: 'Claude 2', order: 1 },
+      ] } },
+      { data: { error: 'No active sessions found for instance claude-2 for this worktree' }, status: 404 },
+      { data: { id: 'wt1', agentInstances: [] } },
+    ]);
+
+    const { createInstancesCommand } = await import('../../../../src/cli/commands/instances');
+    const cmd = createInstancesCommand();
+    await cmd.parseAsync(['node', 'instances', 'wt1', 'remove', 'claude-2', '--kill']);
+
+    const lines = mockConsoleError.mock.calls.map(c => String(c[0]));
+    expect(lines.some(l => l.includes("'claude-2' is not running"))).toBe(true);
+    expect(lines.some(l => l.includes('Check the worktree ID'))).toBe(false);
+    expect(lines).toContain('Instance removed from roster: claude-2');
+    expect(mockExit).not.toHaveBeenCalled();
+  });
+
   it('rejects removing the last remaining instance', async () => {
     mockFetchResponse({ id: 'wt1', name: 'main', agentInstances: [
       { id: 'claude', cliTool: 'claude', alias: 'Claude', order: 0 },
@@ -358,6 +381,44 @@ describe('instances command: kill', () => {
     const lines = mockConsoleError.mock.calls.map(c => String(c[0]));
     expect(lines.some(l => l.includes('Auto-Yes'))).toBe(false);
     expect(lines.some(l => l.includes('Session killed'))).toBe(false);
+  });
+
+  it('says that a stopped instance is not running and exits 30, without blaming the worktree ID (#4765)', async () => {
+    mockFetchResponse({ error: 'No active sessions found for instance claude-2 for this worktree' }, 404);
+    const { createInstancesCommand } = await import('../../../../src/cli/commands/instances');
+    const cmd = createInstancesCommand();
+    await cmd.parseAsync(['node', 'instances', 'wt1', 'kill', 'claude-2']);
+
+    const lines = mockConsoleError.mock.calls.map(c => String(c[0]));
+    expect(lines).toEqual([
+      "Error: instance 'claude-2' is not running in worktree 'wt1'. Nothing was stopped.",
+    ]);
+    expect(mockConsoleLog).not.toHaveBeenCalled();
+    expect(mockExit.mock.calls).toEqual([[30]]);
+  });
+
+  it.each([
+    ['an unknown worktree', { error: "Worktree 'wt1' not found" }],
+    ['a 404 without a reason', {}],
+  ])('keeps the worktree ID message and exit 99 for %s (#4765)', async (_name, body) => {
+    mockFetchResponse(body, 404);
+    const { createInstancesCommand } = await import('../../../../src/cli/commands/instances');
+    const cmd = createInstancesCommand();
+    await cmd.parseAsync(['node', 'instances', 'wt1', 'kill', 'claude-2']);
+
+    const lines = mockConsoleError.mock.calls.map(c => String(c[0]));
+    expect(lines.some(l => l.includes('Check the worktree ID'))).toBe(true);
+    expect(lines.some(l => l.includes('is not running'))).toBe(false);
+    expect(mockExit).toHaveBeenCalledWith(99);
+    expect(mockExit).not.toHaveBeenCalledWith(30);
+  });
+
+  it('recognises the message the kill-session route sends (#4765)', () => {
+    const route = fs.readFileSync(
+      path.resolve(__dirname, '../../../../src/app/api/worktrees/[id]/kill-session/route.ts'),
+      'utf8'
+    );
+    expect(route).toContain('{ error: `No active sessions found${targetMsg} for this worktree` }');
   });
 
   it('rejects kill without an instance-id argument', async () => {
