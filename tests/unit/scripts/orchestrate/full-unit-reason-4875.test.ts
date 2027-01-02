@@ -809,7 +809,11 @@ defineTableTest<WaitObservation>({
         },
       ],
     },
-    call: { values: ['with-task', 'without-task'], neutral: 'with-task' },
+    call: {
+      values: ['with-task', 'without-task'],
+      neutral: 'with-task',
+      alike: [{ value: 'without-task', reason: 'どちらの呼び方も同じ番号で照らす（#4891）' }],
+    },
   },
   oracle: waitOracle,
   run: (row: TableRow) => runWaitScenario(row.taskState as string, row.call === 'with-task'),
@@ -2271,13 +2275,17 @@ function waitVerifyComparisonGuardsObservation(): unknown {
     ts.isIdentifier(node.expression) &&
     node.expression.text === objectName &&
     node.name.text === propertyName;
-  const isTaskId = (node: ts.Node): boolean => isMember(node, 'o', 'taskId');
-  const isUndefined = (node: ts.Node): boolean => ts.isIdentifier(node) && node.text === 'undefined';
-  const isStrictUndefinedComparison = (node: ts.Node): node is ts.BinaryExpression =>
+  // The local `taskId` itself, not a property of that name (`o.taskId`).
+  const isTaskId = (node: ts.Node): boolean =>
+    ts.isIdentifier(node) &&
+    node.text === 'taskId' &&
+    !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node);
+  const isNull = (node: ts.Node): boolean => node.kind === ts.SyntaxKind.NullKeyword;
+  const isStrictNullComparison = (node: ts.Node): node is ts.BinaryExpression =>
     ts.isBinaryExpression(node) &&
     (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
       node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) &&
-    ((isTaskId(node.left) && isUndefined(node.right)) || (isTaskId(node.right) && isUndefined(node.left)));
+    ((isTaskId(node.left) && isNull(node.right)) || (isTaskId(node.right) && isNull(node.left)));
   const contains = (parent: ts.Node, child: ts.Node): boolean =>
     child.getStart(sf) >= parent.getStart(sf) && child.getEnd() <= parent.getEnd();
   const collectNodes = (node: ts.Node, keep: (candidate: ts.Node) => boolean, found: ts.Node[]): void => {
@@ -2314,10 +2322,10 @@ function waitVerifyComparisonGuardsObservation(): unknown {
         const taskIdNodes: ts.Node[] = [];
         collectNodes(condition, isTaskId, taskIdNodes);
         const strictNodes: ts.Node[] = [];
-        collectNodes(condition, isStrictUndefinedComparison, strictNodes);
+        collectNodes(condition, isStrictNullComparison, strictNodes);
         const allStrict =
           taskIdNodes.length > 0 && taskIdNodes.every((occurrence) => strictNodes.some((strict) => contains(strict, occurrence)));
-        const form = taskIdNodes.length === 0 ? 'no-task-id' : allStrict ? 'strict-undefined' : 'truthy';
+        const form = taskIdNodes.length === 0 ? 'no-task-id' : allStrict ? 'strict-null' : 'truthy';
         guards.push({ callee: node.expression.text, form });
         for (const name of ['model', 'log', 'item']) {
           const members: ts.Node[] = [];

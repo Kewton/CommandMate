@@ -188,16 +188,8 @@ export const waitNote = (path: string) =>
 const mismatchMessage = (detail: string) =>
   `wait-verify: task t-4875: ${CONTRACT_CHANGED_MESSAGE} (${detail})`;
 
-function waitObservation(state: string, call: string): WaitObservation {
-  if (call === 'without-task') {
-    return {
-      exit: 0,
-      errors: [],
-      spawned: [WAIT_ARGS, VERIFY_ARGS],
-      taskShowArgs: [],
-      verifyTaskArg: WAIT_TASK_ID,
-    };
-  }
+/** #4891: with or without `--task`, the check takes the same task number. */
+function waitObservation(state: string): WaitObservation {
   const mismatch = (detail: string): WaitObservation => ({
     exit: 2,
     errors: [mismatchMessage(detail)],
@@ -313,7 +305,7 @@ function waitObservation(state: string, call: string): WaitObservation {
 
 /** S6〜S8 over the task state × `--task` presence. */
 export function waitOracle(row: Record<string, unknown>): WaitObservation {
-  return waitObservation(row.taskState as string, row.call as string);
+  return waitObservation(row.taskState as string);
 }
 
 /**
@@ -767,9 +759,9 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       };
     case 'I2':
       return {
-        noTask: waitObservation('consistent-unit-related', 'without-task'),
-        consistent: waitObservation('consistent-unit-related', 'with-task'),
-        noTaskCheckNote: 'present',
+        noTask: waitObservation('consistent-unit-related'),
+        consistent: waitObservation('consistent-unit-related'),
+        noTaskCheckNote: 'missing',
       };
     case 'I3':
       return {
@@ -816,8 +808,8 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
     case 'J0-STATIC':
       return {
         guards: [
-          { callee: 'readTaskForCheck', form: 'strict-undefined' },
-          { callee: 'taskContractProblem', form: 'strict-undefined' },
+          { callee: 'readTaskForCheck', form: 'strict-null' },
+          { callee: 'taskContractProblem', form: 'strict-null' },
         ],
         otsuInGuards: [],
       };

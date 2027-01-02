@@ -85,8 +85,10 @@
  * at once: the verification is started again up to `--mutex-retries` times
  * (default DEFAULT_MUTEX_RETRIES, #3938), and 99 is returned once that limit
  * is reached. 2 is a usage error or an `--instance` the server cannot resolve (nothing is
- * sent then); 1 means the verdict
- * could not be recorded.
+ * sent then), or a verification that was not started because the task's stored
+ * contract cannot be read, differs from its contract file, or selects `unit`
+ * without the reason line (no record, Auto-Yes kept; #4875, #4891); 1 means the
+ * verdict could not be recorded.
  *
  * Usage:
  *   node scripts/orchestrate/wait-verify.mjs --run-dir <dir> --issues <range> --issue <N>
@@ -1207,6 +1209,9 @@ export function inheritedBoundary(records, key, sinceFile) {
  * A try that was not started — the wait before it was not answered free (#4934 S1b) — is `held` (its cause and
  * which start of the call it would have been): the tries before it are all `earlier`, and none gives the verdict.
  *
+ * `ctx.taskId` takes the same value as the `--task` in `args`, so use startVerify, which does: without it no
+ * contract is checked and the note wrongly says no task is known (#4891).
+ *
  * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, earlier: object[], held?: { cause: object, attempt: number, head: string } }}
  */
 export function runVerify(ctx, args, logFile) {
@@ -1250,6 +1255,17 @@ export function runVerify(ctx, args, logFile) {
 }
 
 /**
+ * The one way this script starts a verification (#4891): `verify --task`, the
+ * contract check before each start and its messages all take this `taskId`.
+ * Null is "no task is known": no `--task` (the server picks) and no check.
+ */
+function startVerify(ctx, taskId, logFile) {
+  const { o } = ctx;
+  const taskArgs = taskId !== null ? ['--task', taskId] : [];
+  return runVerify({ ...ctx, taskId }, ['verify', o.wt, ...taskArgs, '--instance', o.instance], logFile);
+}
+
+/**
  * Run `verify` into `logFile`, and when another run of the worktree is still
  * going (`already in progress`: a re-instruction's old run, or one a person
  * started), wait for that run to end and start again (#3883 P4) — rather than
@@ -1260,7 +1276,7 @@ export function runVerify(ctx, args, logFile) {
  *
  * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, held?: { cause: object, attempt: number } }}
  */
-function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, budget, starts = { count: 0 }, error }, args, logFile) {
+function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, budget, starts = { count: 0 }, error, taskId = null }, args, logFile) {
   const notes = [];
   for (let attempt = 1; ; attempt++) {
     // No other heavy run on the machine before this one starts (#4631; given only by the entry, with the
@@ -1271,24 +1287,27 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
       return { exitCode: UNCONFIRMED_EXIT, log: '', notes, superseded: null, held: { cause: waitHold('outer', waited), attempt: starts.count } };
     }
     let checkedTask = null;
-    // `--task` の無い道の照合は #4891
-    if (o.taskId !== undefined) {
-      checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, sleep);
+    if (taskId !== null) {
+      checkedTask = readTaskForCheck(run, o.cli, taskId, cwd, sleep);
       if (!checkedTask) {
         error?.(
-          `wait-verify: task ${o.taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
+          `wait-verify: task ${taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
         );
         return { exitCode: 2, log: '', notes, superseded: null, stopped: true };
       }
+    } else {
+      error?.(
+        'wait-verify: note: task を決められない（--task が無く、始めの一覧にも無い）— 契約のファイルを照らさずに verify する'
+      );
     }
     // The environment this verification starts in (#3883 H-8), before the contract check.
     onVerifyStart?.();
-    if (o.taskId !== undefined) {
+    if (taskId !== null) {
       const stopped = taskContractProblem({
         task: checkedTask,
         worktree: o.worktree,
         error,
-        taskId: o.taskId,
+        taskId,
       });
       if (stopped !== null) return { exitCode: stopped, log: '', notes, superseded: null, stopped: true };
     }
@@ -1403,7 +1422,7 @@ export function confirmCompletion(ctx) {
     if (newer) return { state: 'working', exitCode, log, reason: newer, reverified };
     const reLog = `${o.logFile.replace(/\.log$/, '')}.reverify.log`;
     const reStart = now().getTime();
-    const again = runVerify(ctx, ['verify', o.wt, '--task', o.taskId, '--instance', o.instance], reLog);
+    const again = startVerify(ctx, o.taskId, reLog);
     if (again.stopped) {
       return { state: 'stopped', exitCode: again.exitCode, log, reason: '', reverified: true, earlier: again.earlier ?? [] };
     }
@@ -1695,14 +1714,11 @@ export function main(argv, deps = {}) {
         // 3-4: `wait` → `verify --task`. The gates are the contract's plus the builtins.
         // The instance is passed as `wait --verify` passes it: OpenCode's work
         // evidence is read per instance, so leaving it out changes the verdict.
-        // No task known (the list never read) leaves the task to the server, as `wait --verify` does.
+        // No task known (the list never read, or it shows none of this instance) leaves the task to the server, as `wait --verify` does.
+        // The number is decided here once for the first start and its restarts (#4891).
         const verifyTask = o.taskId ?? (baseline.found ? baseline.id : null);
         const verifyLog = `${o.logFile.replace(/\.log$/, '')}.verify.log`;
-        const verified = runVerify(
-          verifyCtx,
-          ['verify', o.wt, ...(verifyTask ? ['--task', verifyTask] : []), '--instance', instance],
-          verifyLog
-        );
+        const verified = startVerify(verifyCtx, verifyTask, verifyLog);
         if (verified.stopped) return verified.exitCode;
         verifyNotes.push(...verified.notes);
         superseded = verified.superseded;
