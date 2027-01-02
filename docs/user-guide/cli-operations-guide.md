@@ -3665,6 +3665,7 @@ commandmate instances <worktree-id> set-role <instance-id> --role reviewer  # �
 
 `kill` は止めたインスタンスの Auto-Yes も無効にします（止めていない別インスタンスの Auto-Yes は残ります）。
 `instances <worktree-id> kill <instance-id>` は成功すると stderr に、そのインスタンスの Auto-Yes も解除したことと、再開のコマンド（`commandmate auto-yes <worktree-id> --instance <instance-id> --enable`。`--duration` の既定は 1h）を 1 行で出します（以前 ON だったかは照会しません。stdout と終了コードは変わりません）。
+対象のインスタンスが動いていないときは何も止めず、そのことを stderr に出して exit 30（`NO_ACTIVE_SESSIONS`）で終わります（Issue #4765。worktree が見つからないときは従来どおり exit 99）。`remove --kill` は動いていなくても名簿から削除して exit 0 です。
 `kill`（`remove --kill` も）が成功すると、どの worktree・インスタンスの、どの tmux セッション（サーバーの
 応答の `killedSessions`）を、どこ（cwd と tmux セッション）から止めたかを
 `~/.commandmate/session-kills/<UTC 日付>.jsonl` に 1 行記録します（30 日で削除）。
@@ -5203,7 +5204,7 @@ commandmate ls --token your-token
 | 5 | UPDATE_FAILED | 更新に失敗（`update`: registry照会 / `npm install -g` / バージョン検証、`agents update`: エージェント CLI の更新コマンド） |
 | 10 | PROMPT_DETECTED | wait中にプロンプトを検出 |
 | 11 | UPSTREAM_FAULT | ターン終了時に画面に上流障害があった（`wait --fail-on-upstream-fault`。`ask` は常時）。stderr / `--json` に `id=...`。`id=context-limit` は `instances <wt> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別の instance・別のモデルへ送る（#3936） |
-| 30 | NO_ACTIVE_SESSIONS | interruptの対象となる稼働中セッションが無い |
+| 30 | NO_ACTIVE_SESSIONS | `interrupt` / `instances <wt> kill` の対象となる稼働中セッションが無い |
 | 31 | ROLE CONFLICT | ロールや名簿の競合（`name_conflict` / `name_changed` / `version_conflict` / `role_in_use` / `instance_exists` / `roster_changed`）。何も変更・送信していない。ロールを付けない `instances add` / `remove` / `alias` でも出る。例外: `remove --kill` はセッションが停止済みのことがある |
 | 32 | ROLE NOT_SENT | ロールの条件を満たさない、またはロールのために起動を拒否。本文は入力していない（`send` / `ask`） |
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |

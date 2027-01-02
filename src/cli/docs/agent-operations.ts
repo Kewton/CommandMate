@@ -877,7 +877,7 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   11  UPSTREAM_FAULT   - The turn never ran: an upstream fault was on the screen (ask always; wait --fail-on-upstream-fault)
   20  VERIFY_FAILED    - A verification gate failed (verify, wait --verify)
   21  NOT_STARTED      - Nothing to verify: no commits, no uncommitted changes
-  30  NO_ACTIVE_SESSIONS - interrupt found no running session to interrupt
+  30  NO_ACTIVE_SESSIONS - interrupt / instances kill found no running session to interrupt or stop
   31  ROLE CONFLICT    - A role or roster conflict; nothing changed or sent (roles, instances, send).
                          Plain instances add/remove/alias too. remove --kill may have stopped the session
   32  ROLE NOT_SENT    - The role condition does not hold or its start was refused; nothing typed (send, ask)
