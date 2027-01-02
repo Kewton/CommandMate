@@ -82,6 +82,7 @@ import { BranchListItem } from '@/components/sidebar/BranchListItem';
 import { BRANCH_ROW_ACTIONS_ATTR } from '@/components/sidebar/BranchRowActions';
 import { GroupIcon } from '@/components/ui/GroupIcon';
 import { StatusDot } from '@/components/ui/StatusDot';
+import { formatConfirmedTime } from '@/lib/utils/held-status-time';
 import { useWorktreeList } from '@/hooks/useWorktreeList';
 import { toBranchItem } from '@/types/sidebar';
 import type { SortDirection, SortKey } from '@/lib/sidebar-utils';
@@ -698,6 +699,16 @@ export const RepositoryTabBar = memo(function RepositoryTabBar() {
   );
 });
 
+/**
+ * The time a repository's one dot shows while tmux does not answer (Issue #5036):
+ * the oldest of its branches', or null when none is held. A branch's own time
+ * already leaves its idle agents out (`toBranchItem`).
+ */
+function groupHeldTime(branches: BranchGroup['branches']): string | null {
+  const times = branches.flatMap((branch) => (branch.heldSince === undefined ? [] : [branch.heldSince]));
+  return times.length === 0 ? null : formatConfirmedTime(Math.min(...times));
+}
+
 // ============================================================================
 // RepositoryTab
 // ============================================================================
@@ -730,7 +741,13 @@ const RepositoryTab = memo(function RepositoryTab({
   // The status vocabulary is `SIDEBAR_STATUS_CONFIG`'s, so the tab and the
   // sidebar say the same word for the same state (Issue #1304 keeps these as
   // dictionary keys because the config is module scope, where t() cannot run).
-  const statusLabel = t(unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : SIDEBAR_STATUS_CONFIG[status].labelKey);
+  const statusWord = t(unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : SIDEBAR_STATUS_CONFIG[status].labelKey);
+  // Issue #5036: said, not written — the strip's width stays as it was.
+  const heldTime = groupHeldTime(group.branches);
+  const statusLabel =
+    heldTime === null
+      ? statusWord
+      : `${statusWord} (${t('heldStatus.short', { time: heldTime })}) · ${t('heldStatus.long')}`;
 
   return (
     <button
@@ -954,6 +971,11 @@ function OverflowMenu({
         {groups.map((group) => {
           const status = aggregateGroupStatus(group.branches);
           const unclassified = resolveUnclassifiedDot(status, isGroupUnclassified(group.branches));
+          const statusWord = t(
+            unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : SIDEBAR_STATUS_CONFIG[status].labelKey
+          );
+          // Issue #5036
+          const heldTime = groupHeldTime(group.branches);
           return (
             <button
               key={group.repositoryName}
@@ -977,9 +999,21 @@ function OverflowMenu({
               <StatusDot
                 status={status}
                 size="sm"
-                label={t(unclassified ? UNCLASSIFIED_STATUS_LABEL_KEY : SIDEBAR_STATUS_CONFIG[status].labelKey)}
+                label={
+                  heldTime === null
+                    ? statusWord
+                    : `${statusWord} (${t('heldStatus.short', { time: heldTime })}) · ${t('heldStatus.long')}`
+                }
                 className={unclassified ? UNCLASSIFIED_STATUS_DOT_CLASS : undefined}
               />
+              {heldTime !== null && (
+                <span
+                  aria-hidden="true"
+                  className="flex-shrink-0 whitespace-nowrap text-[10px] tabular-nums text-sidebar-muted"
+                >
+                  {heldTime}
+                </span>
+              )}
               <span className="tabular-nums text-xs text-sidebar-muted">
                 {group.branches.length}
               </span>

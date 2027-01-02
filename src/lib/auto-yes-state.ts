@@ -14,6 +14,7 @@ import { DEFAULT_AUTO_YES_DURATION, executeRegexWithTimeout, isAllowedDuration, 
 import { isValidWorktreeId } from './security/path-validator';
 import { isCliToolType, type CLIToolType } from './cli-tools/types';
 import { createLogger } from '@/lib/logger';
+import { autoYesNotAnsweringReason } from '@/lib/polling/auto-yes-dialog-gate';
 import type { AutoYesInstanceSummary } from '@/types/auto-yes';
 import { DEFAULT_AUTO_YES_ANSWER_MODE, type AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import { getOrInitGlobal } from './global-state';
@@ -785,6 +786,9 @@ export function deleteAutoYesStateByWorktree(worktreeId: string): number {
  * lookup here, because the contract lives in SQLite and this module stays free
  * of a database dependency; the list route passes the poller's own policy read.
  *
+ * Issue #3823: an armed instance that answers nothing whatever its contract says
+ * (its tool is not supported, or the operator stopped it) carries `notAnswering`.
+ *
  * @param isBlocked - Whether the contract blocks Auto-Yes for one instance
  * @returns worktreeId -> instanceId -> summary; worktrees with nothing armed are absent
  */
@@ -803,6 +807,8 @@ export function getEnabledAutoYesByWorktree(
     const entries = byWorktree.get(worktreeId) ?? {};
     const summary: AutoYesInstanceSummary = { enabled: true, expiresAt: state.expiresAt };
     if (isBlocked?.(worktreeId, cliToolId, instanceId)) summary.blockedByContract = true;
+    const notAnswering = autoYesNotAnsweringReason(cliToolId);
+    if (notAnswering !== undefined) summary.notAnswering = notAnswering;
     entries[instanceId] = summary;
     byWorktree.set(worktreeId, entries);
   }

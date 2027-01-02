@@ -68,12 +68,24 @@ const ENTRY_TABLE: readonly EntryRow[] = [
   },
 ];
 
+/**
+ * Not entries of our three routes: POSTs to another server whose URL ends in the same name, which the
+ * scanner reads the same. Named here, not left out of the scan, so a new one is a decision, and one
+ * that is gone is red too.
+ */
+const OTHER_SERVER_SITES: readonly EntryRow[] = [
+  {
+    file: 'src/lib/hooks/sources/opencode-v2/client.ts', fn: 'interruptOpencodeV2Session', callee: 'requestOpencodeV2', route: 'interrupt', carriesKey: false,
+    why: 'OpenCode V2\'s own server, `/api/session/{id}/interrupt` (#4704): it takes no operation key',
+  },
+];
+
 function keyOf(site: Pick<RoutePostSite, 'file' | 'fn' | 'callee' | 'route'>): string {
   return `${site.file}#${site.fn} ${site.callee}(…/${site.route})`;
 }
 
 function compare(found: readonly RoutePostSite[]): { unlisted: string[]; missing: string[] } {
-  const allowed = new Set(ENTRY_TABLE.map(keyOf));
+  const allowed = new Set([...ENTRY_TABLE, ...OTHER_SERVER_SITES].map(keyOf));
   const seen = new Set(found.map(keyOf));
   return {
     unlisted: [...seen].filter((key) => !allowed.has(key)),

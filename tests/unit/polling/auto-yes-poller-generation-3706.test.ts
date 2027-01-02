@@ -51,6 +51,9 @@ const captureSessionOutputFresh = vi.fn(async () => {
   if (freshGate) await freshGate.promise;
   return pane;
 });
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/session/cli-session', () => ({
   captureSessionOutput: () => captureSessionOutput(),
   captureSessionOutputFresh: () => captureSessionOutputFresh(),
@@ -168,6 +171,7 @@ import { createMessage, getMessageById } from '@/lib/db/chat-db';
 import { getLastPolicySuppression, clearPolicySuppressions } from '@/lib/polling/auto-yes-suppression-state';
 import { decidePromptPush } from '@/lib/push/prompt-push-gate';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WT = 'wt-3706';
 const KEY = `${WT}:claude`;
@@ -219,17 +223,16 @@ async function firstTick(): Promise<void> {
 }
 
 const originalEnv = process.env[AUTO_YES_ENTER_FALLBACK_ENV_VAR];
-const originalGateEnv = process.env.CM_AUTOYES_DIALOG_GATE;
 
 /**
  * Issue #3822: claude's dialog gate refuses a `(y/n)` its rules do not vouch
  * for, so the typed-answer path these tests stop part-way (`y`, a wait, Enter)
- * is reached on claude only under the kill switch's `legacy`. What is pinned
+ * is reached on claude only with the gate taken off (`ungated-dialog-gate`, #3823). What is pinned
  * is the stop, not the gate (`auto-yes-generic-yes-no-3822.test.ts`).
  */
 function showTypedPrompt(): void {
   pane = PROMPT_TYPED;
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
 }
 
 beforeEach(() => {
@@ -262,8 +265,7 @@ afterEach(() => {
   vi.useRealTimers();
   if (originalEnv === undefined) delete process.env[AUTO_YES_ENTER_FALLBACK_ENV_VAR];
   else process.env[AUTO_YES_ENTER_FALLBACK_ENV_VAR] = originalEnv;
-  if (originalGateEnv === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = originalGateEnv;
+  putBackDialogGate();
 });
 
 // ---------------------------------------------------------------------------
@@ -753,10 +755,10 @@ describe('[#3706] re-review P2-1: the response poller restart re-reads the sessi
   });
 });
 
-/** gemini answers a numbered list by typing the digit, then Enter after a wait. */
-const GEMINI_LIST_A = 'Select an option:\n\u276F 1. Yes\n  2. No';
-const GEMINI_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n\u276F 2. No';
-const GEMINI_LIST_B = 'Select an option:\n\u276F 1. Apply the patch\n  2. Skip it';
+/** Command Code answers a list its rules do not know by typing the digit, then Enter after a wait. */
+const BARE_LIST_A = 'Select an option:\n\u276F 1. Yes\n  2. No';
+const BARE_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n\u276F 2. No';
+const BARE_LIST_B = 'Select an option:\n\u276F 1. Apply the patch\n  2. Skip it';
 
 function enableTool(tool: CLIToolType, worktreeId = WT): void {
   setAutoYesEnabled(worktreeId, tool, true, ONE_HOUR);
@@ -782,12 +784,12 @@ async function stopTheAnswerThenShow(tool: CLIToolType, first: string, typed: st
 
 describe('[#3706] re-review P2-2: the stopped answer is held for that screen only', () => {
   it('a different list under the same question is answered', async () => {
-    await stopTheAnswerThenShow('gemini', GEMINI_LIST_A, '1', GEMINI_LIST_B);
+    await stopTheAnswerThenShow('command-code', BARE_LIST_A, '1', BARE_LIST_B);
     expect(keysSent.slice(0, 3)).toEqual(['1', '1', '<Enter>']);
   });
 
   it('negative: the same list with only its cursor moved is still held', async () => {
-    await stopTheAnswerThenShow('gemini', GEMINI_LIST_A, '1', GEMINI_LIST_A_CURSOR_MOVED);
+    await stopTheAnswerThenShow('command-code', BARE_LIST_A, '1', BARE_LIST_A_CURSOR_MOVED);
     expect(keysSent).toEqual(['1']);
   });
 });

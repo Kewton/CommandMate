@@ -27,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { stopDemoServer } from './demo-server-stop';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const ENV_UP = path.join(REPO_ROOT, '.claude/skills/demo-video/scripts/env-up.sh');
@@ -62,6 +63,17 @@ async function portBindable(port: number): Promise<boolean> {
     const probe = net.createServer();
     probe.once('error', () => resolve(false));
     probe.listen(port, '127.0.0.1', () => probe.close(() => resolve(true)));
+  });
+}
+
+async function portListening(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' });
+    socket.on('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.on('error', () => resolve(false));
   });
 }
 
@@ -192,27 +204,43 @@ beforeAll(async () => {
   fs.writeFileSync(STUB_SILENT, `${announce}\nsetInterval(() => {}, 1 << 30);\n`);
 });
 
-afterEach(async () => {
-  for (const child of started.splice(0)) {
+/** SIGKILL what this test started: the direct children, the booted server, the stub. */
+function killStarted(children: ChildProcess[], state: Record<string, string>): void {
+  for (const child of children) {
     if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
   // A boot that succeeded left its server running in its own process group,
   // which env-up started for this test.
-  if (fs.existsSync(STATE_FILE)) {
-    const state = readState();
-    const pid = Number(state.CM_DEMO_PID);
-    if (pid > 1 && alive(pid)) {
-      if (state.CM_DEMO_PGID === state.CM_DEMO_PID) process.kill(-pid, 'SIGKILL');
-      else process.kill(pid, 'SIGKILL');
-    }
-    fs.rmSync(STATE_FILE, { force: true });
+  const pid = Number(state.CM_DEMO_PID);
+  if (pid > 1 && alive(pid)) {
+    if (state.CM_DEMO_PGID === state.CM_DEMO_PID) process.kill(-pid, 'SIGKILL');
+    else process.kill(pid, 'SIGKILL');
   }
-  const pid = stubPid();
-  if (pid > 1 && alive(pid)) process.kill(pid, 'SIGKILL');
-  fs.rmSync(STARTED_FILE, { force: true });
-  // Each env-up seeds afresh and refuses nothing over an existing seed, but
-  // the git worktrees are cheaper to drop than to reason about.
-  fs.rmSync(path.join(DEMO_HOME, 'seed'), { recursive: true, force: true });
+  const stub = stubPid();
+  if (stub > 1 && alive(stub)) process.kill(stub, 'SIGKILL');
+}
+
+afterEach(async () => {
+  try {
+    const state = fs.existsSync(STATE_FILE) ? readState() : {};
+    const children = started.splice(0);
+    // One call for all of them: the port is free only once every holder is gone.
+    await stopDemoServer(
+      { pid: Number(state.CM_DEMO_PID) || stubPid(), port: TEST_PORT },
+      {
+        kill: () => killStarted(children, state),
+        alive: () => true,
+        listening: portListening,
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      },
+    );
+  } finally {
+    fs.rmSync(STATE_FILE, { force: true });
+    fs.rmSync(STARTED_FILE, { force: true });
+    // Each env-up seeds afresh and refuses nothing over an existing seed, but
+    // the git worktrees are cheaper to drop than to reason about.
+    fs.rmSync(path.join(DEMO_HOME, 'seed'), { recursive: true, force: true });
+  }
 });
 
 afterAll(() => {

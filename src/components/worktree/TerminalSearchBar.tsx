@@ -93,7 +93,7 @@ export function TerminalSearchBar({
         onChange={handleChange}
         onKeyDown={handleKeyDown}
         placeholder="検索..."
-        className="bg-transparent text-gray-200 text-sm outline-none w-32 sm:w-40 placeholder-gray-500"
+        className="bg-transparent text-gray-200 text-sm outline-none min-w-0 w-32 sm:w-40 placeholder-gray-500"
         aria-label="検索キーワード"
         autoComplete="off"
         autoCorrect="off"
@@ -106,7 +106,7 @@ export function TerminalSearchBar({
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="text-gray-400 text-xs min-w-[3rem] text-right"
+        className="text-gray-400 text-xs min-w-[3rem] text-right flex-shrink-0"
       >
         {countDisplay}
       </span>
@@ -116,7 +116,7 @@ export function TerminalSearchBar({
         onClick={onPrev}
         disabled={matchCount === 0}
         aria-label="前の結果"
-        className="text-gray-300 hover:text-white disabled:text-gray-600 min-w-[36px] min-h-[36px] flex items-center justify-center text-base"
+        className="text-gray-300 hover:text-white disabled:text-gray-600 min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base"
       >
         ▲
       </button>
@@ -126,7 +126,7 @@ export function TerminalSearchBar({
         onClick={onNext}
         disabled={matchCount === 0}
         aria-label="次の結果"
-        className="text-gray-300 hover:text-white disabled:text-gray-600 min-w-[36px] min-h-[36px] flex items-center justify-center text-base"
+        className="text-gray-300 hover:text-white disabled:text-gray-600 min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base"
       >
         ▼
       </button>
@@ -135,7 +135,7 @@ export function TerminalSearchBar({
       <button
         onClick={onClose}
         aria-label="検索を閉じる"
-        className="text-gray-400 hover:text-white min-w-[36px] min-h-[36px] flex items-center justify-center text-base ml-1"
+        className="text-gray-400 hover:text-white min-w-[36px] min-h-[36px] flex-shrink-0 flex items-center justify-center text-base ml-1"
       >
         ✕
       </button>

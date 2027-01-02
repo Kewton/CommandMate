@@ -42,7 +42,14 @@ npm install -g @opencode/cli               # OpenCode V2 (opencode2)
 - セッションを止めると、TUI と専用サーバーの両方が止まり、ポートも閉じます。そのインスタンスのパスワードと
   `ports.json` の行も消すので、`~/.commandmate/opencode-v2/` が空になっていても異常とは限りません。原因を探すときは、
   まずサーバーログの同じ時刻に `api/kill-session` / `stopped-opencode-v2-session` が無いかを見てください（正常な後始末です）。
-  テストがこのディレクトリを消すことはありません（`tests/setup.ts` が `CM_OPENCODE_V2_DIR` を一時ディレクトリに向けています）。
+  単体テストと画面のテストは、このディレクトリを消しません（`CM_OPENCODE_V2_DIR` を、単体テストは `tests/setup.ts` が一時
+  ディレクトリに、画面のテストは `playwright.config.ts` が `tests/e2e/fixtures/e2e-state-env.ts` の一覧に従って
+  `~/.commandmate-e2e/` の下に向けています）。
+- CommandMate を起動した時は、自分が作ったパスワードのファイルのうち、セッションが無くなった物だけを片付けます。同じ機械の
+  別の CommandMate の物・データベースを作り直す前の物・古い版が作った物・確かめられなかった物は残します。残った物は、同じ
+  インスタンスを次に起動した時に上書きされ、そのセッションを止めた時に消えます。セッションが無いまま停止しても消えません。
+  同じ機械の別の CommandMate が、同じ名前のフォルダ（作業木の ID が同じ物）の同じインスタンスを使っている間は、起動しないで
+  ください（使用中のファイルを上書きします）（Issue #5062）。
 
 ---
 

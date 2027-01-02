@@ -244,11 +244,11 @@ describe('[#3822] the dialog gate judges a yes/no prompt on an enforce tool', ()
     },
   );
 
-  it('negative: the kill switch puts a tool back to legacy for yes/no too', () => {
+  it('`legacy` written for the tool does not put the answer back: the (y/n) is refused (#3823)', () => {
     const verdict = evaluateAutoYesDialogGate('claude', 'yes_no', GENERIC_YES_NO, {
       [AUTO_YES_DIALOG_GATE_ENV_VAR]: 'claude=legacy',
     } as unknown as NodeJS.ProcessEnv);
-    expect(verdict).toMatchObject({ allowed: true, gated: false, mode: 'legacy' });
+    expect(verdict).toMatchObject({ allowed: false, dialog: null, mode: 'enforce', gated: true });
   });
 
   it('negative: the presence gate (History, /prompt-response) still reads a (y/n) as present', () => {
@@ -348,8 +348,14 @@ describe('[#3822] the poller leaves a generic yes/no to a human', () => {
   });
 
   it('negative: a legacy tool answers the same (y/n) as before (#3823)', async () => {
-    expect(await tick('gemini', GENERIC_YES_NO)).toBe('responded');
+    expect(await tick('command-code', GENERIC_YES_NO)).toBe('responded');
     expect(sendPromptAnswer).toHaveBeenCalledWith(expect.objectContaining({ answer: 'y' }));
+  });
+
+  it('[#3823] gemini, which Auto-Yes does not support, does not', async () => {
+    expect(await tick('gemini', GENERIC_YES_NO)).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WT, 'gemini')?.reason).toBe('tool-not-supported');
   });
 });
 

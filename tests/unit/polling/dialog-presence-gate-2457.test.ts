@@ -25,7 +25,9 @@ import path from 'node:path';
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { stripAnsi, stripBoxDrawing, buildDetectPromptOptions } from '@/lib/detection/cli-patterns';
 import { detectPrompt } from '@/lib/detection/prompt-detector';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
 import {
+  assessPromptAnswerability,
   AUTO_YES_DIALOG_GATE_DEFAULT_MODE,
   AUTO_YES_DIALOG_GATE_ENV_VAR,
   evaluateAutoYesDialogGate,
@@ -109,6 +111,20 @@ describe('[#2457] the presence gate judges exactly the tools the table says', ()
     expect(verdict).toMatchObject({ present: true, dialog: null, mode: 'legacy', gated: false });
   });
 
+  // Issue #3823: Auto-Yes answers neither, and a person still can: the
+  // confirmation is a dialog to History and to `respond` as it was.
+  it.each(['gemini', 'vibe-local'] as const)('%s: a confirmation Auto-Yes does not answer is still one', tool => {
+    const prompts = ['Allow this command?\n\u276F 1. Yes\n  2. No', 'Do you want to proceed? (y/n)'];
+    expect(isAutoYesUnsupported(tool)).toBe(true);
+    for (const screen of prompts) {
+      expect(assessPromptAnswerability(tool, screen)).toMatchObject({
+        promptCheck: { isPrompt: true },
+        presence: { present: true },
+        refusal: null,
+      });
+    }
+  });
+
   it('cross-checks the table against which modules actually declare rules', () => {
     // The #1928 docstring's belt and braces, as an assertion: an `enforce` row
     // for a tool with no `detectDialog` would silence that tool's prompts
@@ -181,12 +197,12 @@ describe('[#2457] CM_AUTOYES_DIALOG_GATE stays an Auto-Yes override', () => {
   const AGENT_WROTE_A_LIST = ['Pick one?', '  1. a', '  2. b'].join('\n');
 
   it('does not turn the presence gate off', () => {
-    // An operator sets this because their unattended pipeline stopped answering
-    // prompts. They are saying nothing about what belongs in History, and the
-    // chat surface's contents must not depend on an Auto-Yes setting.
-    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=legacy';
+    // An operator sets this to have Auto-Yes answer nothing (#3823). They are
+    // saying nothing about what belongs in History, and the chat surface's
+    // contents must not depend on an Auto-Yes setting.
+    process.env[AUTO_YES_DIALOG_GATE_ENV_VAR] = '*=stop';
 
-    expect(evaluateAutoYesDialogGate('claude', 'multiple_choice', AGENT_WROTE_A_LIST).gated).toBe(false);
+    expect(evaluateAutoYesDialogGate('claude', 'multiple_choice', AGENT_WROTE_A_LIST).mode).toBe('stop');
     expect(evaluateDialogPresence('claude', 'multiple_choice', AGENT_WROTE_A_LIST)).toMatchObject({
       present: false,
       gated: true,

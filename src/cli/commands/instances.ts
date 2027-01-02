@@ -12,7 +12,7 @@
 
 import { noteAntigravityNotice } from '../utils/antigravity-notice';
 import { Command } from 'commander';
-import { ExitCode, getErrorMessage, RoleExitCode } from '../types';
+import { ExitCode, getErrorMessage, InterruptExitCode, RoleExitCode } from '../types';
 import type { InstancesOptions } from '../types';
 import type { AgentInstance } from '../types/api-responses';
 import { ApiClient, ApiError, isValidWorktreeId, isValidInstanceId, rethrowIfDeadlineExceeded } from '../utils/api-client';
@@ -94,6 +94,14 @@ type InstanceRow = {
    * so a row with no such contract prints exactly the JSON it did.
    */
   autoYesBlockedByContract?: true;
+  /**
+   * Issue #3823: Auto-Yes is armed but answers nothing on this instance,
+   * whatever the contract says — `tool-not-supported`, for which `AUTO_YES`
+   * reads `unsupported`, `stopped-by-operator`, for which it reads `stopped`,
+   * or a later server's reason, for which it reads
+   * `not-answering`. Present only then, for the reason above.
+   */
+  autoYesNotAnswering?: string;
   /**
    * Issue #3730: Auto-Yes is off because the last server restart released this
    * instance's grant — `AUTO_YES` reads `no(restart)`, one token, so the table
@@ -186,6 +194,21 @@ function roleColumns(role: InstanceRoleView | undefined): string[] {
 }
 
 /**
+ * The AUTO_YES word for each reason (Issue #3823). Shared with `ls`.
+ * `not-answering` for one this build does not know.
+ */
+export function notAnsweringCell(reason: string): string {
+  if (reason === 'tool-not-supported') return 'unsupported';
+  return reason === 'stopped-by-operator' ? 'stopped' : 'not-answering';
+}
+
+/** AUTO_YES on an armed row. Any reason the server gave comes before the contract (Issue #3823). */
+function armedCell(row: InstanceRow): string {
+  if (row.autoYesNotAnswering !== undefined) return notAnsweringCell(row.autoYesNotAnswering);
+  return row.autoYesBlockedByContract ? 'blocked' : 'yes';
+}
+
+/**
  * Format instance rows as a table for terminal display.
  * [DR1-08 consistency] Mirrors ls.ts's formatTable().
  *
@@ -210,7 +233,7 @@ function formatInstancesTable(rows: InstanceRow[]): string {
     r.cliTool,
     r.running ? 'yes' : 'no',
     r.autoYes
-      ? (r.autoYesBlockedByContract ? 'blocked' : 'yes')
+      ? armedCell(r)
       : (r.autoYesStopReason === 'server-restart' ? 'no(restart)' : 'no'),
     // Blank, not a placeholder: an unknown model is the ordinary state (the
     // session is stopped, the tool publishes none, the server restarted), and a
@@ -480,7 +503,13 @@ async function fetchOpencodeSessions(
  * session's own reading, which is what this command printed before.
  */
 /** One instance's Auto-Yes as the state store reports it (Issue #3300 / #3723). */
-type ArmedAutoYes = { enabled: boolean; blockedByContract: boolean; releasedByRestart: boolean; answerMode?: string };
+type ArmedAutoYes = {
+  enabled: boolean;
+  blockedByContract: boolean;
+  notAnswering?: string;
+  releasedByRestart: boolean;
+  answerMode?: string;
+};
 
 async function fetchArmedAutoYes(
   client: ApiClient,
@@ -499,6 +528,8 @@ async function fetchArmedAutoYes(
         return [instanceId, {
           enabled,
           blockedByContract: enabled && state?.blockedByContract === true,
+          // Issue #3823: an older server sends none — the row then says nothing of it.
+          ...(enabled && typeof state?.notAnswering === 'string' ? { notAnswering: state.notAnswering } : {}),
           // Issue #3730: a server older than the field sends none — plain `no`.
           releasedByRestart: !enabled && state?.stopReason === 'server-restart',
           // Issue #3863: an older server sends none — the row then carries none.
@@ -612,6 +643,8 @@ async function listInstances(
         ...(entry?.answerMode !== undefined ? { autoYesAnswerMode: entry.answerMode } : {}),
         // Issue #3723: only the state store says this, so only this path sets it.
         ...(entry?.blockedByContract ? { autoYesBlockedByContract: true as const } : {}),
+        // Issue #3823: likewise.
+        ...(entry?.notAnswering !== undefined ? { autoYesNotAnswering: entry.notAnswering } : {}),
         // Issue #3730: likewise only the state store knows the restart took it.
         ...(entry?.releasedByRestart ? { autoYesStopReason: 'server-restart' as const } : {}),
       };
@@ -873,6 +906,17 @@ function recordSessionKill(worktreeId: string, instanceId: string, response: unk
 }
 
 /**
+ * Issue #4765: the kill-session route answers 404 both for an unknown worktree and
+ * for an instance that is not running, and sends no code, so its message tells them
+ * apart (as `interrupt` does). A reworded message falls back to the generic 404.
+ */
+function isNotRunningError(error: unknown): boolean {
+  return error instanceof ApiError
+    && error.statusCode === 404
+    && error.payload?.error?.startsWith('No active sessions found') === true;
+}
+
+/**
  * Remove action: drop an instance from the roster. Kills the session first
  * (when --kill) so the server can still resolve its CLI tool from the roster.
  */
@@ -905,7 +949,9 @@ async function removeInstance(
       recordSessionKill(worktreeId, instanceId, killResponse);
       console.error(`Session killed: ${instanceId}`);
     } catch (killError) {
-      console.error(`Warning: could not kill session for ${instanceId}: ${getErrorMessage(killError)}`);
+      console.error(isNotRunningError(killError)
+        ? `Instance '${instanceId}' is not running, so there was no session to stop.`
+        : `Warning: could not kill session for ${instanceId}: ${getErrorMessage(killError)}`);
     }
   }
 
@@ -965,7 +1011,15 @@ async function killInstance(
     process.exit(ExitCode.CONFIG_ERROR);
   }
 
-  const killResponse = await client.post<unknown>(`/api/worktrees/${worktreeId}/kill-session?instance=${encodeURIComponent(instanceId)}`);
+  let killResponse: unknown;
+  try {
+    killResponse = await client.post<unknown>(`/api/worktrees/${worktreeId}/kill-session?instance=${encodeURIComponent(instanceId)}`);
+  } catch (error) {
+    if (!isNotRunningError(error)) throw error;
+    console.error(`Error: instance '${instanceId}' is not running in worktree '${worktreeId}'. Nothing was stopped.`);
+    process.exit(InterruptExitCode.NO_ACTIVE_SESSIONS);
+    return;
+  }
   recordSessionKill(worktreeId, instanceId, killResponse);
   console.error(`Session killed: ${instanceId}`);
   // Issue #4313: the server turns this instance's Auto-Yes off on kill (by design); say so, and how to resume.
@@ -1026,6 +1080,8 @@ if the roster changed meanwhile. Without them the instance follows the defaults.
 add, remove and alias without those flags build their change again on a fresh read when
 the roster moved. If it kept changing through every attempt: exit 31 (roster_changed) and
 nothing was saved to it. What came before the save stands (remove --kill stopped the session).
+
+kill of an instance that is not running stops nothing and exits 30 (NO_ACTIVE_SESSIONS).
 
 --json, list: every row carries role when the server has roles:
   role: { stored, effectiveNext: { kind, source, role?, injectionFingerprint }, launched,

@@ -166,7 +166,7 @@ commandmate ls --json \
 | `sessionStatusByCli.<tool>.statusEvidence` | `'positive'` (something confirmed it) / `'none'` (no positive proof, including when the screen could not be read) |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | The scraper's reason code. Whether the pane is working (`isProcessing`) also folds in the agent's own hooks (`Stop` and the rest) by the rules `capture --json` applies, so right after a `Stop` it can read `isProcessing: false` while the working row is still on screen and this reason still says `thinking_indicator` (Issue #3377) |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | The last **positively confirmed** status and when. Held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
-| `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. The `ls` table has no mark for it (Issue #5027) |
+| `sessionStatusByCli.<tool>.heldSince` | When the status was confirmed (epoch ms), for one carried over while tmux does not answer. Normally absent. Each instance has its own in `sessionStatusByInstance.<instanceId>.heldSince`. The table shows the oldest one among the sessions that are not `idle`, in the [HELD_SINCE column](#held_since-column-issue-5036) (Issue #5027) |
 
 ### AUTO_YES Column (Issue #2575)
 
@@ -182,6 +182,9 @@ configured and no subscription, is what the column exists for.
 | `off` | At least one of those instances is **not armed**, so a prompt on this row waits for a human |
 | `off(restart)` | An `off` instance whose grant **a server restart released** (Issue #3730). A restart never turns a grant back on. It reads this way until the original grant's deadline, or until `--enable` / `--disable`. The reason is `autoYesStopReasonByInstance.<instanceId>: "server-restart"` in `--json` (a field of its own, beside the armed-only `autoYesByInstance`) |
 | `blocked` | Armed, but the contract running on that instance sets `autoYes.mode: off`, so it **answers nothing** (Issue #3723). Like `off`, a prompt waits for a human. The reason is `autoYesByInstance.<instanceId>.blockedByContract: true` in `--json` |
+| `unsupported` | Armed, but Auto-Yes **does not support** that instance's tool (gemini, vibe-local) and answers none of its confirmations (Issue #3823). No contract or setting changes it. Its time left is not counted, as with `blocked`. The reason is `autoYesByInstance.<instanceId>.notAnswering: "tool-not-supported"` in `--json` |
+| `stopped` | Armed, but the server's settings (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`) **stop** that instance's tool, so nothing is answered (Issue #3823). Its time left is not counted, as with `blocked`. Undone by changing the variable and restarting the server ([Stopping Automatic Answers](#stopping-automatic-answers-cm_autoyes_dialog_gate-issue-3823)). The reason is `autoYesByInstance.<instanceId>.notAnswering: "stopped-by-operator"` in `--json` |
+| `not-answering` | Armed, but the server says Auto-Yes answers nothing there, for a reason **this CLI does not know** (Issue #3823). Its time left is not counted. The reason is `autoYesByInstance.<instanceId>.notAnswering` in `--json` |
 | `on` | Armed with no expiry the server named (`expiresAt: null`; the current server does not produce this shape) |
 | `-` | **Not known**: the server predates #2512 (no `autoYesByInstance`), or this row is not `idle` and no instance explains its STATUS |
 | `03:12 (codex-2)` | The cell is about an instance other than the default agent's primary. The id in parentheses is an `--instance` value verbatim |
@@ -214,6 +217,37 @@ commandmate ls | awk -F'  +' '$3 == "waiting" && $6 ~ /^off/'
 
 > `$6`, not `$NF`: the parenthesis in `off (codex-2)` is joined by **a single space**, so `$NF`
 > would pick up `(codex-2)` and silently skip exactly the multi-agent rows.
+
+### HELD_SINCE Column (Issue #5036)
+
+While tmux does not answer for a moment, the server keeps the last confirmed status for up to 60 seconds. HELD_SINCE is **when
+that status was confirmed** (`HH:MM:SS` in the time zone of the machine that runs `ls`, with no date). A row with a time has a
+session whose status was not just read. With several sessions, it is not necessarily the one STATUS comes from.
+
+```
+ID           NAME     STATUS   REASON              DEFAULT  AUTO_YES  HELD_SINCE
+-----------  -------  -------  ------------------  -------  --------  ----------
+commandmate  develop  running  thinking_indicator  claude   1:05:33   10:21:33
+localllm     main     idle     -                   claude   off       -
+```
+
+- The column is printed after AUTO_YES, and **only while at least one row of the table has a time**. The usual table keeps its
+  six columns. A row with no time reads `-`.
+- With several sessions in one worktree it is the **oldest time** among those that are not `idle`. To see whose time it is,
+  read `sessionStatusByInstance.<instanceId>.heldSince` (epoch ms) in `--json`. `commandmate peers` shows it too, for
+  a session that is in the roster and in the same repository as the session that runs the command.
+- A session has a time for up to 60 seconds after its last confirmation. If tmux still does not answer after that, the time goes,
+  and the status of that session is what the server can still tell: `idle` when tmux does not list its sessions, `ready` when it
+  cannot be asked whether the agent is there (the reason is `default (no evidence)`, or `-` with two or more instances of the same
+  tool), and `running` or `ready` when only the screen cannot be read.
+- **No time does not mean that the status was just read**, be it `-` or no column. It can also mean that 60 seconds have passed
+  since the last confirmation, that nothing has been confirmed yet (right after the server starts, for example), or that the
+  server is older than v0.66.0 and sends no time. The CLI cannot tell which.
+- Sending and stopping do not go by this time. They ask tmux on the spot.
+
+> **The number of columns changes with the moment, so a script should use `--json` or `--quiet`.** With this column there,
+> columns 1 to 6 keep their order and where they begin, but reading the last column (`$NF`) reads another one for as long as a
+> time is shown.
 
 ---
 
@@ -517,7 +551,8 @@ commandmate wait <worktree-id> --require-work        # Run only work-evidence af
 These raise the success condition of `wait` from "the agent stopped" to "**verification passed**".
 
 - `--verify`: run every gate (work-evidence plus the gates declared in `.commandmate/verify.yaml`)
-- `--require-work`: run only the work-evidence gate — a cheap pre-check before spending a full gate run
+- `--require-work`: run only the work-evidence gate — a cheap pre-check before spending a full gate run.
+  It is a run of only a part of what the contract asks for, so it does not move the task, pass or fail (unless work-evidence is all the contract asks for; see [`--gates` and the task status](#interaction-with-wait---verify))
 - Passing both is not an error. work-evidence is always part of the full set, so `--verify` subsumes it
 - Verification runs **only when completion was detected**. A prompt (10) or a timeout (124) is returned as-is, unverified
 - With multiple worktrees, completion detection is concurrent but verification is **serialized**, because the server caps concurrent runs
@@ -638,12 +673,16 @@ finished, `wait` does not report completion then: it **holds that `stop` for up 
 - A permission prompt in between does not end the hold (Issue #4879). The hold ends when the agent resumes and
   opens a new turn (the `stop` of that turn completes the wait), when the next `stop` arrives, when the session or
   the agent's process ends, or at the 30-minute limit below
-- In these two cases `wait` can still report completion while the background work is running:
+- In these three cases `wait` can still report completion while the background work is running:
   - A `wait` started after the permission prompt came up, one started again after an exit 10 or 124 included. It may not
-    know of the background work. When a `wait` started again could not know, both exit 10 and exit 124 print one line on
-    stderr, `Note: ... background work was still running ...` (not once 30 minutes have passed since the `stop`; the JSON
+    know of the background work. When the earlier `wait` had read that `stop` and one started again could not know, both
+    exit 10 and exit 124 print one line on stderr, `Note: ... background work was still running ...` (not once 30 minutes have passed since the `stop`; the JSON
     on stdout does not change). To avoid this, wait with `--on-prompt human` from the start and answer the prompt from
     another terminal or screen. A `--timeout` that is too short still leads to the same thing
+  - A `wait` started before the permission prompt, when the prompt came up right after the `stop` (within one polling
+    interval, about 5 seconds; longer while the state cannot be read). `wait` may never read that `stop` and so not know
+    of the background work. This can happen even with `--on-prompt human` from the start. The `Note:` above is not
+    printed in this case, whether `wait` completes or exits 10 or 124. If completion is reported right after a permission prompt, check the terminal for work still running
   - After you answer a question from the agent (`AskUserQuestion`). The answer opens a new turn, which ends the hold
 - The 30 minutes are counted from the `stop` (from this `wait`'s first sight of it only when clock skew makes the `stop` look like it is in the future).
   If the agent has not resumed by then, `wait` prints `Note: ... completing on that stop` and completes on that `stop`
@@ -1013,6 +1052,25 @@ it adds `serverMismatch: true` and a stderr warning. With no other session in th
 is not running reads `idle` even while another session of the same worktree is up. Against an older server that does not send each
 session's status, it is the worktree's overall status, as before.
 
+When tmux does not answer for a moment and `status` is the last confirmed one, it is followed by when it was confirmed
+(Issue #5036).
+
+```text
+commandmate-issue-102 / codex
+  alias: Codex   tool: codex   status: ready   held since: 10:21:33
+  commandmate ask commandmate-issue-102 --instance codex "<request>"
+```
+
+In `--json` only a row with a time has `heldSince` (a number, epoch ms). On the others the key is absent, not `null`. The
+time comes from the same record that decided `status`, and an `idle` row has none. It is there for up to 60 seconds after the
+last confirmation.
+
+**No time does not mean that the status was just read.** It can also mean that 60 seconds have passed since the last
+confirmation, that nothing has been confirmed yet (right after the server starts, for example), or that the server is older than
+v0.66.0 and sends no time. The CLI cannot tell which. What `status` reads after the 60 seconds is the same as in the
+[HELD_SINCE column of `ls`](#held_since-column-issue-5036), except that `peers` has no reason column. Sending and stopping do not
+go by this time.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -1339,7 +1397,8 @@ commandmate respond <worktree-id> "Yes" --instance antigravity \
   are refused before any key
 - **While the instance's Auto-Yes is on, `antigravity-permission` cannot be answered strictly** (exit 40,
   `auto_yes_active`): the poller answers the same dialog itself, and an Enter could land on the screen that follows.
-  Turn it off first with `commandmate auto-yes <worktree-id> --disable`. `antigravity-trust`, which Auto-Yes never
+  Turn it off first with `commandmate auto-yes <worktree-id> --disable`. While it is on, the same holds for a tool the
+  server's settings stop (`CM_AUTOYES_DIALOG_GATE=…=stop`). `antigravity-trust`, which Auto-Yes never
   answers, can be answered with Auto-Yes on
 - A trust screen also requires its **folder (`approvalTarget`) to equal `--expect-target`**. Without
   `--expect-target` nothing is sent and the folder on screen comes back as `observedTarget`. A trust screen whose
@@ -1467,7 +1526,7 @@ commandmate verify show <run-id>                       # Show one run (read-only
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--gates <id1,id2>` | Gate IDs to run (comma separated) | work-evidence + every declared gate |
+| `--gates <id1,id2>` | Gate IDs to run (comma separated). The task status moves only when everything the contract asks for was run; the result of a part stays in the run record | work-evidence + every declared gate |
 | `--instance <id>` | Agent instance ID to attach the run to | none (a worktree-level run) |
 | `--timeout <sec>` | Seconds before polling is abandoned, counted from before the start POST. The start POST and the run reads are included: one that does not answer is cut at the deadline, exit 124 (Issue #3983). So that a run finishing just before the deadline still reports its verdict, the last read is taken at the deadline itself (a read that starts within 2 s of the deadline may run until 2 s past it) | unlimited |
 | `--json` | Print the run and gate results to stdout as JSON | off |
@@ -1707,8 +1766,10 @@ A contract's `autoYes.mode: safe` **only answers `yes_no` prompts automatically*
 On a tool whose dialog gate is `enforce` (claude, codex, copilot, opencode, opencode-v2) it also
 **does not answer a `yes_no` the tool's own dialog detector does not vouch for** (Issue #3822: a `(y/n)` quoted in a reply,
 or a generic `(y/n)` already open when Auto-Yes was turned on; recorded as `unclassified-frame`).
-A tool whose dialog gate is `legacy` (gemini, vibe-local and command-code by default, or a tool an operator set with
-`CM_AUTOYES_DIALOG_GATE=<tool>=legacy`) answers a generic `(y/n)` as before; antigravity answers a dialog its hook asked about.
+A tool whose dialog gate is `legacy` by default (command-code, unless `CM_AUTOYES_DIALOG_GATE` sets it to
+`enforce`) answers a generic `(y/n)` as before; antigravity answers a dialog its hook asked about.
+gemini and vibe-local are **not supported** by Auto-Yes: none of their confirmations is answered, whatever the contract, the answer mode or the environment variable say (`tool-not-supported`, Issue #3823).
+A tool the server's settings stop (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`) likewise has none of its confirmations answered, whatever the contract or the answer mode say (`stopped-by-operator`, Issue #3823).
 **Claude's edit confirmation (`Do you want to make this edit …?`) is a `multiple_choice` prompt**
 (effectively Yes/No plus allow-all, three options), so under `safe` the worker stops on every edit.
 Widen an unattended contract to `allow-listed` and escalate dangerous operations with `denyPatterns`.
@@ -1820,7 +1881,17 @@ commandmate wait <id> --on-prompt human --verify   # pass 0 / fail 20 / no work 
 commandmate task show "$TASK"                      # succeeded / failed / not_started
 ```
 
-An explicit `verify --gates` wins over the contract.
+An explicit `verify --gates` wins over the contract (the built-in gates the contract's `success.*` requires
+run even when you do not name them).
+
+**Only a run of every gate the contract asks for moves the task status** (Issue #4978). A run of a part —
+`verify --gates`, `wait --require-work`, or the web pane's "re-run only the failed gates" — leaves the task
+as it was however it ends (passed, failed, no work evidence, cancelled, no verdict). Its result stays in
+the run record (`verify show` / `verify history`) and the exit code. "Every gate" is the contract's
+`verify.gates` (every declared gate when it lists none) plus the built-in gates the contract or verify.yaml
+requires. As far as moving the task goes, a run that names all of them is the same as a run that names none
+(except when verify.yaml cannot be read: then only a run that names none moves the task). Re-running only the failed gates and passing
+leaves the task `failed`, so run without `--gates` to get it to `succeeded`.
 
 Contract files are excluded from a verification gate's change set, so they can be sent while sitting
 in the worktree, even uncommitted. See
@@ -2059,14 +2130,16 @@ The remaining words of the type `AutoYesSuppressionReason` are not policy verdic
 | `reason` | Meaning | `commandmate wait` prints |
 |----------|---------|---------------------------|
 | `policy-lookup-failed` (Issue #3822) | Reading the contract (the database lookup) failed, so what the contract states is not known. It is not treated as "no contract" and nothing is answered (the poller sends no keys, and the `PermissionRequest` hook does not return `allow`, leaving it to the ordinary approval dialog). `mode` is `null`. The failure is not cached, so once the lookup works again the next poll follows the contract again (and answers if there is none). The server log line `policy-lookup-failed` carries the failure | "because the server could not read the execution contract (the database lookup failed), so Auto-Yes does not answer until it can; check the server log for policy-lookup-failed" |
-| `agent-launch-dialog` (Issue #1829) | The confirmation on screen is a dialog of the CLI's launch sequence (a trust confirmation, for instance); its answer belongs to the tool's own launch sequence, so Auto-Yes does not answer it. If it stays after the launch with the cursor off the safe row (copilot's on `2.` or `3.`, gemini's on anything but `1. Trust folder`; Issue #3790), nobody answers it, so answer it at the pane | "while the agent's launch dialog was on screen; if it stays after the launch (copilot's cursor on 2. or 3., gemini's not on 1. Trust folder), answer it at the pane" |
+| `agent-launch-dialog` (Issue #1829) | The confirmation on screen is a dialog of the CLI's launch sequence (a trust confirmation, for instance); its answer belongs to the tool's own launch sequence, so Auto-Yes does not answer it. If it stays after the launch with the cursor off the safe row (copilot's on `2.` or `3.`, gemini's on anything but `1. Trust folder`; Issue #3790), nobody answers it, so answer it at the pane. When gemini's trust confirmation appears (or is still up) after the launch window, a person answers it even with the cursor on `1. Trust folder` (the reason is then `tool-not-supported`; before Issue #3823 Auto-Yes sent `1`) | "while the agent's launch dialog was on screen; if it stays after the launch (copilot's cursor on 2. or 3., gemini's not on 1. Trust folder), answer it at the pane" |
 | `unclassified-frame` (Issue #1924) | The generic estimator read a numbered list, but the tool's own dialog detector did not accept it as a confirmation, so nothing is sent. This is the position that stops answering `1` to a numbered list inside a reply (#1896) | "because no tool-specific dialog detector recognised the frame" |
 | `startup-trust-unhandled` (Issue #3757) | agy's startup folder-trust confirmation (`Do you trust the contents of this project?`) is on screen. It belongs to the launch sequence and is unnumbered, so the poller cannot read it as a prompt. If it was drawn after the launch window ended, the next send's readiness wait answers it | "because agy's startup folder-trust confirmation is the launch's to answer, not Auto-Yes's; the next send confirms it once, or answer it at the pane" |
 | `question-confirm-page` (Issue #3748) | The `AskUserQuestion` confirm page (`Submit` / `Cancel`) of Command Code and Claude. `Submit` picks nothing; it commits the answers as they stand, so Auto-Yes does not answer and leaves it to a human | "because the question's Submit/Cancel confirmation commits the answers as they stand, so Auto-Yes leaves it to a human" |
-| `question-left-to-human` (Issue #3822 / #3863) | A question the tool asks the operator is on the pane and the answer mode is `careful`, so nothing is sent (claude's `AskUserQuestion` picker and command-code's question). OpenCode V2's question form is withheld under this reason in either mode. Not a contract verdict, so naming `multiple_choice` in `allowPromptTypes` does not make it answered. Neither `CM_AUTOYES_DIALOG_GATE=<tool>=legacy` (the kill switch) nor a tool whose dialog gate is `legacy` by default (command-code and others) changes it: under `careful` the question is withheld (Issue #3863 took the question reading off the dialog gate). Copilot's question (`ask_user`) and codex's (`request_user_input`) carry no question marker on screen, so under `careful` a copilot / codex numbered list whose rows do not read as permission wording (the measured `Yes` / `Allow` and so on) is withheld under this reason as possibly a question (answered as before under `recommended`; Issue #3881). The `Submit` / `Cancel` confirm page after a question stays `question-confirm-page`. Under `recommended` a question is answered with its recommended option ([Answer Modes](#answer-modes-recommended-and-careful-issue-3863)) | "because the agent is asking a question, and Auto-Yes answers permissions only (the careful answer mode, or a question form no mode answers); answer it at the pane (prompt --json, respond), or turn Auto-Yes on with --answer-mode recommended to have it pick the recommended option" |
+| `question-left-to-human` (Issue #3822 / #3863) | A question the tool asks the operator is on the pane and the answer mode is `careful`, so nothing is sent (claude's `AskUserQuestion` picker and command-code's question). OpenCode V2's question form is withheld under this reason in either mode. Not a contract verdict, so naming `multiple_choice` in `allowPromptTypes` does not make it answered. A tool whose dialog gate is `legacy` by default (command-code and others) is no exception: under `careful` the question is withheld (Issue #3863 took the question reading off the dialog gate). Copilot's question (`ask_user`) and codex's (`request_user_input`) carry no question marker on screen, so under `careful` a copilot / codex numbered list whose rows do not read as permission wording (the measured `Yes` / `Allow` and so on) is withheld under this reason as possibly a question (answered as before under `recommended`; Issue #3881). The `Submit` / `Cancel` confirm page after a question stays `question-confirm-page`. Under `recommended` a question is answered with its recommended option ([Answer Modes](#answer-modes-recommended-and-careful-issue-3863)) | "because the agent is asking a question, and Auto-Yes answers permissions only (the careful answer mode, or a question form no mode answers); answer it at the pane (prompt --json, respond), or turn Auto-Yes on with --answer-mode recommended to have it pick the recommended option" |
 | `allow-once-unidentified` (Issue #3822) | A permission dialog is on screen, but no single option reads as "allow this call only" (there is none, or there are two or more), so nothing is sent. Auto-Yes picks only the allow-once option, and sends its number wherever the cursor or the default is. It never picks a persistent allow (`don't ask again`, `always allow`, `Persist to settings.json`, …), a mode change (`allow all edits`, `Full Access`, …) or a denial. The options are read from the wording of live captures of claude, codex, agy (antigravity), command-code and copilot; a numbered list none of whose rows is recognised is answered as before (the default option, or 1). Not a contract verdict, so `mode` is recorded as the contract states it, and `autoYes.contractEvaluation` in `commandmate prompt --json` is `base-withholds`, not `policy-withholds` | "because no single option of the permission dialog allows this call only (the others save a rule, change the permission mode, or deny); Auto-Yes does not pick those, so answer it at the pane (prompt --json, respond)" |
 | `recommended-option-unidentified` (Issue #3863) | The answer mode is `recommended` and a question is on the pane, but which option to answer with cannot be told, so nothing is sent: two or more options are recommended (a title ending in `(Recommended)` / `（推奨）` / `(推奨)`), an option's title cannot be told from its description, the option to pick takes typed text, or the question is multi-select. Not a contract verdict (a withholding of the base rules). `autoYes.contractEvaluation` in `commandmate prompt --json` reads the same screen under the same mode and reports `base-withholds` with this `reason` too (and `base-withholds` with `question-left-to-human` for a question under `careful`). Judged again on every poll | "because the question's recommended option could not be told (two or more marked recommended, a title it could not tell from its description, a typed-text or multi-select answer); answer it at the pane (prompt --json, respond)" |
 | `no-hook-receipt` (Issue #3767) | agy's approval dialog is on screen but there is no matching hook question (`PreToolUse`) on record: (1) none was ever received, (2) the dialog appeared after the window (8 s) from the last one, (3) the dialog was already up before the question arrived (a quotation in a reply, for instance), (4) the questions stopped arriving, (5) the question was already spent on an earlier dialog, or (6) a dialog is still up 18 s (window + observation slack + post-answer cooldown) after Auto-Yes sent keys to the one its question was for — the keys did not clear it, or a dialog with no question of its own replaced it (Issue #3789). Even if sending is cut short part-way, the grace (18 s) is counted from that point, and if the confirmation remains after it has passed, it is recorded as no-hook-receipt. Part of the keys may remain in the input. However, if a more specific suppression reason (partial-answer) was recorded after the interruption, that reason is kept and it is not recorded as no-hook-receipt. The `hint` of the server log line `antigravity-autoyes-withheld-no-hook-receipt` tells them apart. **When it stalls**: `commandmate auto-yes <worktree-id> --disable`, then `commandmate prompt <worktree-id> --json`, then `commandmate respond <worktree-id> --expect-screen …` (or answer in the UI). If no question was ever received or they stopped, check where `~/.gemini/config/hooks.json` points | "because there is no unused agy hook permission question for this dialog (none arrived in time, or the last one was spent on keys that did not clear it); answer it yourself (auto-yes --disable, prompt --json, respond --expect-screen) or check hooks.json" |
+| `tool-not-supported` (Issue #3823) | The tool is one Auto-Yes does not support (gemini, vibe-local), so nothing is sent to any of its confirmations: there are no rules that tell one from ordinary text of the same shape. Not a contract verdict, and no contract, answer mode or value of `CM_AUTOYES_DIALOG_GATE` changes it. **A person answers** (`prompt --json`, `respond`, or the UI). On gemini that includes two Auto-Yes used to answer: a trust confirmation still up, or drawn, after the launch window, and the choice of sign-in method (inside the launch window too). `autoYes.contractEvaluation` in `commandmate prompt --json` is `base-withholds` with this `reason` | "because Auto-Yes does not support this tool and answers none of its confirmations; answer it yourself (prompt --json, respond)" |
+| `stopped-by-operator` (Issue #3823) | The server's settings (`CM_AUTOYES_DIALOG_GATE=<tool>=stop` or `*=stop`) stop the tool, so nothing is sent to any of its confirmations or questions and its permission hook gets no `allow`. Not a contract verdict, and no contract or answer mode changes it. **A person answers** (`prompt --json`, `respond`, or the UI). To have Auto-Yes answer again, change the variable and restart the server ([Stopping Automatic Answers](#stopping-automatic-answers-cm_autoyes_dialog_gate-issue-3823)). The trust confirmation during a launch and the `Submit` / `Cancel` confirm page after a question keep their own reasons. `autoYes.contractEvaluation` in `commandmate prompt --json` is `base-withholds` with this `reason` | "because the server's settings stop Auto-Yes for this tool (CM_AUTOYES_DIALOG_GATE=…=stop); answer it yourself (prompt --json, respond), or change that environment variable and restart the server to have Auto-Yes answer again" |
 
 In [`commandmate prompt --json`](#commandmate-prompt), `autoYes.pollerRecord` (the poller's record) and `autoYes.contractEvaluation` (the contract re-evaluated now) are separate fields, but both use the same words as this table and the `reason` row above.
 
@@ -2539,6 +2612,60 @@ commandmate auto-yes <worktree-id> --enable --answer-mode careful  # Questions a
 
 Enabled for an instance whose session is not running, Auto-Yes stays on until it expires (`--duration`) and answers once the session starts (Issue #3329); while it waits it checks once a minute. It stops with `consecutive_errors` only when failures keep coming in a row: the session exists but its screen cannot be read or the answer cannot be sent, or tmux itself cannot be asked.
 
+### Stopping Automatic Answers (`CM_AUTOYES_DIALOG_GATE`, Issue #3823)
+
+Write `<tool>=stop` in the server's environment variable `CM_AUTOYES_DIALOG_GATE` and Auto-Yes answers none of
+that tool's confirmations or questions. It stays ON and leaves them to a person.
+
+How to write it depends on where. Each form below shows two examples: write only the one line you want.
+Write it in `.env` or with `export`, not both (with both, which one wins depends on how the server is started).
+
+**To paste into `.env`.** Put no quotes and no comment at the end of the line in `.env`: `scripts/start.sh` and `restart-nobuild.sh` read them as part of the value, and then **nothing is stopped**.
+
+```dotenv
+# stop codex only
+CM_AUTOYES_DIALOG_GATE=codex=stop
+# stop every tool but claude
+CM_AUTOYES_DIALOG_GATE=*=stop,claude=enforce
+```
+
+**To `export` in the shell that starts the server.** A value with `*` in it needs the quotes.
+
+```bash
+# stop codex only
+export CM_AUTOYES_DIALOG_GATE=codex=stop
+# stop every tool but claude
+export CM_AUTOYES_DIALOG_GATE='*=stop,claude=enforce'
+```
+
+- The values are `stop` and `enforce` (answer only a confirmation the tool's own dialog rules vouch for). A tool's name
+  wins over `*`, and the later of two entries for one name wins (`claude=enforce,*=stop` does not stop claude). Names and
+  values are lower case
+- `opencode=stop` does not stop `opencode-v2`. They are two tools' names: to stop both, write both
+- **It takes effect when the server restarts.** To stop right now, use `commandmate auto-yes <worktree-id> --disable`
+- **After writing it and restarting, check that the tool is reported as stopped.** Turn Auto-Yes on for it: it is stopped if
+  `auto-yes --enable` prints `Warning: Auto-Yes is stopped for <tool> …`, or `AUTO_YES` in `ls` reads `stopped`. If neither
+  appears it is not stopped, and the Auto-Yes you turned on starts answering: run `--disable` at once
+- A misspelling (`claude=stpo`, `cluade=stop`, `claude=STOP`) is read as though it were not written, so **nothing is stopped**.
+  The server log names the entries that could not be read, once, as `auto-yes:dialog-gate-entries-ignored`. That notice comes
+  when Auto-Yes first reads the setting, so **a clean log right after a restart does not show that the tool is stopped**
+- While a tool is stopped, `AUTO_YES` in `ls` / `instances` reads `stopped`, `auto-yes --enable` / `send --auto-yes` print one
+  `Warning:` line (exit stays 0), the toggle on screen shows "Stopped (server setting)", and the reason in `wait` /
+  `capture --json` / `prompt --json` is `stopped-by-operator`
+- **What it does not stop**: a person's answer (`respond`, the answer panel), CommandMate answering the trust confirmation
+  during a launch, and the tool's own permission settings (a tool started to run without confirming still does)
+- **The one exception for a person's answer**: agy's strict answer (`respond --expect-screen antigravity-permission`) is refused
+  with `auto_yes_active` while Auto-Yes is ON, as before, for a stopped tool too. Run `--disable` first. For a stopped
+  tool only, a `respond` without `--expect-screen`, or an answer on screen, works as well
+
+**`legacy` is no longer accepted.** It is read as though it were not written (not turned into `enforce`), and the notice
+above appears once. Leaving it in does no harm. Only these two groups are affected; everyone else has nothing to do.
+
+| What was written | What changes | Instead |
+|------|------|------|
+| `=legacy` for claude, codex, copilot, opencode or opencode-v2 (`*=legacy` included) | A `(y/n)` or a numbered list the tool's rules do not vouch for is no longer answered automatically | Answer the `(y/n)` with `commandmate respond` or on screen. **`respond` refuses a numbered list the rules do not vouch for (as it did before): answer that one directly in the terminal** |
+| An `enforce` that applies to command-code (`*=enforce` or `command-code=enforce`), cancelled with `legacy` (`*=enforce` together with `command-code=legacy`, or `legacy` after an `enforce` of the same name, as in `*=enforce,*=legacy`) | `enforce` applies to command-code: its questions, and a `(y/n)` its rules do not vouch for, are no longer answered automatically (its permission dialogs are) | Drop the `enforce` that applies to command-code (for `*=enforce`, name the tools you want on `enforce`) |
+
 ### Answer Modes: Recommended and Careful (Issue #3863)
 
 When you turn Auto-Yes on you choose how it treats a **question** the agent asks.
@@ -2554,7 +2681,7 @@ The option `recommended` picks:
 - no recommended option: the default (the cursor's option, else option 1);
 - nothing — the question is left to a person (`recommended-option-unidentified`) — when two or more are recommended, an option's title cannot be told from its description, the option to pick takes typed text (`Type something` and the like), or the question is multi-select. The same words at the end of a description do not count.
 
-Under either mode these are never answered automatically: the `Submit` / `Cancel` confirm page after a question (`question-confirm-page`), OpenCode / V2's questions (the question form and the API question), and anything the contract withholds. Copilot's question (`ask_user`) and codex's (`request_user_input`) cannot be told from their other pickers on screen. So under `careful`, a copilot / codex numbered list whose rows do not read as permission wording (the measured `Yes` / `Allow` / `Always allow` and so on) is not answered and is left to a person as something that cannot be decided to be a question or not (`question-left-to-human`; Issue #3881). A permission dialog whose wording reads is still answered with its "allow this call once" row. Under `recommended`, such a list is answered as before. `CM_AUTOYES_DIALOG_GATE=<tool>=legacy` (the kill switch) does not change how a question is treated (`careful` still leaves it to a person).
+Under either mode these are never answered automatically: the `Submit` / `Cancel` confirm page after a question (`question-confirm-page`), OpenCode / V2's questions (the question form and the API question), and anything the contract withholds. Copilot's question (`ask_user`) and codex's (`request_user_input`) cannot be told from their other pickers on screen. So under `careful`, a copilot / codex numbered list whose rows do not read as permission wording (the measured `Yes` / `Allow` / `Always allow` and so on) is not answered and is left to a person as something that cannot be decided to be a question or not (`question-left-to-human`; Issue #3881). A permission dialog whose wording reads is still answered with its "allow this call once" row. Under `recommended`, such a list is answered as before. On a tool stopped with `CM_AUTOYES_DIALOG_GATE=<tool>=stop`, neither questions nor permissions are answered under either mode (`stopped-by-operator`).
 
 - **The mode is set each time Auto-Yes is turned on** (worktree × instance). From off (an expiry included) it starts afresh, `recommended` when omitted; turning it on again while it is on keeps the current mode when omitted. After a mode change no decision made under the old mode carries over, even with the same screen up
 - **The contract**: the contract's `autoYes` is the ceiling and the answer mode sits below it ([task-contract.md](../../design/task-contract.md) §2.4)
@@ -2642,7 +2769,8 @@ not of how you spell `--enable`.
 | Route | What happens | Agents |
 |-------|--------------|--------|
 | **Hook approval** | The agent asks CommandMate **before** it runs the tool, and CommandMate adjudicates. When the answer is "allow", the dialog is **never drawn** | claude / codex / copilot / antigravity (opencode does the same thing over SSE rather than hooks) |
-| **Screen-based (TUI numbered response)** | The dialog **is actually drawn**, then CommandMate reads the terminal and sends back the option's number key | **command-code** / gemini / vibe-local |
+| **Screen-based (TUI numbered response)** | The dialog **is actually drawn**, then CommandMate reads the terminal and sends back the option's number key | **command-code** |
+| **Not supported** (Issue #3823) | Auto-Yes answers no confirmation. It can be turned on, but `auto-yes --enable` and `send --auto-yes` print one `Warning:` line on stderr (exit stays 0), `AUTO_YES` in `ls` and `instances` reads `unsupported`, and the API answers carry `notAnswering: "tool-not-supported"`. A person answers gemini's (`respond`, or on screen). vibe-local is started with the setting that runs without confirming (`-y`) | gemini / vibe-local |
 
 **command-code cannot use hook approval, structurally.** Its `PreToolUse` hook fires **after** the
 permission dialog has been answered, so no hook reply can dismiss one (measured on Command Code
@@ -2719,6 +2847,7 @@ commandmate instances <worktree-id> set-role <instance-id> --role reviewer  # Sa
 
 `kill` also disables Auto-Yes for the instances it stops (Auto-Yes of instances it did not stop is kept).
 A successful `instances <worktree-id> kill <instance-id>` prints one line to stderr saying that Auto-Yes for that instance was also disabled and how to resume it (`commandmate auto-yes <worktree-id> --instance <instance-id> --enable`; the default `--duration` is 1h). It does not query whether Auto-Yes was on before; stdout and the exit code are unchanged.
+If the instance is not running, it stops nothing, says so on stderr and ends in exit 30 (`NO_ACTIVE_SESSIONS`, Issue #4765; a worktree that is not found is still exit 99). `remove --kill` of an instance that is not running still removes it from the roster and exits 0.
 A successful `kill` (and `remove --kill`) appends one line to `~/.commandmate/session-kills/<UTC date>.jsonl`
 (kept 30 days): the worktree and instance, the tmux sessions the server says it stopped (`killedSessions`),
 and where it was asked from (cwd and tmux session). The server records its own kills there too — the
@@ -2797,6 +2926,11 @@ a `RUNNING no` row can read `yes`.
 - `autoYes` in `--json` is the same value
 - An armed instance whose running contract sets `autoYes.mode: off` reads `blocked` (Issue #3723).
   In `--json`, `autoYes` stays `true` and `autoYesBlockedByContract: true` is added (absent on every other row)
+- An armed instance of a tool Auto-Yes does not support (gemini, vibe-local) reads `unsupported` (Issue #3823).
+  In `--json`, `autoYes` stays `true` and `autoYesNotAnswering: "tool-not-supported"` is added (absent on every other row)
+- An armed instance of a tool the server's settings stop (`CM_AUTOYES_DIALOG_GATE=<tool>=stop`) reads `stopped` (Issue #3823).
+  In `--json`, `autoYes` stays `true` and `autoYesNotAnswering: "stopped-by-operator"` is added
+- An armed instance the server says is not answered, for a reason this CLI does not know, reads `not-answering` (Issue #3823). The reason is `autoYesNotAnswering` in `--json`
 - An instance whose grant a server restart released reads `no(restart)` (Issue #3730). In `--json`,
   `autoYes: false` gains `autoYesStopReason: "server-restart"` (absent on every other row). It reads
   so until the original grant's deadline, or until `--enable` / `--disable`
@@ -4035,7 +4169,7 @@ commandmate ls --token your-token
 | 11 | UPSTREAM_FAULT | An upstream API fault was on the screen when the turn ended (`wait --fail-on-upstream-fault`; `ask` always). stderr / `--json` carry `id=...`; `id=context-limit` means the conversation is over the model's context limit — kill the instance (`commandmate instances <wt> kill <instance>`) and send again in a fresh session; `id=model-capacity` means the selected model is at capacity and will not answer — send to another instance or model (#3936) |
 | 20 | VERIFY_FAILED | A verification gate failed (`verify`, `wait --verify`) |
 | 21 | NOT_STARTED | Nothing to verify: no commits and no uncommitted changes (`verify`, `wait --verify`); also `ask` when nothing was running |
-| 30 | NO_ACTIVE_SESSIONS | `interrupt` found no running session to interrupt |
+| 30 | NO_ACTIVE_SESSIONS | `interrupt` / `instances <wt> kill` found no running session to interrupt or stop |
 | 31 | ROLE CONFLICT | A role or roster conflict (`name_conflict` / `name_changed` / `version_conflict` / `role_in_use` / `instance_exists` / `roster_changed`); nothing changed or sent. Also from `instances add` / `remove` / `alias` without a role. The exception: `remove --kill` may have stopped the session |
 | 32 | ROLE NOT_SENT | The role condition does not hold, or the start was refused because of its role; the body was not typed (`send` / `ask`) |
 | 33 | TOOL POLICY DENIED | Refused by the tool usage policy; nothing was typed (`send` / `ask` / `respond` and relay creation: `TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`, see [Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result. A `send` refused this way (with `--auto-yes` too) writes no `--register` instance, no `--role` setting and no `--contract` task either (the write itself is refused, Issue #4449), except that with `--reply-to`, if the target changes mid-send, the task (or the role setting or roster entry) may be written and then the relay refused (the task is marked `failed`; nothing typed; a known limitation, to be fixed in Issue #4466). A refused `auto-yes --enable` (Auto-Yes is not enabled; [`commandmate auto-yes`](#commandmate-auto-yes)) is also 33 |

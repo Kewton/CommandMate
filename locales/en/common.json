@@ -208,7 +208,9 @@
   },
   "heldStatus": {
     "short": "Checked at {time}",
-    "long": "tmux is not answering. This is the last confirmed status."
+    "long": "tmux is not answering. This is the last confirmed status.",
+    "screen": "tmux is not answering. This is the last screen that was read, not the current one.",
+    "screenNeverRead": "tmux is not answering. The screen has not been read yet."
   },
   "sort": {
     "options": "Sort options",

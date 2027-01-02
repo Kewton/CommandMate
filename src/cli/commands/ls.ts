@@ -4,6 +4,7 @@
  */
 
 import { Command } from 'commander';
+import { notAnsweringCell } from './instances';
 import type { LsOptions } from '../types';
 import type { WorktreeListResponse, WorktreeItem } from '../types/api-responses';
 import { ApiClient } from '../utils/api-client';
@@ -16,6 +17,7 @@ import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { isCliToolId } from '../config/cli-tool-ids';
 import { resolveNamespacedSessionName } from '../../lib/cli-tools/session-name';
 import type { CLIToolType } from '../../lib/cli-tools/types';
+import { formatConfirmedTime, isConfirmedTime } from '../../lib/utils/confirmed-time';
 
 /**
  * Derive display status from worktree flags.
@@ -64,8 +66,17 @@ export type CliStatusEntry = NonNullable<WorktreeItem['sessionStatusByCli']>[str
  * Issue #3723: `blockedByContract` is true when the instance is armed but the
  * contract governing it says `autoYes.mode: 'off'` — the poller answers nothing.
  * Omitted otherwise (and by a server older than #3723).
+ *
+ * Issue #3823: `notAnswering` is set when the instance is armed and Auto-Yes does
+ * not support its tool, or the server's settings stop it. Omitted otherwise (and
+ * by a server older than #3823).
  */
-export type AutoYesInstanceWire = { enabled: boolean; expiresAt: number | null; blockedByContract?: boolean };
+export type AutoYesInstanceWire = {
+  enabled: boolean;
+  expiresAt: number | null;
+  blockedByContract?: boolean;
+  notAnswering?: 'tool-not-supported' | 'stopped-by-operator';
+};
 
 /**
  * A list row with the two maps this command reads and `WorktreeItem` does not
@@ -237,6 +248,8 @@ function remainingAutoYesMs(entry: AutoYesInstanceWire | undefined, now: number)
   if (!entry || entry.enabled !== true) return 0;
   // Issue #3723: armed, but the contract answers nothing — no Auto-Yes in effect.
   if (entry.blockedByContract === true) return 0;
+  // Issue #3823: nor where the server says it answers nothing, whatever the reason.
+  if (notAnsweringReason(entry) !== null) return 0;
   if (entry.expiresAt === null) return Number.POSITIVE_INFINITY;
   if (typeof entry.expiresAt !== 'number') return 0;
   return entry.expiresAt > now ? entry.expiresAt - now : 0;
@@ -245,6 +258,17 @@ function remainingAutoYesMs(entry: AutoYesInstanceWire | undefined, now: number)
 /** Armed, but the contract on the instance says `autoYes.mode: off` (Issue #3723). */
 function isBlockedByContract(entry: AutoYesInstanceWire | undefined): boolean {
   return entry?.enabled === true && entry.blockedByContract === true;
+}
+
+/**
+ * Why Auto-Yes answers nothing on an armed instance, as the server put it
+ * (Issue #3823); null when it gave no reason. The CLI does not judge the tool.
+ * Read as any string, not as the union: a later server may send a reason this
+ * build does not know, and dropping it would print a countdown over it.
+ */
+function notAnsweringReason(entry: AutoYesInstanceWire | undefined): string | null {
+  const reason: unknown = entry?.enabled === true ? entry.notAnswering : undefined;
+  return typeof reason === 'string' ? reason : null;
 }
 
 /**
@@ -332,10 +356,16 @@ function deriveAutoYesCell(wt: LsWorktreeItem, status: string, now: number): str
   // off`) has no Auto-Yes in effect, whatever its countdown says. It counts as
   // 0 above (see remainingAutoYesMs) and is named `blocked` here, so the cell
   // stops printing a time beside a prompt only a human will answer.
+  // Issue #3823: `unsupported` and `stopped` likewise, and before `blocked` — no change
+  // to the contract would make Auto-Yes answer there. `not-answering` is any other reason.
+  const withoutAutoYes = (): string => {
+    const reason = notAnsweringReason(armedByInstance[pick]);
+    if (reason !== null) return notAnsweringCell(reason);
+    if (isBlockedByContract(armedByInstance[pick])) return 'blocked';
+    return releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off';
+  };
   const value = remaining === 0
-    ? (isBlockedByContract(armedByInstance[pick])
-      ? 'blocked'
-      : (releasedByRestart(pick) ? OFF_RELEASED_BY_RESTART : 'off'))
+    ? withoutAutoYes()
     : remaining === Number.POSITIVE_INFINITY
       ? 'on'
       : formatAutoYesRemaining(remaining);
@@ -349,6 +379,29 @@ function deriveAutoYesCell(wt: LsWorktreeItem, status: string, now: number): str
 }
 
 /**
+ * When the oldest status kept on this row was confirmed, as epoch ms; null when
+ * no session that is not idle came with a time (Issue #5036).
+ *
+ * While tmux does not answer, the server keeps the last confirmed status of a
+ * session for a while and says when it was confirmed. The rule is the one of the
+ * sidebar's row (`toBranchItem`, `src/types/sidebar.ts`): the oldest time among
+ * the sessions that are not idle. All of those, not only the ones that explain
+ * STATUS: a session kept as `ready` may be waiting by now, and the folded STATUS
+ * of the row would not show it.
+ *
+ * `sessionStatusByCli` is not a fallback: no server sends the time there without
+ * the per-instance map. Null does not say that the status was just read, and the
+ * CLI cannot tell why there is no time (see `--help`).
+ */
+function oldestHeldTime(wt: LsWorktreeItem): number | null {
+  const times = Object.values(wt.sessionStatusByInstance ?? {})
+    .filter(entry => entry && (entry.isWaitingForResponse || entry.isProcessing || entry.isRunning))
+    .map(entry => entry?.heldSince)
+    .filter(isConfirmedTime);
+  return times.length > 0 ? Math.min(...times) : null;
+}
+
+/**
  * Format worktrees as a table for terminal display.
  */
 function formatTable(worktrees: LsWorktreeItem[]): string {
@@ -358,13 +411,19 @@ function formatTable(worktrees: LsWorktreeItem[]): string {
   // "now" is, and a frozen clock in a test must produce one reading.
   const now = Date.now();
 
-  // Issue #2575 APPENDS. The first five columns keep their order and their
-  // starting offsets, because operators (and the orchestrate recipes) read this
-  // table positionally — the same rule #1785 / #2038 / #2317 held for
+  // Issue #5036: the column is there only when a row printed has a time, so a
+  // table with none is the same as before the column existed.
+  const heldTimes = worktrees.map(oldestHeldTime);
+  const hasHeldTime = heldTimes.some(time => time !== null);
+
+  // Issue #2575 APPENDS, and so does #5036. The columns before keep their order
+  // and their starting offsets, because operators (and the orchestrate recipes)
+  // read this table positionally — the same rule #1785 / #2038 / #2317 held for
   // `commandmate instances`.
-  const headers = ['ID', 'NAME', 'STATUS', 'REASON', 'DEFAULT', 'AUTO_YES'];
-  const rows = worktrees.map(wt => {
+  const headers = ['ID', 'NAME', 'STATUS', 'REASON', 'DEFAULT', 'AUTO_YES', ...(hasHeldTime ? ['HELD_SINCE'] : [])];
+  const rows = worktrees.map((wt, index) => {
     const status = deriveStatus(wt);
+    const heldTime = heldTimes[index];
     return [
       wt.id,
       wt.name,
@@ -372,6 +431,7 @@ function formatTable(worktrees: LsWorktreeItem[]): string {
       deriveReason(wt),
       wt.cliToolId || '-',
       deriveAutoYesCell(wt, status, now),
+      ...(hasHeldTime ? [heldTime === null ? '-' : formatConfirmedTime(heldTime)] : []),
     ];
   });
 
@@ -384,6 +444,8 @@ function formatTable(worktrees: LsWorktreeItem[]): string {
   // row carrying `off (some-very-long-instance-id)` would otherwise pad every
   // other row out to that width and wrap the whole table on a narrow terminal.
   // Before #2575 the last column was DEFAULT and every line did end in padding.
+  // With HELD_SINCE after it AUTO_YES is padded, and such an id does widen the
+  // table for as long as that column is there.
   const lastCol = headers.length - 1;
   const pad = (cell: string, i: number): string => (i === lastCol ? cell : cell.padEnd(colWidths[i]));
 
@@ -519,6 +581,19 @@ AUTO_YES column (Issue #2575):
     blocked    armed, but the contract running on that instance sets
                autoYes.mode: off, so Auto-Yes answers nothing there either
                (Issue #3723). --json: autoYesByInstance.<id>.blockedByContract
+    unsupported
+               armed, but Auto-Yes does not support that instance's tool and
+               answers none of its confirmations (Issue #3823).
+               --json: autoYesByInstance.<id>.notAnswering
+    stopped    armed, but the server's settings stop Auto-Yes for that
+               instance's tool (CM_AUTOYES_DIALOG_GATE=<tool>=stop), so it
+               answers nothing there (Issue #3823). Undone by changing the
+               variable and restarting the server.
+               --json: autoYesByInstance.<id>.notAnswering
+    not-answering
+               armed, but the server says Auto-Yes answers nothing there, for a
+               reason this CLI does not know (Issue #3823). The reason is
+               --json: autoYesByInstance.<id>.notAnswering
     -          not known: the server predates the field, or this row is not idle
                and no instance explains its STATUS
 
@@ -537,6 +612,24 @@ AUTO_YES column (Issue #2575):
 
   Nothing here is derived in --json: it carries sessionStatusByInstance and
   autoYesByInstance raw, which is where the per-instance breakdown is.
+
+HELD_SINCE column (Issue #5036):
+  Printed after AUTO_YES, and only while a row of the table has a time. Such a
+  row has a session whose status was not just read: no answer came from tmux,
+  and it is the last confirmed one, kept for up to 60 seconds. HH:MM:SS is when
+  it was confirmed, in this machine's time zone. With several sessions it is the
+  oldest time among those that are not idle, and not necessarily that of the
+  session STATUS comes from.
+
+  No time does not mean that the status was just read, be it '-' or no column.
+  It can also mean that 60 seconds have passed since the last confirmation, that
+  nothing has been confirmed yet (right after the server starts, for example),
+  or that the server is older than v0.66.0 and sends no time. This command
+  cannot tell which.
+
+  The number of columns changes with the moment, so a script should use --json
+  or --quiet. --json: sessionStatusByInstance.<id>.heldSince (epoch ms), which
+  also says which session it is. Sending and stopping do not go by this time.
 `)
     .action(async (options: LsOptions) => {
       try {

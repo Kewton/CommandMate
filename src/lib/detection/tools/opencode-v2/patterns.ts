@@ -230,9 +230,34 @@ export function isOpencodeV2FooterRowAt(rows: readonly string[], index: number):
  * at a time, where each row is the last one: the extraction cuts the footer off by
  * position instead ({@link findOpencodeV2ChromeStart}, Issue #4175). Confirmed on the
  * 80-column footers measured for #4175 (`tests/fixtures/opencode-v2-live-4175/`).
+ *
+ * Or the progress mark by its place (Issue #4705): a `┃` row, the composer's border
+ * right under it, and right under that a row starting with four or more `⬝` / `■`, with
+ * nothing below. 2.4.4 drops `ctrl+p commands` from the footer below 72 columns, and
+ * from 79 columns after one Esc, so the words above are not there to read
+ * (`tests/fixtures/opencode-v2-live-4705/`). The words of the hint are not asked for:
+ * a narrower pane cuts them too. All three rows, and the end, because a reply can quote
+ * any one of them.
  */
 export const OPENCODE_V2_THINKING_PATTERN =
-  /(?:^|\s)esc (?:again to )?interrupt[^\S\n]{2,}(?:[^\n]*[^\S\n]{2})?ctrl\+p commands(?:[^\S\n]{2}[^\n]*)?\s*$/;
+  /(?:^|\s)esc (?:again to )?interrupt[^\S\n]{2,}(?:[^\n]*[^\S\n]{2})?ctrl\+p commands(?:[^\S\n]{2}[^\n]*)?\s*$|(?:^|\n)[^\S\n]*[\u2502\u2503][^\n]*\n[^\S\n]*\u2579\u2580{4,}[^\n]*\n[^\S\n]*[⬝■]{4,}[^\n]*\s*$/;
+
+/**
+ * OpenCode V2's box, its border and its footer at the bottom of the text (Issue #4705):
+ * proof for liveness only that the TUI is still there, whatever the footer has room for.
+ *
+ * Below 72 columns the footer can be the path and branch alone, so a branch named `…#`
+ * read as a shell prompt and the live TUI as exited. The footer's own row is held to what
+ * the TUI starts it with — one or more spaces, then a path (`/`, `…/`, `~`) or the
+ * progress mark — because after an exit the shell's prompt can sit on that very row
+ * (`bash-3.2$ `, `~/repo % `). Known limit: an indented prompt that starts with a path
+ * (`  ~/repo % `) there reads as alive, so nothing is relaunched and sends stay refused.
+ *
+ * Not the send path's composer check ({@link isOpencodeV2ComposerVisible}) and not
+ * `ready`: a pane this matches may still have a dialog open or a turn running.
+ */
+export const OPENCODE_V2_BOX_FOOTER_PATTERN =
+  /(?:^|\n)[^\S\n]*[│┃][^\n]*\n[^\S\n]*╹▀{4,}[^\n]*\n[^\S\n]+(?:…?\/|~|[⬝■]{4,})[^\n]*\s*$/;
 
 /**
  * The footer as one row, by its column (Issue #4161): 2.0.18 starts the footer in

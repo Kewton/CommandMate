@@ -208,7 +208,9 @@
   },
   "heldStatus": {
     "short": "{time} に確認",
-    "long": "tmux が答えないため、最後に確かめた状態です"
+    "long": "tmux が答えないため、最後に確かめた状態です",
+    "screen": "tmux が答えないため、最後に読めた画面です。いまの画面ではありません",
+    "screenNeverRead": "tmux が答えないため、画面をまだ読めていません"
   },
   "sort": {
     "options": "並び替えオプション",

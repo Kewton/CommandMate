@@ -36,10 +36,11 @@
  * @vitest-environment node
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -88,21 +89,23 @@ import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budg
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) removeTempDir(tempDirs.pop() as string);
 });
 
 /**
  * The environment git runs with: no user/system config and no XDG excludes file
  * (`~/.config/git/ignore` hides `.claude/settings.local.json` on developer
- * machines). An inherited `GIT_DIR` / `GIT_INDEX_FILE` / `GIT_WORK_TREE` (a test
- * run from a git hook) would aim `init` / `commit` at the real repository, so
- * they are dropped.
+ * machines). Every inherited `GIT_*` name is dropped (#4904): a test run from a
+ * git hook, or under a shell that sets them, would otherwise aim `init` /
+ * `commit` at another repository (`GIT_DIR`, `GIT_COMMON_DIR`,
+ * `GIT_OBJECT_DIRECTORY`, …) or inject config (`GIT_CONFIG_COUNT`).
  */
 function gitEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.GIT_DIR;
-  delete env.GIT_INDEX_FILE;
-  delete env.GIT_WORK_TREE;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
   return {
     ...env,
     GIT_CONFIG_GLOBAL: '/dev/null',
@@ -159,6 +162,42 @@ function createRepo(): string {
 function dirty(repo: string): string[] {
   return dirtyPaths(realRun(repo), repo);
 }
+
+describe('git sees only the temporary repository, whatever GIT_* the parent has (#4904)', () => {
+  // Every planted value points into a temporary decoy, never at a real repository.
+  const planted: [string, (decoy: string) => Record<string, string>][] = [
+    ['GIT_COMMON_DIR', (decoy) => ({ GIT_COMMON_DIR: join(decoy, '.git') })],
+    ['GIT_OBJECT_DIRECTORY', (decoy) => ({ GIT_OBJECT_DIRECTORY: join(decoy, '.git', 'objects') })],
+    [
+      'GIT_CONFIG_COUNT / KEY_0 / VALUE_0',
+      () => ({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'planted' }),
+    ],
+    ['GIT_DIR', (decoy) => ({ GIT_DIR: join(decoy, '.git') })],
+    ['GIT_INDEX_FILE', (decoy) => ({ GIT_INDEX_FILE: join(decoy, '.git', 'index') })],
+    ['GIT_WORK_TREE', (decoy) => ({ GIT_WORK_TREE: decoy })],
+  ];
+
+  it.each(planted)('%s', (_name, values) => {
+    const decoy = createRepo();
+    for (const [key, value] of Object.entries(values(decoy))) vi.stubEnv(key, value);
+
+    const repo = createRepo();
+    write(repo, 'src/new-feature.ts');
+    const head = git(['rev-parse', 'HEAD'], repo).trim();
+
+    expect({
+      gitDir: git(['rev-parse', '--absolute-git-dir'], repo).trim(),
+      headStoredHere: existsSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2))),
+      user: git(['config', 'user.name'], repo).trim(),
+      dirty: dirty(repo),
+    }).toEqual({
+      gitDir: join(repo, '.git'),
+      headStoredHere: true,
+      user: 'A',
+      dirty: ['src/new-feature.ts'],
+    });
+  });
+});
 
 describe('.commandcode/ tool state is not uncommitted work (#4406)', () => {
   it('R2: settings.local.json and taste/ written at a Command Code start leave the tree clean', () => {

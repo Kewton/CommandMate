@@ -9,10 +9,12 @@
  * real `detectAndRespondToPrompt`, asserting on the keys the agent receives.
  *
  * Review of #3776: the dialog is left to the launch only while the launch
- * window is open (`cli-tools/launch-window`); after it, the poller's default
- * goes through when the cursor is on `1. Trust folder` — the launch's Enter
- * did not land, or gemini drew the dialog late. And only the dialog itself
+ * window is open (`cli-tools/launch-window`). And only the dialog itself
  * counts: a reply quoting the question is not it.
+ *
+ * Issue #3823: Auto-Yes answers nothing of gemini's, so what is not the
+ * launch's — the dialog after the window with the cursor on `1. Trust folder`,
+ * the sign-in choice, a permission — is a person's, and the reason says so.
  *
  * @vitest-environment node
  */
@@ -149,10 +151,10 @@ describe('[#3776] the poller leaves gemini\'s folder-trust question to the launc
     expect(sendPromptAnswer).not.toHaveBeenCalled();
   });
 
-  it('after the window, the cursor on 1. Trust folder is answered with the default `1` (nobody else will)', async () => {
-    expect(await tick('trust-dialog')).toBe('responded');
-    expect(sendPromptAnswer).toHaveBeenCalledTimes(1);
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+  it('after the window, the cursor on 1. Trust folder is left to a person (#3823)', async () => {
+    expect(await tick('trust-dialog')).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
   });
 
   it('after the window, a dismissed dialog above the restart line is still left alone', async () => {
@@ -160,13 +162,14 @@ describe('[#3776] the poller leaves gemini\'s folder-trust question to the launc
     expect(sendPromptAnswer).not.toHaveBeenCalled();
   });
 
-  it('negative control: in the window, the authentication picker after the restart is answered', async () => {
+  it('negative control: in the window, the authentication picker after the restart is a person\'s, not the launch\'s (#3823)', async () => {
     openLaunchWindow();
-    expect(await tick('after-enter-auth')).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    expect(await tick('after-enter-auth')).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
   });
 
-  it('in the window, an authentication picker drawn just under the dismissed dialog is answered', async () => {
+  it('in the window, an authentication picker drawn just under the dismissed dialog is a person\'s, not the launch\'s (#3823)', async () => {
     openLaunchWindow();
     // Synthetic: the restarting frame with a short picker under it, so the
     // dismissed dialog is still within the live rows.
@@ -177,8 +180,9 @@ describe('[#3776] the poller leaves gemini\'s folder-trust question to the launc
       '│   3. Vertex AI                                            │',
     ].join('\n');
     const raw = `${fs.readFileSync(path.join(LIVE, 'after-enter-restarting.txt'), 'utf-8').trimEnd()}\n${picker}\n`;
-    expect(await tickRaw(raw)).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    expect(await tickRaw(raw)).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
   });
 
   it('after the window, the cursor on Don\'t trust is still left alone', async () => {
@@ -228,15 +232,17 @@ describe('[#3776] the poller leaves gemini\'s folder-trust question to the launc
     it.each([
       ['options pushed down', pushedDown(live('trust-dialog'))],
       ['question reworded', reworded(live('trust-dialog'))],
-    ])('cursor on 1. Trust folder, %s: answered `1` after the window, left alone in it', async (_label, raw) => {
-      expect(await tickRaw(raw)).toBe('responded');
-      expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+    ])('cursor on 1. Trust folder, %s: left to a person after the window (#3823), to the launch in it', async (_label, raw) => {
+      expect(await tickRaw(raw)).toBe('no_answer');
+      expect(sendPromptAnswer).not.toHaveBeenCalled();
+      expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
 
       vi.clearAllMocks();
       clearPolicySuppressions();
       openLaunchWindow();
       expect(await tickRaw(raw)).toBe('no_answer');
       expect(sendPromptAnswer).not.toHaveBeenCalled();
+      expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('agent-launch-dialog');
     });
   });
 
@@ -252,14 +258,14 @@ describe('[#3776] the poller leaves gemini\'s folder-trust question to the launc
       '│   3. No, suggest changes (esc)       │',
       '╰──────────────────────────────────────╯',
     ].join('\n');
-    expect(await tickRaw(quoted)).toBe('responded');
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
-    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).not.toBe('agent-launch-dialog');
+    expect(await tickRaw(quoted)).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
   });
 
-  it('negative control: the authentication picker after the trust restart is answered as before', async () => {
-    expect(await tick('after-enter-auth')).toBe('responded');
-    expect(sendPromptAnswer).toHaveBeenCalledTimes(1);
-    expect(sendPromptAnswer.mock.calls[0][0].answer).toBe('1');
+  it('negative control: the authentication picker after the trust restart is left to a person (#3823)', async () => {
+    expect(await tick('after-enter-auth')).toBe('no_answer');
+    expect(sendPromptAnswer).not.toHaveBeenCalled();
+    expect(getLastPolicySuppression(WORKTREE_ID, 'gemini')?.reason).toBe('tool-not-supported');
   });
 });

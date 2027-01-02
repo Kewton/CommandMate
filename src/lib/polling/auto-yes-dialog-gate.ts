@@ -61,7 +61,9 @@
 import { normalizeFrame } from '@/lib/detection/tools/frame';
 import { isQuotedPrompt } from '@/lib/detection/tools/live-region';
 import { getToolStatusDetector } from '@/lib/detection/tools/registry';
-import type { CLIToolType } from '@/lib/cli-tools/types';
+import { isAutoYesUnsupported } from '@/config/auto-yes-support';
+import { CLI_TOOL_IDS, type CLIToolType } from '@/lib/cli-tools/types';
+import { createLogger } from '@/lib/logger';
 import type { DialogVerdict, NormalizedFrame } from '@/lib/detection/tools/types';
 import { detectPrompt, type PromptDetectionResult } from '@/lib/detection/prompt-detector';
 import { stripAnsi, stripBoxDrawing, buildDetectPromptOptions } from '@/lib/detection/cli-patterns';
@@ -72,20 +74,32 @@ import {
 import { readCommandCodeQuestionDialog } from '@/lib/detection/tools/command-code/dialog';
 import type { PromptData, PromptType } from '@/types/models';
 import { selectAllowOnceOption } from './auto-yes-option-effect';
+import {
+  STOPPED_BY_OPERATOR_SUPPRESSION_REASON,
+  TOOL_NOT_SUPPORTED_SUPPRESSION_REASON,
+} from './auto-yes-suppression-reason';
+import type { AutoYesNotAnsweringReason } from '@/types/auto-yes';
 import type { AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
+
+const logger = createLogger('lib/polling/auto-yes-dialog-gate');
 
 /**
  * What to do with a tool's measured dialog rules.
  *
  * - `enforce` — Auto-Yes fires only where `detectDialog` vouched for the frame.
  * - `legacy` — the pre-#1928 behaviour: the generic numbered-list inference is
- *   enough. This is the correct setting for a tool whose dialogs have not been
- *   read off its own frames.
+ *   enough. This is the correct row for a tool whose dialogs have not been
+ *   read off its own frames. Only the table below gives it: an operator cannot
+ *   ask for it (Issue #3823).
+ * - `stop` — Auto-Yes answers nothing of the tool (Issue #3823). Only an operator
+ *   gives it, through {@link AUTO_YES_DIALOG_GATE_ENV_VAR}.
  */
-export type AutoYesDialogGateMode = 'enforce' | 'legacy';
+export type AutoYesDialogGateMode = 'enforce' | 'legacy' | 'stop';
 
-/** Every accepted value of {@link AutoYesDialogGateMode}, for parsing and tests. */
-export const AUTO_YES_DIALOG_GATE_MODES: readonly AutoYesDialogGateMode[] = ['enforce', 'legacy'];
+/** What an operator may write for a tool in {@link AUTO_YES_DIALOG_GATE_ENV_VAR} (Issue #3823). */
+type AutoYesDialogGateSetting = 'enforce' | 'stop';
+
+const SETTINGS: readonly AutoYesDialogGateSetting[] = ['enforce', 'stop'];
 
 /**
  * The rollout state each tool ships in.
@@ -105,7 +119,11 @@ export const AUTO_YES_DIALOG_GATE_MODES: readonly AutoYesDialogGateMode[] = ['en
  * The rest are `legacy` because nobody has measured them:
  *
  * - `gemini` and `vibe-local` have no tool module at all
- *   (`createGenericStatusDetector`), so there is nothing to ask.
+ *   (`createGenericStatusDetector`), so there is nothing to ask. Auto-Yes does
+ *   not answer them (Issue #3823, `config/auto-yes-support`), and that is NOT
+ *   decided here: with no rules a mode changes nothing, and
+ *   {@link evaluateDialogPresence} reads these rows for History and for a
+ *   person's answer, which both still work.
  * - `antigravity` has a module, but its permission menu was measured only well
  *   enough to answer it (#999: an ASCII `>` cursor, a `↑/↓ Navigate` footer and
  *   no `press enter to confirm`), and the repository holds no live agy capture
@@ -163,34 +181,98 @@ export const AUTO_YES_DIALOG_GATE_DEFAULT_MODE: Readonly<
 };
 
 /**
- * The kill switch (§13.1 DR3-016).
+ * The operator's setting (§13.1 DR3-016).
  *
- * A comma-separated list of `<tool>=<mode>` pairs, with `*` for "every tool",
- * spelled exactly like `CM_DETECTION_IDLE_EVIDENCE`:
+ * A comma-separated list of `<tool>=<setting>` pairs, with `*` for "every tool":
  *
  * ```
- * CM_AUTOYES_DIALOG_GATE=codex=legacy    # one tool back to the pre-#1928 behaviour
- * CM_AUTOYES_DIALOG_GATE=*=legacy        # the whole gate off
+ * CM_AUTOYES_DIALOG_GATE=codex=stop             # Auto-Yes answers nothing of codex
+ * CM_AUTOYES_DIALOG_GATE=*=stop,claude=enforce  # nothing of any tool but claude
  * ```
  *
- * Read on every poll rather than at module load, for the same reason the
- * idle-evidence switch is: an operator whose unattended pipeline has stopped
- * answering prompts must be able to undo this without a redeploy, and a cached
- * read would put a restart between them and the incident.
+ * Issue #3823: `legacy` (the gate off, answering on the generic inference alone)
+ * is no longer one of them. An entry that says it is read as though it were not
+ * written, as is any other entry that cannot be read, and
+ * {@link warnOfIgnoredEntries} says so once.
+ *
+ * This module is the only reader of the variable. Read on every call; it is the
+ * server's environment, so a change takes effect when the server restarts.
  */
 export const AUTO_YES_DIALOG_GATE_ENV_VAR = 'CM_AUTOYES_DIALOG_GATE';
 
-function isMode(value: string): value is AutoYesDialogGateMode {
-  return (AUTO_YES_DIALOG_GATE_MODES as readonly string[]).includes(value);
+declare global {
+  // eslint-disable-next-line no-var -- a global can only be declared with `var`
+  var __autoYesDialogGateNoticeGiven: boolean | undefined;
+}
+
+/** How many ignored entries the notice names, and how much of each. */
+const MAX_NOTICED_ENTRIES = 10;
+const MAX_NOTICED_ENTRY_LENGTH = 80;
+
+/** One entry of the variable, fit for a log line: no control or format character, and short. */
+function entryForLog(entry: string): string {
+  // Cut before the characters are taken out too: an entry may be of any length.
+  const shown = entry.slice(0, MAX_NOTICED_ENTRY_LENGTH * 4).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+  return shown.length > MAX_NOTICED_ENTRY_LENGTH ? `${shown.slice(0, MAX_NOTICED_ENTRY_LENGTH)}…` : shown;
 }
 
 /**
- * Resolve one tool's gate mode.
+ * Say once which entries are not read (Issue #3823): a `legacy` left from before,
+ * or a misspelling — with `stop`, "I stopped it and it still answers".
+ *
+ * Once for the process, on `globalThis`: the server and the API routes each load
+ * a copy of this module (#2220).
+ */
+function warnOfIgnoredEntries(ignored: readonly string[]): void {
+  if (ignored.length === 0 || globalThis.__autoYesDialogGateNoticeGiven === true) return;
+  globalThis.__autoYesDialogGateNoticeGiven = true;
+  logger.warn('auto-yes:dialog-gate-entries-ignored', {
+    variable: AUTO_YES_DIALOG_GATE_ENV_VAR,
+    ignored: ignored.slice(0, MAX_NOTICED_ENTRIES).map(entryForLog),
+    ignoredCount: ignored.length,
+    message:
+      'These entries are read as though they were not written. legacy is no longer accepted. ' +
+      'Write <tool>=stop (or *=stop) to have Auto-Yes leave every confirmation to a person, or ' +
+      '<tool>=enforce; names and values are lower case. Restart the server after a change.',
+  });
+}
+
+/**
+ * What the operator set for `tool`, or null when nothing that can be read says so.
  *
  * Later entries win over earlier ones and a tool-specific entry beats `*` in
- * either order. An unparseable entry is ignored rather than thrown: this runs on
- * the Auto-Yes polling path, and a typo in an env var must not take the poller
- * down.
+ * either order. An entry that cannot be read is ignored rather than thrown, and
+ * takes nothing away from the ones before it: this runs on the Auto-Yes polling
+ * path, and a typo in an env var must not take the poller down.
+ *
+ * @param tool - Undefined when the caller does not know the tool: only `*` is read
+ */
+function readSetting(tool: CLIToolType | undefined, env: NodeJS.ProcessEnv): AutoYesDialogGateSetting | null {
+  const raw = env[AUTO_YES_DIALOG_GATE_ENV_VAR];
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+
+  let wildcard: AutoYesDialogGateSetting | null = null;
+  let specific: AutoYesDialogGateSetting | null = null;
+  const ignored: string[] = [];
+  for (const entry of raw.split(',')) {
+    if (entry.trim() === '') continue;
+    const [rawKey, rawValue] = entry.split('=');
+    const key = rawKey.trim();
+    const value = SETTINGS.find((setting) => setting === rawValue?.trim());
+    if (value === undefined || (key !== '*' && !(CLI_TOOL_IDS as readonly string[]).includes(key))) {
+      ignored.push(entry.trim());
+      continue;
+    }
+    if (key === '*') wildcard = value;
+    else if (key === tool) specific = value;
+  }
+  warnOfIgnoredEntries(ignored);
+  return specific ?? wildcard;
+}
+
+/**
+ * Resolve one tool's gate mode: what the operator set ({@link readSetting}), else
+ * the table's row.
  *
  * @param tool - CLI tool to resolve for
  * @param env - Environment to read; injectable for tests
@@ -199,23 +281,35 @@ export function resolveAutoYesDialogGateMode(
   tool: CLIToolType,
   env: NodeJS.ProcessEnv = process.env,
 ): AutoYesDialogGateMode {
-  const raw = env[AUTO_YES_DIALOG_GATE_ENV_VAR];
-  let wildcard: AutoYesDialogGateMode | null = null;
-  let specific: AutoYesDialogGateMode | null = null;
+  return readSetting(tool, env) ?? AUTO_YES_DIALOG_GATE_DEFAULT_MODE[tool] ?? 'legacy';
+}
 
-  if (typeof raw === 'string' && raw.trim() !== '') {
-    for (const entry of raw.split(',')) {
-      const [rawKey, rawValue] = entry.split('=');
-      if (rawValue === undefined) continue;
-      const key = rawKey.trim();
-      const value = rawValue.trim();
-      if (!isMode(value)) continue;
-      if (key === '*') wildcard = value;
-      else if (key === tool) specific = value;
-    }
-  }
+/**
+ * Whether the operator stopped Auto-Yes's answers for `tool` (Issue #3823).
+ *
+ * Asked wherever Auto-Yes would answer without a person: the poller's tick, the
+ * resolver (so the last look before a key as well), the permission requests and
+ * `prompt --json`. Not asked for a person's own answer, for History, or for what
+ * the launch confirms.
+ *
+ * @param tool - Undefined when the caller does not know the tool: only `*` is read
+ */
+export function isAutoYesStoppedByOperator(
+  tool: CLIToolType | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return readSetting(tool, env) === 'stop';
+}
 
-  return specific ?? wildcard ?? AUTO_YES_DIALOG_GATE_DEFAULT_MODE[tool] ?? 'legacy';
+/**
+ * Why an Auto-Yes that is on answers nothing of `tool` whatever its contract says,
+ * or undefined when it does (Issue #3823). The one source of `notAnswering` on
+ * the API, and so of every badge: no screen reads the variable. A tool that is
+ * not supported says that first, as the poller does.
+ */
+export function autoYesNotAnsweringReason(tool: CLIToolType): AutoYesNotAnsweringReason | undefined {
+  if (isAutoYesUnsupported(tool)) return TOOL_NOT_SUPPORTED_SUPPRESSION_REASON;
+  return isAutoYesStoppedByOperator(tool) ? STOPPED_BY_OPERATOR_SUPPRESSION_REASON : undefined;
 }
 
 /** The gate's answer for one frame. */
@@ -254,7 +348,7 @@ const GATED_PROMPT_TYPE: PromptType = 'multiple_choice';
  *   paths. Or (Issue #3183) the `NormalizedFrame` the poller built ONCE from
  *   the raw capture for this tick — the same object its prompt reading used, so
  *   both read one live region; that is what the poller passes.
- * @param env - Environment to read the kill switch from; injectable for tests
+ * @param env - Environment to read the operator's setting from; injectable for tests
  */
 export function evaluateAutoYesDialogGate(
   cliToolId: CLIToolType,
@@ -269,6 +363,10 @@ export function evaluateAutoYesDialogGate(
   // history-save and `/prompt-response` paths judge a frame the same way this
   // one does instead of re-deriving the rollout table.
   const mode = resolveAutoYesDialogGateMode(cliToolId, env);
+  // Issue #3823: the poller has left the prompt alone before it asks. This is for
+  // the sender, which asks again over the screen it reads right before a key.
+  if (mode === 'stop') return { allowed: false, dialog: null, mode, gated: true };
+
   const presence = promptType === 'yes_no'
     ? judgeYesNoPresence(cliToolId, cleanOutput, mode)
     : judgeDialogPresence(cliToolId, promptType, cleanOutput, mode);
@@ -388,7 +486,7 @@ export const AUTO_YES_QUESTION_DIALOG_KINDS: ReadonlySet<string> = new Set(['que
  * - null — not a question (a permission, a yes/no, a list).
  *
  * The picker is judged WITHOUT the dialog gate (#3863): the gate's mode
- * (`enforce` / `legacy`, and the `CM_AUTOYES_DIALOG_GATE` kill switch) says
+ * (`enforce` / `legacy`, and an operator's `CM_AUTOYES_DIALOG_GATE`) says
  * whether a frame's numbered list may be answered at all, not whether it is a
  * question, so `legacy` does not turn a question into something Auto-Yes
  * answers under `careful`. Claude's dialog kind `ask_user` is not evidence:
@@ -476,7 +574,7 @@ export const QUESTION_EVIDENCE_UNREAD_TOOLS: ReadonlySet<CLIToolType> = new Set<
  *
  * The reading #3822 first shipped: a question only where the tool's own rules
  * ran. Since Issue #3863 the poller reads {@link classifyAutoYesQuestion},
- * which judges the picker without the gate (so the kill switch and the
+ * which judges the picker without the gate (so the operator's setting and the
  * `legacy` tools do not change how a question is treated); this stays the
  * gated half of that reading.
  *
@@ -493,9 +591,9 @@ export function isAutoYesQuestionPrompt(promptData: PromptData, gate: AutoYesDia
  *
  * The same rollout table, the same `hasDialogRules` cross-check and the same
  * `detectDialog` seam Auto-Yes reads — and deliberately NOT the same env var.
- * `CM_AUTOYES_DIALOG_GATE` is the kill switch for *answering* prompts without a
- * human: an operator who sets it because their unattended pipeline stopped
- * replying is saying nothing at all about which rows belong in History, and
+ * `CM_AUTOYES_DIALOG_GATE` is about *answering* prompts without a human: an
+ * operator who sets it (`stop`, Issue #3823: nothing is answered for them) is
+ * saying nothing at all about which rows belong in History, and
  * letting that flag also decide what gets stored would make the chat surface's
  * contents depend on an Auto-Yes setting. So this reads
  * {@link AUTO_YES_DIALOG_GATE_DEFAULT_MODE} directly.

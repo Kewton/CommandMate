@@ -94,23 +94,37 @@ export interface WorktreeDetailRefactoredProps {
 /**
  * Issue #2498: "this screen is stale and we are still trying".
  *
- * Deliberately an overlay (`fixed`, out of normal flow) rather than a strip
- * inserted into the layout: the PC and mobile shells below both size their
- * children against a full-height flex column, and a banner that consumed a row
- * would shift the terminal every time a phone dipped out of signal. Floating it
- * keeps the fix to what it claims to be — the screen underneath, composer draft
- * included, does not move at all.
+ * Deliberately an overlay rather than a strip inserted into the layout: the PC
+ * and mobile shells below both size their children against a full-height flex
+ * column, and a banner that consumed a row would shift the terminal every time
+ * a phone dipped out of signal.
+ *
+ * Issue #5040: it floats from a zero-height marker placed where the body
+ * starts, not from the top of the viewport, where it sat on the header. Rows
+ * added above (repository tabs, branch warning, safe area, connection line)
+ * push the marker down with them. `positionClassName` clears what the body
+ * itself has at its top. Click-through, and `z-30`: below the drawers (`z-50`)
+ * and below the header's folded-tools list (`z-40`), which it would otherwise
+ * cover, being drawn after it.
  */
-const ReconnectingBanner = memo(function ReconnectingBanner({ label }: { label: string }) {
+const ReconnectingBanner = memo(function ReconnectingBanner({
+  label,
+  positionClassName,
+}: {
+  label: string;
+  positionClassName: string;
+}) {
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      data-testid="worktree-detail-reconnecting-banner"
-      className="fixed top-2 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-warning-border bg-warning-subtle px-3 py-1 text-xs text-warning-foreground shadow-sm"
-    >
-      <Spinner size="xs" />
-      <span>{label}</span>
+    <div className="relative h-0 flex-shrink-0">
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="worktree-detail-reconnecting-banner"
+        className={`pointer-events-none absolute z-30 flex items-center gap-2 whitespace-nowrap rounded-full border border-warning-border bg-warning-subtle px-3 py-1 text-xs text-warning-foreground shadow-sm ${positionClassName}`}
+      >
+        <Spinner size="xs" />
+        <span>{label}</span>
+      </div>
     </div>
   );
 });
@@ -303,6 +317,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     autoYesEnabled,
     autoYesExpiresAt,
     autoYesBlockedByContract,
+    autoYesNotAnswering,
     autoYesReleasedByRestart,
     autoYesAnswerMode,
     autoYesStateMap,
@@ -376,6 +391,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     isReconnecting,
     isSelectionListActive,
     isPagerActive,
+    promptScreenUnreadable,
     promptAnswerable,
     promptAutoYesEnterSent,
     promptAutoYesDecision,
@@ -846,11 +862,18 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
       // holder (`HandoffPageOwnerContext`): their 401 reaches the hand-off gateway.
       <HandoffPageOwnerContext.Provider value={handoffOwner}>
       <ChatFileLinkProvider value={chatFileLinkScope}>
-        {/* Issue #2498: overlay, so a poll failing mid-session never reflows
-            the split below it. */}
-        {isReconnecting && <ReconnectingBanner label={tCommon('connection.reconnecting')} />}
         {/* Issue #755: PC desktop layout extracted to WorktreeDetailDesktop. */}
         <WorktreeDetailDesktop
+          // Issue #2498: overlay, so a poll failing mid-session never reflows
+          // the split. Issue #5040: below the split's title bar and search bar.
+          reconnectingBanner={
+            isReconnecting ? (
+              <ReconnectingBanner
+                label={tCommon('connection.reconnecting')}
+                positionClassName="top-32 left-1/2 -translate-x-1/2"
+              />
+            ) : null
+          }
           worktreeId={worktreeId}
           worktree={worktree}
           worktreeName={worktreeName}
@@ -971,9 +994,6 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
             file-path routing (and the worktree root the transcript normalizes
             against) arrives over this scope instead. */}
         <ChatFileLinkProvider value={chatFileLinkScope}>
-          {/* Issue #2498: see the PC branch — the phone is the case this was
-              written for, and the shell below is height-critical. */}
-          {isReconnecting && <ReconnectingBanner label={tCommon('connection.reconnecting')} />}
           <div
             className="flex flex-col overflow-hidden"
             style={{ height: viewportHeight != null ? `${viewportHeight}px` : '100%' }}
@@ -1132,6 +1152,15 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
               </button>
             </div>
 
+            {/* Issue #2498: see the PC branch — the phone is the case this was
+                written for, and this shell is height-critical. Issue #5040:
+                left, clear of the surface pill and the search bar. */}
+            {isReconnecting && (
+              <ReconnectingBanner
+                label={tCommon('connection.reconnecting')}
+                positionClassName="top-9 left-2"
+              />
+            )}
             {/* Issue #1166: `flex-1 min-h-0 overflow-y-auto` — the only element that
                 absorbs the flex column's remaining space and scrolls internally, so
                 the fixed-height header/tabs/composer/tab bar keep their size when the
@@ -1324,6 +1353,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                       inline
                       showToolName={false}
                       blockedByContract={autoYesBlockedByContract}
+                      notAnswering={autoYesNotAnswering}
                       releasedByRestart={autoYesReleasedByRestart}
                       answerMode={autoYesAnswerMode}
                       // Issue #4456: a refusal belongs to the active instance.
@@ -1373,6 +1403,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                 onSwitchToDirectInput={activeSessionRunning ? handleStuckSwitchToDirectInput : undefined}
                 answerable={promptAnswerable}
                 autoYesEnterSent={promptAutoYesEnterSent}
+                screenUnreadable={promptScreenUnreadable}
               />
             )}
 

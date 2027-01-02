@@ -1758,10 +1758,13 @@ export const ChatTranscript = memo(function ChatTranscript({
           strip stays the one place the bar lives.
 
           [#2823] `searchBarTopClassName` lowers the strip on the phone, so the
-          bar opens below the surface pill rather than under it. */}
+          bar opens below the surface pill rather than under it.
+
+          [#4942] Capped to the transcript (with `min-w-0` below), so the bar's
+          input shrinks in a narrow split instead of running out to the left. */}
       <div
         ref={cornerRef}
-        className={`pointer-events-none absolute right-2 ${searchBarTopClassName} z-10 flex items-start justify-end gap-1`}
+        className={`pointer-events-none absolute right-2 ${searchBarTopClassName} z-10 flex max-w-[calc(100%-1rem)] items-start justify-end gap-1`}
       >
         {!isSearchOpen && !hideCornerControls && (
           <div className="pointer-events-auto">
@@ -1793,7 +1796,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           </div>
         )}
         {(isSearchOpen || !hideCornerControls) && (
-          <div className="pointer-events-auto">
+          <div className="pointer-events-auto min-w-0">
             {isSearchOpen ? (
               <HistorySearchBar
                 query={searchQuery}

@@ -9,9 +9,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { setActiveSessionNamespace } from '@/lib/cli-tools/session-name';
 import { OPENCODE_PORT_RANGE } from '@/lib/hooks/sources/opencode/ports';
 import {
   OPENCODE_V2_PORT_RANGE,
@@ -30,7 +31,10 @@ import {
   listOpencodeV2PasswordKeys,
   opencodeV2FileStem,
   opencodeV2KeyOfFileStem,
+  opencodeV2KeyOf,
   readOpencodeV2Password,
+  readOpencodeV2PasswordByKey,
+  readOpencodeV2PasswordOwnership,
   removeOpencodeV2Password,
   writeOpencodeV2Password,
 } from '@/lib/hooks/sources/opencode-v2/secrets';
@@ -40,6 +44,22 @@ import {
 } from '@/lib/hooks/sources/opencode-v2/source';
 import { renderAgentLaunchCommand, resolveAgentLaunchEnv } from '@/lib/hooks/sources/launch-command';
 import type { AgentInstanceRef } from '@/lib/hooks/sources/types';
+
+const fsCalls = vi.hoisted(() => ({
+  /** Target and options of every `writeFileSync`. Never the data. */
+  writes: [] as { path: string; options: unknown }[],
+}));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const replaced = {
+    writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
+      fsCalls.writes.push({ path: String(args[0]), options: args[2] });
+      actual.writeFileSync(...args);
+    }) as typeof actual.writeFileSync,
+  };
+  return { ...actual, ...replaced, default: { ...actual, ...replaced } };
+});
 
 let dir: string;
 const target: AgentInstanceRef = {
@@ -60,6 +80,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setActiveSessionNamespace(null);
   resetOpencodeV2PortAssignments();
   vi.unstubAllEnvs();
   removeTempDir(join(dir, '..'));
@@ -171,6 +192,93 @@ describe('D3: the password file', () => {
     expect(stem).not.toContain('/');
     expect(stem).not.toContain('..');
     expect(opencodeV2KeyOfFileStem(stem)).toBe('../x/..:opencode-v2');
+  });
+});
+
+describe('the password file says whose it is (Issue #5062)', () => {
+  const NS = 'a1b2c3d4';
+  const OTHER_NS = '0f0f0f0f';
+  const key = opencodeV2KeyOf(target);
+
+  /** Whether the whole file has this form. A boolean, so a failure prints no password. */
+  function fileMatches(form: RegExp): boolean {
+    return form.test(readFileSync(getOpencodeV2PasswordFilePath(target), 'utf8'));
+  }
+
+  it('row 13: writes the password, then the mark, and nothing else — 0600, also over an old file', () => {
+    setActiveSessionNamespace(NS);
+    for (let launch = 0; launch < 2; launch += 1) {
+      const path = writeOpencodeV2Password(target);
+      expect(fileMatches(/^[A-Za-z0-9_-]{43,}\nowner=a1b2c3d4\n$/)).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('row 13: writes the password alone while there is no namespace', () => {
+    const path = writeOpencodeV2Password(target);
+    expect(fileMatches(/^[A-Za-z0-9_-]{43,}\n$/)).toBe(true);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it('row 13: creates the file 0600 in one exclusive write', () => {
+    // The `chmod` after it gives the same mode, so only the call can tell that
+    // the file was never readable by others.
+    setActiveSessionNamespace(NS);
+    fsCalls.writes.length = 0;
+    const path = writeOpencodeV2Password(target);
+    expect(fsCalls.writes).toEqual([{ path, options: { mode: 0o600, flag: 'wx' } }]);
+  });
+
+  it('row 14: both readers of the password take the first line only', () => {
+    setActiveSessionNamespace(NS);
+    writeOpencodeV2Password(target);
+    const firstLine = readFileSync(getOpencodeV2PasswordFilePath(target), 'utf8').split('\n')[0];
+    expect(firstLine.length).toBeGreaterThanOrEqual(43);
+    expect(readOpencodeV2Password(target) === firstLine).toBe(true);
+    expect(readOpencodeV2PasswordByKey(key) === firstLine).toBe(true);
+  });
+
+  it('tells our own file from another server’s, and from everyone’s when there is no namespace', () => {
+    setActiveSessionNamespace(NS);
+    writeOpencodeV2Password(target);
+    expect(readOpencodeV2PasswordOwnership(key).owner).toBe('own');
+    setActiveSessionNamespace(OTHER_NS);
+    expect(readOpencodeV2PasswordOwnership(key).owner).toBe('other');
+    setActiveSessionNamespace(null);
+    expect(readOpencodeV2PasswordOwnership(key).owner).toBe('other');
+  });
+
+  it('answers `none` for a file without a mark, a missing one and an unreadable one', () => {
+    writeOpencodeV2Password(target);
+    setActiveSessionNamespace(NS);
+    expect(readOpencodeV2PasswordOwnership(key).owner).toBe('none');
+    expect(readOpencodeV2PasswordOwnership(opencodeV2KeyOf(alias))).toEqual({ owner: 'none', stamp: null });
+    mkdirSync(getOpencodeV2PasswordFilePath(alias));
+    expect(readOpencodeV2PasswordOwnership(opencodeV2KeyOf(alias)).owner).toBe('none');
+  });
+
+  it('stamps the file: the same until it is written again, to the nanosecond', () => {
+    setActiveSessionNamespace(NS);
+    const path = writeOpencodeV2Password(target);
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    const first = readOpencodeV2PasswordOwnership(key).stamp;
+    expect(first).not.toBeNull();
+    expect(readOpencodeV2PasswordOwnership(key).stamp).toBe(first);
+    expect(first).toBe(
+      `${statSync(path, { bigint: true }).ino}:${statSync(path, { bigint: true }).mtimeNs}`
+    );
+    writeOpencodeV2Password(target);
+    expect(readOpencodeV2PasswordOwnership(key).stamp).not.toBe(first);
+  });
+
+  it('row 15: answers an owner and a stamp, with no password, key or namespace in them', () => {
+    setActiveSessionNamespace(NS);
+    writeOpencodeV2Password(target);
+    const password = readOpencodeV2Password(target) as string;
+    const answer = readOpencodeV2PasswordOwnership(key);
+    expect(Object.keys(answer).sort()).toEqual(['owner', 'stamp']);
+    const said = JSON.stringify(answer);
+    for (const kept of [password, target.worktreeId, dir, NS]) expect(said.includes(kept)).toBe(false);
   });
 });
 

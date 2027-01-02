@@ -268,7 +268,15 @@ of the agent**, not of how you set the toggle.
 | Route | What you see on screen | Agents |
 |-------|------------------------|--------|
 | **Hook approval** | The confirmation dialog **never appears**. The agent asks CommandMate before it runs the tool and proceeds straight away once allowed | Claude / Codex / Copilot / Antigravity (OpenCode does the same thing over SSE rather than hooks) |
-| **Screen-based (TUI numbered response)** | The confirmation dialog **is drawn on the terminal surface**, then a few seconds later it is answered automatically and disappears | **Command Code** / Gemini / Vibe-Local |
+| **Screen-based (TUI numbered response)** | The confirmation dialog **is drawn on the terminal surface**, then a few seconds later it is answered automatically and disappears | **Command Code** |
+| **Not supported** (Issue #3823) | Auto Yes answers no confirmation. **"Not supported"** shows next to the toggle, ON or OFF. You answer Gemini's from the answer panel or on the terminal surface (including two Auto Yes used to answer: a trust confirmation that appears after the launch, and the choice of sign-in method). Vibe-Local is started with the setting that runs without confirming (`-y`) | Gemini / Vibe-Local |
+
+On a tool the server's settings stop (the environment variable `CM_AUTOYES_DIALOG_GATE=<tool>=stop`), Auto Yes answers no
+confirmation even while ON (Issue #3823). While it is ON, **"Stopped (server setting)"** shows next to the toggle, in place of
+the answer mode and the contract's label. You answer the confirmations from the answer panel or on the terminal surface. Neither
+the dialog shown before turning it ON nor the line in the new-task screen that says it is ON says that the tool is stopped.
+To undo it, change the setting and restart the server
+([how to write it, and the retired `legacy`](./cli-operations-guide.md#stopping-automatic-answers-cm_autoyes_dialog_gate-issue-3823)).
 
 **Command Code cannot use hook approval, structurally.** It tells CommandMate that it is about to run
 a tool only **after** the permission dialog has been answered — by then the dialog is gone, so the
@@ -452,8 +460,9 @@ Rename, reorder and delete in the **"Agent"** tool right after the header's iden
 
 - A branch holds **1 to 10** of them (the last one cannot be deleted)
 - **Choosing Antigravity shows a usage notice** (Issue #4438: the PC "+" form, and "Add instance" on PC and mobile). Section 6 of the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) and the [official FAQ](https://antigravity.google/docs/faq) restrict using it through third-party software or agents on consumer plans (a caution from the terms as of 2026-11-16). The notice is guidance and does not stop the add. After **Close**, that browser does not show it again (it is remembered per browser, and shown again when that cannot be read). The CLI's notice has a different unit: once per CLI environment, shown again when the terms' check date changes, on stderr only. The CLI records it in `antigravity-notice.json` under `~/.commandmate` for a global install, or in the CLI package's root for a local run (from a checkout of the repository); the place is not decided by the working directory (cwd). The API-key / Gemini Enterprise declaration is the server's environment variable `CM_ANTIGRAVITY_USAGE` and cannot be changed from the screen (the server needs a restart after it changes). See the [README](../../../README.md#before-you-use-antigravity-agy). An AI asks agy only through the CLI's `ask --headless` ([Headless ask](./cli-operations-guide.md#headless-ask---headless-issue-4698) in the CLI operations guide)
-- **Auto Yes behaves differently per agent.** Command Code / Gemini / Vibe-Local only have
-  the screen-based route (the dialog is drawn once, then answered automatically). See
+- **Auto Yes behaves differently per agent.** Command Code only has
+  the screen-based route (the dialog is drawn once, then answered automatically). Gemini / Vibe-Local are not
+  supported: Auto Yes answers none of their confirmations. See
   [Approval Routes Differ by Agent](#approval-routes-differ-by-agent)
 - These sessions all appear in the [Sessions N ▾] list at the right end of the header (N counts them all. The session on screen comes first, marked "Showing", and also follows "repository › branch ›" on the left of the header)
 

@@ -17,6 +17,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
   checkWorktreeSessionOwnership: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
 }));
@@ -42,7 +45,8 @@ let failAfter: { at: 'text' | 'enter'; delivery: 'not-started' | 'indeterminate'
 vi.mock('@/lib/tmux/tmux', () => ({
   // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
   readPaneForeground: async () => 'other' as const,
-  capturePane: vi.fn(async () => ''),
+  // Issue #5044: the pane shows the prompt this tick's reading gives, for the read right before the first key.
+  capturePane: vi.fn(async () => (screen.prompt === null ? '' : `${(screen.prompt as PromptData).approvalTarget}\n`)),
   sendKeys: vi.fn(async (_session: string, keys: string, enter = true) => {
     const key = enter ? `${keys}<Enter>` : keys;
     const fail = failNext;
@@ -69,7 +73,11 @@ vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
-vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
+// Issue #5044: only the invalidation is stood in for; the rows read again right before the first key are cut by the real `sliceOutput`.
+vi.mock('@/lib/tmux/tmux-capture-cache', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tmux/tmux-capture-cache')>()),
+  invalidateCache: vi.fn(),
+}));
 vi.mock('@/lib/cli-tools/manager', () => ({
   CLIToolManager: {
     getInstance: () => ({
@@ -151,6 +159,7 @@ import {
   resetAutoYesConfirmationLedgerForTests,
   setAutoYesLedgerClockTimersForTests,
 } from '@/lib/polling/auto-yes-confirmation-ledger';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const WORKTREE_ID = 'wt-3880-manual';
 const T0 = new Date('2026-10-24T12:00:00.000Z').getTime();
@@ -161,7 +170,8 @@ const proceed = (command: string): PromptData => ({
   question: 'Do you want to proceed?',
   status: 'pending',
   options: ['yes', 'no'],
-  approvalTarget: command,
+  // Issue #5044: as the real reading of that screen has it.
+  approvalTarget: `${command}\n\nDo you want to proceed? (y/n)`,
 });
 
 function pollerState(): AutoYesPollerState {
@@ -200,10 +210,8 @@ async function personAnswers(prompt: PromptData): Promise<number> {
   return response.status;
 }
 
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   db = new Database(':memory:');
   runMigrations(db);
   vi.clearAllMocks();
@@ -225,8 +233,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   vi.restoreAllMocks();
   clearAllPollerStates();
   clearManualAnswers();

@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach, onTestFinished } from 'vitest';
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 // Issue #2865: the poller answers only a session created in the worktree's own
 // directory. Ownership itself is covered by tests/unit/tmux/session-ownership.test.ts.
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
@@ -43,6 +46,7 @@ import {
   AUTO_STOP_ERROR_THRESHOLD,
 } from '@/config/auto-yes-config';
 import { buildClaude1000RowPermissionFrame } from '../../fixtures/claude-1000-row-prompt';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 // Mock modules for pollAutoYes testing (Issue #161)
 vi.mock('@/lib/session/cli-session', () => ({
@@ -54,9 +58,20 @@ vi.mock('@/lib/polling/response-poller', () => ({
 vi.mock('@/lib/realtime/terminal-broadcast', () => ({
   broadcastTerminalSnapshotAfterInteraction: vi.fn().mockResolvedValue(undefined),
 }));
+/**
+ * Issue #5044: the pane as it is read again right before the first key. A poll
+ * reads its screen with `captureSessionOutput`, and the pane still shows that; a
+ * tick handed its screen directly has the same screen put here.
+ */
+const pane = vi.hoisted(() => ({ shows: null as string | null }));
 vi.mock('@/lib/tmux/tmux', () => ({
   // Issue #4303 review P2: the agent holds the pane (a reader that cannot be read is refused).
   readPaneForeground: async () => 'other' as const,
+  capturePane: async () => {
+    if (pane.shows !== null) return pane.shows;
+    const { captureSessionOutput } = await import('@/lib/session/cli-session');
+    return vi.mocked(captureSessionOutput).mock.results.at(-1)?.value ?? '';
+  },
   sendKeys: vi.fn(),
   sendSpecialKeys: vi.fn(),
 }));
@@ -82,17 +97,13 @@ vi.mock('@/lib/db/db-instance', () => ({
  * own dialog detector does not vouch for — the bare `Do you want to proceed?
  * (y/n)` these tests use as a stand-in prompt. What they pin is the poller's
  * machinery (duplicate prevention, the retry window, the cooldown, the send,
- * the stop condition), not the gate, so each one runs claude under the kill
- * switch's `legacy`, the setting an operator restores the old answer with.
+ * the stop condition), not the gate, so each one runs claude with the gate
+ * taken off (`ungated-dialog-gate`, #3823).
  * The gate's refusal itself: tests/unit/polling/auto-yes-generic-yes-no-3822.test.ts.
  */
 function useLegacyClaudeDialogGate(): void {
-  const original = process.env.CM_AUTOYES_DIALOG_GATE;
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
-  onTestFinished(() => {
-    if (original === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-    else process.env.CM_AUTOYES_DIALOG_GATE = original;
-  });
+  takeOffDialogGate('claude');
+  onTestFinished(() => putBackDialogGate());
 }
 
 describe('auto-yes-manager', () => {
@@ -100,6 +111,7 @@ describe('auto-yes-manager', () => {
     clearAllAutoYesStates();
     clearAllPollerStates();
     vi.restoreAllMocks();
+    pane.shows = null;
   });
 
   afterEach(() => {
@@ -1690,6 +1702,7 @@ describe('auto-yes-manager', () => {
       const pollerState = createTestPollerState();
       globalThis.__autoYesPollerStates?.set('test-wt-1167:claude', pollerState);
       const frame = buildClaude1000RowPermissionFrame();
+      pane.shows = frame;
 
       expect(await detectAndRespondToPrompt('test-wt-1167', pollerState, 'claude', frame))
         .toBe('responded');
@@ -1754,6 +1767,7 @@ describe('auto-yes-manager', () => {
       globalThis.__autoYesPollerStates?.set('test-wt-retry:claude', pollerState);
 
       const promptOutput = 'Do you want to proceed? (y/n)';
+      pane.shows = promptOutput;
 
       const result = await detectAndRespondToPrompt(
         'test-wt-retry',
@@ -1782,6 +1796,7 @@ describe('auto-yes-manager', () => {
       globalThis.__autoYesPollerStates?.set('test-wt-respond:claude', pollerState);
 
       const promptOutput = 'Do you want to proceed? (y/n)';
+      pane.shows = promptOutput;
 
       const result = await detectAndRespondToPrompt(
         'test-wt-respond',
@@ -1810,6 +1825,7 @@ describe('auto-yes-manager', () => {
       globalThis.__autoYesPollerStates?.set('test-wt-mc-respond:claude', pollerState);
 
       const promptOutput = 'Select an option:\n\u276F 1. Yes\n  2. No';
+      pane.shows = promptOutput;
 
       const result = await detectAndRespondToPrompt(
         'test-wt-mc-respond',
@@ -1838,6 +1854,7 @@ describe('auto-yes-manager', () => {
       globalThis.__autoYesPollerStates?.set('test-wt-err:claude', pollerState);
 
       const promptOutput = 'Do you want to proceed? (y/n)';
+      pane.shows = promptOutput;
 
       const result = await detectAndRespondToPrompt(
         'test-wt-err',

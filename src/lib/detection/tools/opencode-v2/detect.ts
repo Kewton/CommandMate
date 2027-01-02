@@ -13,7 +13,8 @@
  *  - a dialog's title row (`Select variant … esc`, the model / variant
  *    pickers, Commands, Sessions, Select agent) anywhere on the pane
  *    → `waiting` (Issue #2971);
- *  - the footer's `esc interrupt` hint → `running`;
+ *  - the footer's `esc interrupt` hint, or its progress mark right under the
+ *    composer's border (a narrow footer, Issue #4705) → `running`;
  *  - the completion row (`Build · <model> · 3.5s · 11.2 tok/s`, or the same row
  *    ending in `· interrupted`) as the last transcript row → `ready` (Issue #2965,
  *    #4161);
@@ -225,7 +226,10 @@ export const opencodeV2StatusDetector = createToolStatusDetector({
   },
 
   afterThinking(frame): ToolStatusVerdict | null {
-    if (detectThinking('opencode-v2', frame.lastLines)) {
+    // Issue #4705: the capture itself, not `lastLines`, which ends at Claude's
+    // confirmation footer when a reply holds one and so loses the box under it.
+    // The rule reads the bottom of the text only.
+    if (detectThinking('opencode-v2', stripAnsi(frame.raw))) {
       return positiveVerdict('running', STATUS_REASON.THINKING_INDICATOR);
     }
 

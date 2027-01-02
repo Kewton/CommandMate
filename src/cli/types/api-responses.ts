@@ -1506,6 +1506,13 @@ export interface AutoYesSetResult {
    * reason `resolvedBy` above is.
    */
   contractPolicy?: AutoYesContractPolicy | null;
+  /**
+   * Issue #3823: why the grant answers nothing whatever the contract says —
+   * `tool-not-supported` for a tool Auto-Yes does not support,
+   * `stopped-by-operator` for one the server's settings stop. Absent
+   * otherwise, and from a server older than it, which says nothing either way.
+   */
+  notAnswering?: string;
 }
 
 /** Mirrors: src/lib/polling/auto-yes-policy.ts ContractPolicySummary [Issue #3723]. */
@@ -1539,6 +1546,8 @@ export interface AutoYesStatesResponse {
     enabled: boolean;
     expiresAt: number | null;
     blockedByContract?: boolean;
+    /** Issue #3823: as `AutoYesSetResult.notAnswering`, on an armed instance. */
+    notAnswering?: string;
     /**
      * Issue #3730: on a disabled instance, `server-restart` when the last
      * server restart released its grant. Omitted otherwise and by older servers.

@@ -29,7 +29,7 @@
 
 **ワーカーへの依頼文を書く前**
 - 同じ種類の指摘の一覧（例: `workspace/orchestration/same-kind-findings.md`）を読み、出たことのある種類は最初から不変条件として書く
-- ワーカーの自己確認は、リポジトリの契約・依頼文の雛形が定めるものにする（例: CommandMate の `scripts/orchestrate/templates/goal.md` の「確認に使うコマンド」と最後の `IMPL_COMPLETED` の行）。削らず、足さない。ワーカーに、task を裁定する検証（例: `commandmate verify`）を流させない。`--gates` で狭めた run でも、紐づく task の状態を動かす
+- ワーカーの自己確認は、リポジトリの契約・依頼文の雛形が定めるものにする（例: CommandMate の `scripts/orchestrate/templates/goal.md` の「確認に使うコマンド」と最後の `IMPL_COMPLETED` の行）。削らず、足さない。ワーカーに、task を裁定する検証（例: `commandmate verify`）を流させない。`--gates` で狭めた物も流させない。契約が求める全部のゲートを含む run は、紐づく task の状態を動かす
 
 **重い検証（排他のロックを取るもの）を手で始めるとき**
 - そのリポジトリの運用文書の順番の手順に従う。急ぐ Issue があって PM から控えの指示が出ている間は、その指示に従う（走っているものを止める・取り消すのは運用文書の手順と承認に従う）

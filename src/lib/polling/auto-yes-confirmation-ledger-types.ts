@@ -345,6 +345,8 @@ const WITHHOLD_REASONS: Record<LedgerWithholdReason, true> = {
   'allow-once-unidentified': true,
   'recommended-option-unidentified': true,
   'no-hook-receipt': true,
+  'tool-not-supported': true,
+  'stopped-by-operator': true,
   'send-failed': true,
   'send-no-keys': true,
   'foreign-session': true,

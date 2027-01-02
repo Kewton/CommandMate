@@ -49,6 +49,7 @@ import {
   hasSession,
   capturePane,
   sendKeys,
+  sendSpecialKey,
   sendSpecialKeys,
   killSession,
   exactTarget,
@@ -59,6 +60,8 @@ import {
   isOpencodeV2ComposerVisible,
   stripAnsi,
 } from '../detection/cli-patterns';
+import { detectOpenCodeModalOverlay } from '../detection/opencode-modal-overlay';
+import { visibleWidth } from '../detection/terminal-columns';
 import { readOpencodeV2ModelRow } from '@/lib/detection/tools/opencode-v2/patterns';
 import { sendMessageWithSubmitVerification } from './submit-verified-sender';
 import type { InputReadiness } from './submit-verified-sender-shared';
@@ -97,7 +100,15 @@ import {
   reserveOpencodeV2Server,
   resumeOpencodeV2EventStream,
 } from '@/lib/hooks/sources/opencode-v2/runtime';
-import { fetchOpencodeV2Config, probeOpencodeV2Server } from '@/lib/hooks/sources/opencode-v2/client';
+import {
+  fetchOpencodeV2ActiveSessions,
+  fetchOpencodeV2Config,
+  fetchOpencodeV2SessionPermissionIds,
+  interruptOpencodeV2Session,
+  OPENCODE_V2_INTERRUPT_TIMEOUT_MS,
+  probeOpencodeV2Server,
+  replyOpencodeV2Permission,
+} from '@/lib/hooks/sources/opencode-v2/client';
 import { getOpencodeV2PasswordFilePath, readOpencodeV2Password } from '@/lib/hooks/sources/opencode-v2/secrets';
 import { getAssignedOpencodeV2Port } from '@/lib/hooks/sources/opencode-v2/ports';
 import { isOpencodeV2Subscribed } from '@/lib/hooks/sources/opencode-v2/subscription';
@@ -108,6 +119,7 @@ import {
 import { OPENCODE_V2_EXIT_COMMAND_TEXT, verifyGracefulExit } from './graceful-exit';
 import {
   TUI_TEXT_INPUT_WAIT_MS,
+  OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS,
   OPENCODE_V2_EXIT_WAIT_MS,
   OPENCODE_V2_COMPOSER_WAIT_MS,
   OPENCODE_V2_MODEL_STABLE_MS,
@@ -267,6 +279,59 @@ const WRAPPER_LINE = /(?:^|\s)--password-file\s/;
 
 /** The label the readiness refusal under the input lock names (`OpenCode V2 prompt not ready …`). */
 const OPENCODE_V2_READINESS_LABEL = 'OpenCode V2';
+
+/** A code point a terminal draws two columns wide: CJK, kana, hangul, full-width forms, and emoji drawn as such. */
+const WIDE_CHARACTER =
+  /(?![\p{M}\u{1f1e6}-\u{1f1ff}])(?:[\u1100-\u115f\u2e80-\u303e\u3041-\u3247\u3250-\u4dbf\u4e00-\ua4cf\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]|\p{Emoji_Presentation})/gu;
+/** Stands for a wide character's second column. Private use: not a column of text, and taken out of the title again. */
+const WIDE_CHARACTER_PAD = '\u{e000}';
+/**
+ * How many columns wider than its own title row's text a dialog's painted box may be.
+ * Every saved dialog is 8 wider (four columns of padding each side); a painted code
+ * block or diff in a reply runs on to the conversation's edge (51 and 55 measured).
+ */
+const DIALOG_TITLE_MAX_SLACK_COLUMNS = 16;
+
+/**
+ * The title of the dialog open on the pane, or null (Issue #4705). Three reads ask it:
+ * `waitForComposer`, `settleFreshModelRow` and `modelRowReadiness`. Two reads before the
+ * first key do not: the one under the input lock on a pane with no launch mark, and
+ * `confirmModelBeforeKeys`.
+ *
+ * The title row first ({@link findOpencodeV2DialogTitle}). It misses a dialog whose
+ * title row still shows the conversation on its left — a real 2.6.7 pane
+ * (`tests/fixtures/opencode-v2-live-4705/p2-open.ansi`) — or whose title leaves fewer
+ * than eight spaces before `esc`. Then the painted box
+ * ({@link detectOpenCodeModalOverlay}), held to the width of its own title row.
+ *
+ * That reader counts a wide character as one column, so Japanese on the title row moves
+ * the box's edges off the other rows' and hides the dialog. Each wide character is
+ * therefore followed by one pad for that read only, and the pads are taken out of the
+ * title again.
+ *
+ * Known limits. A dialog the title row does not show is still missed when:
+ *  - the capture has no colours, or the theme paints no box;
+ *  - its title is 48 columns or more (at 80 columns);
+ *  - an emoji sequence (a character + FE0F, a keycap, a skin tone, a ZWJ sequence) is
+ *    left of the title or in it: its columns are counted wrong, and the box's edges move;
+ *  - a painted block in the reply has as many rows as the dialog or more (blocks with the
+ *    same edges count as one) and a row ending in `esc` among its first three: that block
+ *    is read in the dialog's place;
+ *  - the column just left of the box holds `│`, `┃` or `╹`.
+ * The other way, a painted block in a reply, of any width, is taken for a dialog and the
+ * send refused when one of its first three rows is `<text>  esc` and the block is wider
+ * than that text by no more than the slack.
+ *
+ * @param frame - The capture with its ANSI intact (`capture-pane -e`)
+ */
+function findOpenDialogTitle(frame: string): string | null {
+  const title = findOpencodeV2DialogTitle(stripAnsi(frame));
+  if (title !== null) return title;
+  const box = detectOpenCodeModalOverlay(frame.replace(WIDE_CHARACTER, `$&${WIDE_CHARACTER_PAD}`));
+  if (box === null) return null;
+  if (box.right - box.left - visibleWidth(box.headerText) > DIALOG_TITLE_MAX_SLACK_COLUMNS) return null;
+  return box.headerText.replaceAll(WIDE_CHARACTER_PAD, '').replace(/\s+esc$/, '');
+}
 
 /** The refusal for a dialog over the composer (Issue #2971), one wording for every wait that finds one. */
 function composerDialogRefusal(dialog: string): Error {
@@ -634,7 +699,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
    * check alone passes and the text went into the dialog's filter. The send is
    * refused instead, on the first frame that shows one: the dialog is someone's
    * choice in progress, so it is neither dismissed (Escape would throw that
-   * choice away) nor waited out (nothing closes it but a person).
+   * choice away) nor waited out (nothing closes it but a person). Issue #4705:
+   * a dialog the title row alone does not show is refused too
+   * ({@link findOpenDialogTitle}).
    *
    * @throws When a dialog is open, or when the composer does not appear within
    *   {@link OPENCODE_V2_COMPOSER_WAIT_MS}
@@ -644,9 +711,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
     for (;;) {
       let dialog: string | null = null;
       try {
-        const output = stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES));
-        dialog = findOpencodeV2DialogTitle(output);
-        if (dialog === null && isOpencodeV2ComposerVisible(output)) return;
+        const frame = await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES);
+        dialog = findOpenDialogTitle(frame);
+        if (dialog === null && isOpencodeV2ComposerVisible(stripAnsi(frame))) return;
       } catch {
         // Treated as "not yet".
       }
@@ -699,9 +766,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
       let dialog: string | null = null;
       let row: string | null = null;
       try {
-        const output = stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES));
-        dialog = findOpencodeV2DialogTitle(output);
-        row = readOpencodeV2ModelRow(output);
+        const frame = await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES);
+        dialog = findOpenDialogTitle(frame);
+        row = readOpencodeV2ModelRow(stripAnsi(frame));
       } catch {
         // An unreadable frame: no row.
       }
@@ -744,8 +811,7 @@ export class OpenCodeV2Tool extends BaseCLITool {
     return {
       label: OPENCODE_V2_READINESS_LABEL,
       isReady: (frame: string): boolean => {
-        const text = stripAnsi(frame);
-        const ready = findOpencodeV2DialogTitle(text) === null && readOpencodeV2ModelRow(text) === row;
+        const ready = findOpenDialogTitle(frame) === null && readOpencodeV2ModelRow(stripAnsi(frame)) === row;
         if (ready) dropFreshPane(sessionName, mark);
         return ready;
       },
@@ -844,6 +910,134 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // Issue #4031: the cause keeps a failed `load-buffer`'s code (`classifySendFailure`).
       throw new Error(`Failed to send message to OpenCode V2: ${getErrorMessage(error)}`, { cause: error });
     }
+  }
+
+  /**
+   * Stop the reply (Issue #4704): the server first, the keyboard when that does
+   * not settle it.
+   *
+   * One Escape, the default, stops nothing here: V2 only draws `esc again to
+   * interrupt`, takes it back after six seconds, and the reply runs to its end
+   * (measured on 2.4.4). A second Escape while that label is up does stop it,
+   * so that is the fallback, at v1's {@link OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS}.
+   * With nothing running it stays the one Escape, which closes a dialog or
+   * leaves shell mode as it always did.
+   *
+   * Like every tool's, it neither waits for nor ends a send in progress
+   * (#3952). A failed request never comes out of it; a failed key does.
+   *
+   * Known limit: the keys typed when the server does not settle it can end the
+   * next turn of a conversation that did not count as stopped (`false`: its turn
+   * had just ended, or was already being stopped; or no answer in time), be there
+   * one or more; and, when the second read cannot be read (no answer, another
+   * shape, an entry not `running`), of one that did. The window is from the end
+   * of its turn to the keys: seconds, at worst, as the other answers and the
+   * second read are waited for. Chosen over failing to stop: a message can be
+   * sent again.
+   *
+   * Known limit: an approval that opens after its conversation's list was read,
+   * or that could not be rejected, can stay on the screen after its turn ended,
+   * and the instance then reads as waiting on it until somebody closes it there.
+   *
+   * @param worktreeId - Worktree ID
+   * @param instanceId - Agent instance ID (defaults to the primary instance)
+   */
+  override async interrupt(worktreeId: string, instanceId?: string): Promise<void> {
+    const sessionName = this.getSessionName(worktreeId, instanceId);
+    try {
+      const outcome = await this.interruptOverServer(worktreeId, instanceId);
+      if (outcome === 'idle') {
+        await super.interrupt(worktreeId, instanceId);
+      } else if (outcome === 'undecided') {
+        await sendSpecialKey(sessionName, 'Escape');
+        await new Promise((resolve) => setTimeout(resolve, OPENCODE_INTERRUPT_SECOND_ESCAPE_DELAY_MS));
+        await sendSpecialKey(sessionName, 'Escape');
+      }
+      logger.info('opencode-v2-interrupt', { outcome });
+    } finally {
+      // Whatever was done, or failed half-way, the cached capture is from before it.
+      invalidateCache(sessionName);
+    }
+  }
+
+  /**
+   * Stop every conversation the instance's server says is running (Issue #4704).
+   *
+   * All of them, side by side: nothing in the list says which one the TUI is
+   * showing, and the subscription's last-heard-from conversation may be a
+   * subagent's. One that {@link stopConversation} did not confirm counts once a
+   * second read no longer lists it.
+   *
+   * A conversation that was confirmed and is listed again is taken to be in its
+   * next turn. A key goes to whatever the TUI shows, which may be that turn, so
+   * from there only requests are used: one more stop to each that is still
+   * unconfirmed. Its approvals are not read again: they may be its next turn's.
+   *
+   * @returns `stopped`: each one was confirmed, or was no longer running when
+   *   read again. `idle`: nothing was running, no stop was sent. `left-running`:
+   *   one may still be running, and no key may be typed (a stopped one is in its
+   *   next turn). `undecided`: the server cannot be asked, did not answer, or
+   *   still lists one that was not stopped
+   */
+  private async interruptOverServer(
+    worktreeId: string,
+    instanceId: string | undefined
+  ): Promise<'stopped' | 'idle' | 'left-running' | 'undecided'> {
+    try {
+      const target = opencodeV2Target(worktreeId, instanceId);
+      const port = getAssignedOpencodeV2Port(target);
+      const password = readOpencodeV2Password(target);
+      if (port === null || password === null) return 'undecided';
+
+      const running = await fetchOpencodeV2ActiveSessions(port, password);
+      if (running === null) return 'undecided';
+      if (running.length === 0) return 'idle';
+
+      const answers = await Promise.all(running.map((id) => this.stopConversation(port, password, id)));
+      const confirmed = running.filter((_id, index) => answers[index]);
+      const unconfirmed = running.filter((id) => !confirmed.includes(id));
+      if (unconfirmed.length === 0) return 'stopped';
+
+      const still = await fetchOpencodeV2ActiveSessions(port, password);
+      if (still === null) return 'undecided';
+      const left = unconfirmed.filter((id) => still.includes(id));
+      if (left.length === 0) return 'stopped';
+      if (!confirmed.some((id) => still.includes(id))) return 'undecided';
+
+      const retried = await Promise.all(left.map((id) => interruptOpencodeV2Session(port, password, id)));
+      return retried.every((stopped) => stopped === true) ? 'stopped' : 'left-running';
+    } catch {
+      // Nothing on this route may keep the keys from going out.
+      return 'undecided';
+    }
+  }
+
+  /**
+   * Stop one conversation: reject every approval it waits on, then interrupt it
+   * (Issue #4704).
+   *
+   * In that order: an interrupt takes an approval off the server's list without
+   * telling the TUI, whose dialog then stays (seen on 2.6.7), and an approval
+   * off the list can no longer be answered. The answer is always `reject`, and
+   * without a `message`: with one the turn goes on (read in OpenCode's source at
+   * 2.6.7, not measured). Whatever becomes of the list or the rejections, the
+   * interrupt is sent.
+   *
+   * @returns Whether it is confirmed: the interrupt answered `true` (the value,
+   *   not the 200 it gives either way), or a rejection was accepted. That ends
+   *   the turn by itself (seen on 2.4.4, from the TUI), so the interrupt may well
+   *   find nothing running. A 404 to a rejection does not count: that approval
+   *   was no longer waiting
+   */
+  private async stopConversation(port: number, password: string, sessionId: string): Promise<boolean> {
+    const approvals = (await fetchOpencodeV2SessionPermissionIds(port, password, sessionId)) ?? [];
+    const rejected = await Promise.all(
+      approvals.map((id) =>
+        replyOpencodeV2Permission(port, password, sessionId, id, 'reject', undefined, OPENCODE_V2_INTERRUPT_TIMEOUT_MS)
+      )
+    );
+    const interrupted = await interruptOpencodeV2Session(port, password, sessionId);
+    return interrupted === true || rejected.includes(true);
   }
 
   /**

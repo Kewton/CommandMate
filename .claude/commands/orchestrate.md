@@ -824,7 +824,7 @@ done 3< "workspace/orchestration/runs/$DATE/tasks.tsv"
 **完了検出が壊れているときは `verify --gates` へ退避する。** `wait --verify` はゲートの前に
 完了検出を通すので、検出層の欠陥が裁定そのものを止める。
 
-退避手順は docs/orchestrate/workers.md#3-3-完了検出が壊れたときの退避 を読む（`verify --gates` に渡すゲートの一覧と、そのとき落ちる `work-evidence` / `scope` を手で照合する方法）。
+退避手順は docs/orchestrate/workers.md#3-3-完了検出が壊れたときの退避 を読む（`verify --gates` に渡すゲートの一覧と、走らない時の `work-evidence` / `scope` を手で照合する方法）。
 
 根拠: docs/orchestrate/workers.md#3-3-完了検出が壊れた実例
 
@@ -1171,7 +1171,7 @@ CHANGELOG は書き写さない。ワーカーがコミットした `changelog.d
 
 ```bash
 # module-reference: 行キーごとに既存行の注記セルへ追記（行を増やさない）。
-# publish-pr.mjs が PR を出すときに run のディレクトリへ控えている（dev-reports/ は worktree と一緒に消える）
+# 上限は tests/unit/docs/module-reference-size-guard-3754.test.ts。超えたら古い記述を削る。docs/orchestrate/ci-merge.md#6-4-一本化で表を壊さない
 cat "workspace/orchestration/runs/$DATE/module-reference-<N>.md"
 cat "workspace/orchestration/runs/$DATE/module-reference-<N>-<item>.md"   # work item の PR（1-5）は work item ごとの控え
 ```

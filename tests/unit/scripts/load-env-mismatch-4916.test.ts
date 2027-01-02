@@ -410,6 +410,8 @@ function createSandbox(options: { withPidFile?: boolean; projectName?: string } 
   const portPidsDst = path.join(project, 'scripts/lib/port-pids.sh');
   fs.copyFileSync(portPidsSrc, portPidsDst);
   fs.chmodSync(portPidsDst, 0o755);
+  // Issue #5054: this box is for the stop scripts; the check of open tasks is a stand-in, seen to by the 5054 tests.
+  writeExecutable(path.join(project, 'scripts/check-open-tasks.sh'), '#!/bin/bash\nexit 0\n');
   // Issue #4919: the stop scripts ask node whose process it is.
   fs.copyFileSync(path.join(REPO_ROOT, 'scripts/lib/live-checkout.cjs'), path.join(project, 'scripts/lib/live-checkout.cjs'));
   fs.symlinkSync(process.execPath, path.join(bin, 'node'));
@@ -1289,6 +1291,7 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     expect(audit.violations).toEqual([]);
     expect(audit.consumers.map((c) => `${c.file}:${c.guard}`)).toEqual([
       'build-and-start.sh:exit',
+      'check-open-tasks.sh:exit',
       'health-check.sh:warning',
       'start.sh:exit',
       'status.sh:warning',

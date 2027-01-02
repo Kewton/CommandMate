@@ -66,6 +66,9 @@ function session(name: string): FakeSession {
   return found;
 }
 
+vi.mock('@/lib/polling/auto-yes-dialog-gate', async (importOriginal) =>
+  (await import('@tests/helpers/ungated-dialog-gate')).withRemovableGate(await importOriginal()),
+);
 vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/tmux/tmux')>();
   return {
@@ -170,6 +173,7 @@ import {
 } from '@/lib/session/worktree-session-reconcile';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { putBackDialogGate, takeOffDialogGate } from '@tests/helpers/ungated-dialog-gate';
 
 const A = 'wt-alpha';
 const B = 'wt-bravo';
@@ -180,10 +184,10 @@ const ONE_HOUR = 3_600_000 as const;
 const PROMPT_TYPED = 'Do you want to proceed? (y/n)';
 /** Another y/n prompt: a different screen. */
 const OTHER_PROMPT_TYPED = 'Overwrite the lockfile? (y/n)';
-/** gemini answers a numbered list by typing the digit, then Enter after a wait. */
-const GEMINI_LIST_A = 'Select an option:\n❯ 1. Yes\n  2. No';
-const GEMINI_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n❯ 2. No';
-const GEMINI_LIST_B = 'Select an option:\n❯ 1. Apply the patch\n  2. Skip it';
+/** Command Code answers a list its rules do not know by typing the digit, then Enter after a wait. */
+const BARE_LIST_A = 'Select an option:\n❯ 1. Yes\n  2. No';
+const BARE_LIST_A_CURSOR_MOVED = 'Select an option:\n  1. Yes\n❯ 2. No';
+const BARE_LIST_B = 'Select an option:\n❯ 1. Apply the patch\n  2. Skip it';
 /** claude's cursor list on its default: answered with one Enter (special keys only). */
 const CLAUDE_LIST = 'Select an option:\n❯ 1. Yes\n  2. No';
 /** claude's AskUserQuestion picker (#2486 live capture): answered Down, Up, Enter. */
@@ -294,14 +298,12 @@ function addWorktree(id: string): void {
 /**
  * Issue #3822: an enforce tool's dialog gate refuses a `(y/n)` its own rules do
  * not vouch for, so the typed-answer path this file exercises (`y`, a wait,
- * Enter) is reached on claude only under the kill switch's `legacy` — the
- * setting an operator restores it with. What is pinned here is the send, not
+ * Enter) is reached on claude only with the gate taken off
+ * (`ungated-dialog-gate`, #3823). What is pinned here is the send, not
  * the gate (the gate's refusal: `auto-yes-generic-yes-no-3822.test.ts`).
  */
-const ORIGINAL_DIALOG_GATE_ENV = process.env.CM_AUTOYES_DIALOG_GATE;
-
 beforeEach(() => {
-  process.env.CM_AUTOYES_DIALOG_GATE = 'claude=legacy';
+  takeOffDialogGate('claude');
   vi.useFakeTimers();
   vi.setSystemTime(1_800_000_000_000);
   db = new Database(':memory:');
@@ -323,8 +325,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (ORIGINAL_DIALOG_GATE_ENV === undefined) delete process.env.CM_AUTOYES_DIALOG_GATE;
-  else process.env.CM_AUTOYES_DIALOG_GATE = ORIGINAL_DIALOG_GATE_ENV;
+  putBackDialogGate();
   typedKeyGate?.resolve();
   typedKeyGateOnce?.resolve();
   guardReadGate?.resolve();
@@ -450,15 +451,15 @@ describe('[#3713] 3: a list whose answer was part-way when the session moved', (
     expect(live.keys).toEqual(['Down']);
   });
 
-  it('gemini: the same list with the cursor moved stays held after the move', async () => {
-    const live = await launch(A, GEMINI_LIST_A, 'gemini');
-    enable(A, 'gemini');
+  it('command-code: the same list with the cursor moved stays held after the move', async () => {
+    const live = await launch(A, BARE_LIST_A, 'command-code');
+    enable(A, 'command-code');
     typedKeyGate = deferred();
     await ticks(1);
     expect(live.keys).toEqual(['1']);
 
     await move([{ oldId: A, newId: B }]);
-    live.pane = GEMINI_LIST_A_CURSOR_MOVED;
+    live.pane = BARE_LIST_A_CURSOR_MOVED;
     await ticks(1);
     const gate = typedKeyGate;
     typedKeyGate = null;
@@ -471,13 +472,13 @@ describe('[#3713] 3: a list whose answer was part-way when the session moved', (
   });
 
   it('negative: a different list (another prompt) under the new key is answered', async () => {
-    const live = await launch(A, GEMINI_LIST_A, 'gemini');
-    enable(A, 'gemini');
+    const live = await launch(A, BARE_LIST_A, 'command-code');
+    enable(A, 'command-code');
     typedKeyGate = deferred();
     await ticks(1);
 
     await move([{ oldId: A, newId: B }]);
-    live.pane = GEMINI_LIST_B;
+    live.pane = BARE_LIST_B;
     const gate = typedKeyGate;
     typedKeyGate = null;
     gate.resolve();
@@ -946,11 +947,11 @@ describe('[#3713] 13: each instance that moved carries its own memory', () => {
     await settle();
     expect(partialAt(A, 'claude', 'claude-2')).not.toBeNull();
 
-    await stopAfterTheTypedKey(A, PROMPT_TYPED, 'gemini');
+    await stopAfterTheTypedKey(A, PROMPT_TYPED, 'command-code');
     await move([{ oldId: A, newId: B }]);
 
     expect(partialAt(B, 'claude', 'claude-2')).not.toBeNull();
-    expect(partialAt(B, 'gemini')).not.toBeNull();
+    expect(partialAt(B, 'command-code')).not.toBeNull();
     expect(partialAt(B, 'claude')).toBeNull();
   });
 

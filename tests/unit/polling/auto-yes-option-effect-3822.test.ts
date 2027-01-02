@@ -384,13 +384,19 @@ describe('[#3822] a permission dialog with no single allow-once row is not answe
 describe('[#3822] controls: the default-row reading stays where no table applies', () => {
   const agyLabels = () => labelsOf('antigravity', 'fixtures/antigravity-live-2364/dialog-bash-oneline.txt');
 
-  it.each(['gemini', 'opencode', 'opencode-v2', 'vibe-local'] as const)(
+  it.each(['opencode', 'opencode-v2'] as const)(
     '%s has no table: the default row is answered as before',
     (tool) => {
       expect(resolveAutoAnswer(promptFrom(agyLabels(), 2), undefined, tool)).toBe('3');
       expect(readOptionEffect('Yes', tool)).toBe('unknown');
     },
   );
+
+  // Issue #3823: no table either, and no answer.
+  it.each(['gemini', 'vibe-local'] as const)('%s has no table, and Auto-Yes does not support it: no answer', (tool) => {
+    expect(resolveAutoAnswer(promptFrom(agyLabels(), 2), undefined, tool)).toBeNull();
+    expect(readOptionEffect('Yes', tool)).toBe('unknown');
+  });
 
   it('a numbered list none of whose rows is a permission row keeps the default (or row 1)', () => {
     const labels = ['On-premises deployment', 'Cloud-managed platform', 'Kubernetes'];

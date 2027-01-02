@@ -66,6 +66,15 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     blocked  - armed, but the contract running on that instance sets
                autoYes.mode: off, so nothing is answered there either
                (Issue #3723; --json: autoYesByInstance.<id>.blockedByContract)
+    unsupported - armed, but Auto-Yes does not support that instance's tool
+               (gemini, vibe-local) and answers none of its confirmations
+               (Issue #3823; --json: autoYesByInstance.<id>.notAnswering)
+    stopped  - armed, but the server's settings stop Auto-Yes for that
+               instance's tool, so nothing is answered there (Issue #3823;
+               --json: autoYesByInstance.<id>.notAnswering)
+    not-answering - armed, but the server says Auto-Yes answers nothing there,
+               for a reason this CLI does not know (Issue #3823; the reason is
+               --json: autoYesByInstance.<id>.notAnswering)
     off(restart) - off, because the server restarted while the grant was live
                (Issue #3730; --json: autoYesStopReasonByInstance.<id>)
     -        - not known: the server predates #2512, or this row is not idle and
@@ -83,6 +92,32 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
 
     Nothing here is derived in --json: it carries sessionStatusByInstance and
     autoYesByInstance raw, which is where the per-instance breakdown is.
+
+  HELD_SINCE values (Issue #5036):
+    A seventh column, printed only while a row of the table has a time. Such a
+    row has a session whose status was not just read: no answer came from tmux,
+    and it is the last confirmed one. HH:MM:SS is when it was confirmed, in this
+    machine's time zone. With several sessions it is the oldest time among those that
+    are not idle, and not necessarily that of the session STATUS comes from. To
+    see whose time it is, read sessionStatusByInstance.<id>.heldSince (epoch ms)
+    in --json; 'commandmate peers' shows it too, for a session that is in the
+    roster and in the same repository as the session that runs the command.
+
+    A session has a time for up to 60 seconds after its last confirmation. If
+    there is still no answer after that, the time goes, and the status of that
+    session is what the server can still tell: idle when the list of sessions
+    cannot be had from tmux, ready when it cannot be asked whether the agent is
+    there (REASON 'default (no evidence)', or '-' with two or more instances of
+    the same tool), running or ready when only the screen cannot be read.
+
+    No time does not mean that the status was just read, be it '-' or no column.
+    It can also mean that 60 seconds have passed since the last confirmation,
+    that nothing has been confirmed yet (right after the server starts, for
+    example), or that the server is older than v0.66.0 and sends no time. The CLI
+    cannot tell which.
+
+    The number of columns changes with the moment, so a script should use --json
+    or --quiet. Sending and stopping do not go by this time.
 
 ### commandmate sync
   Ask the server to re-scan repositories and sync worktrees to its database
@@ -212,6 +247,16 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   (worktreeId, instanceId, cliTool, alias, status, isSelf, ask). Exit 3
   (NOT_IN_SESSION) outside a session.
 
+  'held since: HH:MM:SS' after the status (Issue #5036): no answer came from
+  tmux, and the status is the last confirmed one, from that time. --json: heldSince
+  (epoch ms) on such a row, and no such key on the others. Shown for up to 60
+  seconds after the confirmation, never on an idle row.
+  No time does not mean that the status was just read. It can also mean that 60
+  seconds have passed since the last confirmation, that nothing has been
+  confirmed yet (right after the server starts, for example), or that the server
+  is older than v0.66.0 and sends no time. The CLI cannot tell which. Sending and
+  stopping do not go by this time.
+
 ### commandmate ask <worktree-id> "<request>" [--instance <id>]
   send + wait + read the reply, in one command. Name the target with --instance
   alone (--agent is for an instance the roster does not know).
@@ -246,7 +291,7 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           Guide: "Headless ask" in docs/en/user-guide/cli-operations-guide.md
   Headless exit codes (some differ from the tmux \`ask\` table below):
   - **0**: agy answered; stdout is the \`response\`
-  - **1**: agy exited non-zero (\`--json\`'s \`exitCode\` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, or agy's group could not be stopped (stderr says which). → Read stderr
+  - **1**: agy exited non-zero (\`--json\`'s \`exitCode\` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, the lock could not be taken (its root or queue is not writable, for example), or agy's group could not be stopped (stderr says which). → Read stderr (when the lock could not be read or taken for a permission reason (\`EACCES\`, \`EPERM\`, \`EROFS\`), check, as stderr's second line says, that the lock's root and what is in it belong to you and are writable with \`ls -la <root>\`, then ask again; when the lock's root itself is a file (\`EEXIST\`), move it aside (\`ls -la <root>\`), then ask again; when the lock's root or one of its parents is not a directory (\`ENOTDIR\`), check them with \`ls -la\` or set \`CM_VERIFY_LOCK_ROOT\` to a directory, then ask again; for any other reason the second line asks you to report the first line, with its reason, if asking again gives the same error)
   - **2**: Bad arguments, or the target is not an agy instance; nothing was started. → Fix the arguments or \`--instance\`
   - **33**: The origin is a Schedule run or unknown. **Not about the declaration** (\`CM_ANTIGRAVITY_USAGE\` does not lift it); nothing was started. → Ask from a terminal or an AI session
   - **35**: Another \`ask --headless\` holds the lock; nothing was started. → Ask again once it has ended
@@ -536,7 +581,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   Up/Down + Enter: a number, --default, a label matching two options and an
   option off screen are refused. While the instance's Auto-Yes is on,
   antigravity-permission is refused (auto_yes_active): run auto-yes <id>
-  --disable first (the trust screen is answered either way). Retry with the
+  --disable first (the trust screen is answered either way). That holds for a
+  tool stopped with CM_AUTOYES_DIALOG_GATE too; for a stopped tool only, respond
+  without --expect-screen answers it with Auto-Yes on. Retry with the
   same --operation-id and arguments to read the result instead of sending
   twice; other arguments under a used id are operation_id_conflict (41).
   answeredBy in the record is self-reported by the CLI. Residual race: keys typed at the pane
@@ -612,6 +659,29 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   (and send --auto-yes) print a 'Warning:' line on stderr and still exit 0:
   Auto-Yes is armed but answers nothing there. safe / allow-listed add one
   'Note:' line naming what is answered (Issue #3723).
+
+  gemini and vibe-local are not supported (Issue #3823): Auto-Yes can be turned
+  on there, and answers none of their confirmations whatever the answer mode,
+  the contract or CM_AUTOYES_DIALOG_GATE say. --enable and send --auto-yes print
+  a 'Warning:' line and exit 0, 'ls' and 'instances' read AUTO_YES 'unsupported',
+  and 'wait' exits 10 with reason=tool-not-supported. Answer gemini's with
+  respond. vibe-local is started with -y, which runs without confirming.
+
+  CM_AUTOYES_DIALOG_GATE=<tool>=stop (or *=stop) in the server's environment
+  stops Auto-Yes for a tool (Issue #3823): it stays on and answers none of its
+  confirmations or questions. --enable and send --auto-yes print a 'Warning:'
+  line and exit 0, 'ls' and 'instances' read AUTO_YES 'stopped', and 'wait'
+  exits 10 with reason=stopped-by-operator. Answer with respond. It takes
+  effect, and is undone, when the server restarts; to stop at once use
+  --disable. A misspelt entry stops nothing, and one with quotes or an
+  end-of-line comment in .env may stop nothing. So after a restart check that the tool is
+  reported as stopped: turn Auto-Yes on and look for the 'Warning:' line that
+  says it is stopped, or 'stopped' in ls. If neither appears, Auto-Yes starts
+  answering: --disable at once. The server log names entries it could not read
+  (auto-yes:dialog-gate-entries-ignored), but only once Auto-Yes first reads the
+  setting: a clean log right after a restart does not show that it is stopped.
+  The value legacy is no longer accepted and is read as though it were not
+  written.
 
   A server restart turns every grant OFF and never turns one back on. After a
   graceful stop (SIGINT / SIGTERM, e.g. /rebuild or 'commandmate stop') each
@@ -807,7 +877,7 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   11  UPSTREAM_FAULT   - The turn never ran: an upstream fault was on the screen (ask always; wait --fail-on-upstream-fault)
   20  VERIFY_FAILED    - A verification gate failed (verify, wait --verify)
   21  NOT_STARTED      - Nothing to verify: no commits, no uncommitted changes
-  30  NO_ACTIVE_SESSIONS - interrupt found no running session to interrupt
+  30  NO_ACTIVE_SESSIONS - interrupt / instances kill found no running session to interrupt or stop
   31  ROLE CONFLICT    - A role or roster conflict; nothing changed or sent (roles, instances, send).
                          Plain instances add/remove/alias too. remove --kill may have stopped the session
   32  ROLE NOT_SENT    - The role condition does not hold or its start was refused; nothing typed (send, ask)

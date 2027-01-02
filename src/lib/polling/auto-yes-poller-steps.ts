@@ -134,8 +134,8 @@ export function questionAnsweringOf(
  *   question screen) — left to a human under the `careful` answer mode; under
  *   `recommended` it goes on to step 4, which answers it with its recommended
  *   option (`auto-yes-question-choice`). Judged without the dialog gate, so a
- *   `legacy` tool and the `CM_AUTOYES_DIALOG_GATE` kill switch change nothing
- *   here;
+ *   `legacy` tool and `CM_AUTOYES_DIALOG_GATE=…=enforce` change nothing
+ *   here (a tool set to `stop` was left alone at step 3.45, #3823);
  * - OpenCode V2's question form — left to a human under either mode;
  * - Issue #3881: a copilot / codex numbered list nothing marks as a question
  *   or as a permission (`'unidentified'`) — left to a human under `careful`;

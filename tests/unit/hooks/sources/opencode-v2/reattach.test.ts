@@ -2,7 +2,7 @@
  * The OpenCode V2 startup sweep (Issue #2934, D3 / D5).
  *
  * A live pane gets its subscription back; a dead pane's password file and port
- * assignment are deleted.
+ * assignment are deleted. Whose files those are is `reattach-owner-5062.test.ts`.
  *
  * @vitest-environment node
  */
@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { setActiveSessionNamespace } from '@/lib/cli-tools/session-name';
 import {
   opencodeV2TargetOfKey,
   reattachOpencodeV2EventStreams,
@@ -40,7 +41,8 @@ let dir: string;
 
 function deps(overrides: Partial<OpencodeV2ReattachDeps> = {}): OpencodeV2ReattachDeps {
   return {
-    isPaneRunning: async (target) => target.worktreeId === 'wt-live',
+    probePane: async (target) => (target.worktreeId === 'wt-live' ? 'present' : 'absent'),
+    isServerOurs: async () => false,
     resolveWorktreePath: (worktreeId) => `/repos/${worktreeId}`,
     resume: vi.fn(async () => true),
     ...overrides,
@@ -54,6 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setActiveSessionNamespace(null);
   resetOpencodeV2PortAssignments();
   vi.unstubAllEnvs();
   removeTempDir(dir);
@@ -61,6 +64,8 @@ afterEach(() => {
 
 describe('reattachOpencodeV2EventStreams (Issue #2934)', () => {
   it('resumes live panes and sweeps the leftovers of dead ones', async () => {
+    // Issue #5062: only files that carry this server's mark are swept.
+    setActiveSessionNamespace('a1b2c3d4');
     rememberOpencodeV2Port(live, 4310, '/repos/wt-live');
     rememberOpencodeV2Port(dead, 4311, '/repos/wt-dead');
     writeOpencodeV2Password(live);
