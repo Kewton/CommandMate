@@ -479,7 +479,7 @@ export function literalBrackets(pattern) {
  * Validate a parsed config and fill in the defaults.
  *
  * @param {Record<string, unknown>} raw
- * @param {{ baseDir?: string }} [options] where `issueBodyFile` is resolved from
+ * @param {{ baseDir?: string, worktree?: string }} [options] `baseDir`: where `issueBodyFile` is resolved from; `worktree`: the `--worktree` of the run
  */
 export function normalizeConfig(raw, options = {}) {
   const problems = [];
