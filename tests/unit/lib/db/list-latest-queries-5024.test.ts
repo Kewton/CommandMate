@@ -5,8 +5,7 @@
  * The answers themselves (values, keys and the order of the keys) must stay what
  * they were: the table holds them to `./list-latest-queries-5024.oracle`, which
  * imports nothing from src/. The cost is never read from a clock: the answers must
- * stay the same when the middle of a long history cannot be read, and the ranking
- * of the user messages, which does read all of those, is held to its query plan.
+ * stay the same when the middle of a long history cannot be read.
  *
  * @vitest-environment node
  */
@@ -19,10 +18,8 @@ import { deleteMessageById, getLastMessageAtByInstance } from '@/lib/db/chat-db'
 import { deleteWorktreesByIds, getWorktrees, upsertWorktree } from '@/lib/db/worktree-db';
 import {
   AFTER_VALUES,
-  ARCHIVED_VALUES,
   expectedObservation,
   KEYS_VALUES,
-  ROLE_VALUES,
   storedRows,
   WHEN_VALUES,
   type Observation,
@@ -60,16 +57,6 @@ function timesOf(db: Database.Database, worktreeId: string): [string, number][] 
   return Object.entries(getLastMessageAtByInstance(db).get(worktreeId) ?? {}).map(
     ([key, at]): [string, number] => [key, at.getTime()]
   );
-}
-
-function previewsOf(db: Database.Database, worktreeId: string): [string, string][] {
-  const worktree = getWorktrees(db).find(({ id }) => id === worktreeId);
-  return Object.entries(worktree?.lastMessagesByCli ?? {});
-}
-
-/** Both answers for one worktree. The entries are never re-sorted. */
-function observe(db: Database.Database, worktreeId: string): Observation {
-  return { times: timesOf(db, worktreeId), previews: previewsOf(db, worktreeId) };
 }
 
 /** Every SQL text `run` prepares on `db`. */
@@ -119,51 +106,11 @@ function messageSteps(db: Database.Database, sql: string): string[] {
     .map(({ step }) => step);
 }
 
-/** How the ranking statement reads the messages: to rank them, then each winner by rowid. */
-const PREVIEW_STEPS: readonly string[] = [
-  'SEARCH chat_messages USING INDEX idx_messages_worktree_role_archived_time (worktree_id=? AND role=? AND archived=?)',
-  'SEARCH c USING INTEGER PRIMARY KEY (rowid=?)',
-];
-
-/** The message steps that are not {@link PREVIEW_STEPS}, and those of them not there exactly once. */
-function previewPlanDefects(db: Database.Database, sql: string): string[] {
-  const steps = messageSteps(db, sql);
-  return [
-    ...steps.filter((step) => !PREVIEW_STEPS.includes(step)),
-    ...PREVIEW_STEPS.filter((wanted) => steps.filter((step) => step === wanted).length !== 1).map(
-      (wanted) => `not exactly once: ${wanted}`
-    ),
-  ];
-}
-
 /**
- * Where the text of the messages is named before the outermost SELECT, that is
- * anywhere in the WITH: the column itself, or a `*` that brings it along.
- */
-function textBeforeLastSelect(sql: string): string[] {
-  let last = 0;
-  let depth = 0;
-  for (let i = 0; i < sql.length; i += 1) {
-    if (sql[i] === '(') depth += 1;
-    else if (sql[i] === ')') depth -= 1;
-    else if (depth === 0 && /^\bSELECT\b/i.test(sql.slice(i, i + 7)) && !/\w/.test(sql[i - 1] ?? ' ')) last = i;
-  }
-  const before = sql.slice(0, last);
-  if (!before.includes('ROW_NUMBER')) return ['the ranking is not in the WITH'];
-  return [...before.matchAll(/\bcontent\b|(?:\bSELECT(?:\s+(?:DISTINCT|ALL))?|,|\.)\s*\*/gi)].map(([found]) =>
-    found.replace(/\s+/g, ' ')
-  );
-}
-
-/** `SCAN c USING …` → `SCAN c`. */
-function readOf(step: string): string {
-  return step.split(' ', 2).join(' ');
-}
-
-/**
- * 900 rows of one instance in wt-2, between a few rows that sort before and after
- * them. Every row has an instance id: the product reads all the rows without one,
- * by design, so a long run of those would not tell a walk from a seek.
+ * 900 assistant rows and 900 user rows of one instance in wt-2, in turn, between a
+ * few rows that sort before and after them. Every row has an instance id: the
+ * product reads all the rows without one, by design, so a long run of those would
+ * not tell a walk from a seek.
  */
 function fillBigGroup(db: Database.Database): void {
   let n = 0;
@@ -175,7 +122,10 @@ function fillBigGroup(db: Database.Database): void {
   add('wt-1', 'assistant', 'claude');
   add('wt-1', 'user', 'claude');
   add('wt-2', 'user', 'aaa');
-  for (let i = 0; i < 900; i += 1) add('wt-2', 'assistant', 'claude', i < 450 ? 0 : 1);
+  for (let i = 0; i < 900; i += 1) {
+    add('wt-2', 'assistant', 'claude', i < 450 ? 0 : 1);
+    add('wt-2', 'user', 'claude');
+  }
   add('wt-2', 'user', 'claude');
   add('wt-2', 'user', 'zzz');
   add('wt-3', 'assistant', 'claude');
@@ -183,7 +133,7 @@ function fillBigGroup(db: Database.Database): void {
 }
 
 /** The time of the newest `claude` row {@link fillBigGroup} stores in wt-2. */
-const BIG_GROUP_LATEST = 1904;
+const BIG_GROUP_LATEST = 2804;
 
 /** The trees that must have a middle to lose, or an answer without it would prove nothing. */
 const TREES_WITH_A_MIDDLE: readonly string[] = [
@@ -232,12 +182,10 @@ function answerWithoutMiddle<T>(
 }
 
 defineTableTest<Observation>({
-  name: '[#5024] the latest time per instance and the latest user message per tool',
+  name: '[#5024] the latest time per instance',
   axes: {
     keys: { values: KEYS_VALUES, neutral: 'instance' },
     when: { values: WHEN_VALUES, neutral: 'newer' },
-    archived: { values: ARCHIVED_VALUES, neutral: 'neither' },
-    role: { values: ROLE_VALUES, neutral: 'user' },
     after: { values: AFTER_VALUES, neutral: 'keep' },
   },
   oracle: expectedObservation,
@@ -247,7 +195,7 @@ defineTableTest<Observation>({
       addWorktree(db, 'wt-1');
       for (const stored of storedRows(row)) insertMessage(db, 'wt-1', stored);
       if (row.after === 'delete-B') deleteMessageById(db, 'B');
-      return observe(db, 'wt-1');
+      return { times: timesOf(db, 'wt-1') };
     } finally {
       db.close();
     }
@@ -264,30 +212,6 @@ describe('[#5024] the latest row of each group', () => {
 
   afterEach(() => {
     db.close();
-  });
-
-  it('[対照] a 60-character message is cut to its first 50', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, '0123456789'.repeat(6)));
-
-    expect(previewsOf(db, 'wt-1')).toEqual([['claude', '0123456789'.repeat(5)]]);
-  });
-
-  it('[対照] the cut counts UTF-16 units: half of an emoji on the 50th stays', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, `${'a'.repeat(49)}\u{1F600} and more`));
-
-    expect(previewsOf(db, 'wt-1')).toEqual([['claude', `${'a'.repeat(49)}\ud83d`]]);
-  });
-
-  it('[対照] a NUL character does not end the message', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, `ab\u0000${'c'.repeat(57)}`));
-
-    expect(previewsOf(db, 'wt-1')).toEqual([['claude', `ab\u0000${'c'.repeat(47)}`]]);
-  });
-
-  it('[対照] an empty message keeps its key', () => {
-    insertMessage(db, 'wt-1', userRow('m1', 1000, ''));
-
-    expect(previewsOf(db, 'wt-1')).toEqual([['claude', '']]);
   });
 
   it('[対照] keys are listed in ascending order, and two worktrees do not mix', () => {
@@ -314,36 +238,28 @@ describe('[#5024] the latest row of each group', () => {
       }
     });
 
-    expect({ first: observe(db, 'wt-1'), second: observe(db, 'wt-2') }).toEqual({
-      first: {
-        times: [['antigravity', 1003], ['claude', 1002], ['codex-2', 1001], ['zeta', 1000]],
-        previews: [
-          ['antigravity', 'wt-1 antigravity'],
-          ['claude', 'wt-1 claude'],
-          ['codex', 'wt-1 codex'],
-          ['zeta', 'wt-1 zeta'],
-        ],
-      },
-      second: {
-        times: [['antigravity', 2003], ['claude', 2002], ['codex-2', 2001], ['zeta', 2000]],
-        previews: [
-          ['antigravity', 'wt-2 antigravity'],
-          ['claude', 'wt-2 claude'],
-          ['codex', 'wt-2 codex'],
-          ['zeta', 'wt-2 zeta'],
-        ],
-      },
+    expect({ first: timesOf(db, 'wt-1'), second: timesOf(db, 'wt-2') }).toEqual({
+      first: [['antigravity', 1003], ['claude', 1002], ['codex-2', 1001], ['zeta', 1000]],
+      second: [['antigravity', 2003], ['claude', 2002], ['codex-2', 2001], ['zeta', 2000]],
     });
   });
 
-  it('[対照] a worktree with no messages has no times entry and an empty previews object', () => {
+  it.each([
+    ['an assistant row', { role: 'assistant' }],
+    ['an archived row', { archived: 1 }],
+    ['an archived assistant row', { role: 'assistant', archived: 1 }],
+  ] as const)('[対照] %s counts like any other', (_label, kind) => {
+    insertMessage(db, 'wt-1', userRow('m1', 1000, 'older'));
+    insertMessage(db, 'wt-1', { ...userRow('m2', 2000, 'newer'), ...kind });
+
+    expect(timesOf(db, 'wt-1')).toEqual([['claude', 2000]]);
+  });
+
+  it('[対照] a worktree with no messages has no times entry', () => {
     addWorktree(db, 'wt-empty');
     insertMessage(db, 'wt-1', userRow('m1', 1000, 'hello'));
 
-    expect({
-      hasTimes: getLastMessageAtByInstance(db).has('wt-empty'),
-      previews: getWorktrees(db).find(({ id }) => id === 'wt-empty')?.lastMessagesByCli,
-    }).toEqual({ hasTimes: false, previews: {} });
+    expect(getLastMessageAtByInstance(db).has('wt-empty')).toBe(false);
   });
 
   // The usual shape of an old database: the rows with no instance id are the older ones.
@@ -366,27 +282,16 @@ describe('[#5024] the latest row of each group', () => {
     insertMessage(db, 'wt-1', userRow('m1', 1000, 'stays'));
     insertMessage(db, 'wt-2', userRow('m2', 2000, 'goes'));
 
-    const before = observe(db, 'wt-1');
+    const before = timesOf(db, 'wt-1');
     deleteWorktreesByIds(db, ['wt-2']);
-    const after = observe(db, 'wt-1');
+    const after = timesOf(db, 'wt-1');
     const worktreesWithTimes = [...getLastMessageAtByInstance(db).keys()];
 
-    const stays: Observation = { times: [['claude', 1000]], previews: [['claude', 'stays']] };
     expect({ before, after, worktreesWithTimes }).toEqual({
-      before: stays,
-      after: stays,
+      before: [['claude', 1000]],
+      after: [['claude', 1000]],
       worktreesWithTimes: ['wt-1'],
     });
-  });
-
-  it('[対照] a repository filter leaves out the worktrees of the others and keeps the previews', () => {
-    addWorktree(db, 'wt-2', '/repo-b');
-    insertMessage(db, 'wt-1', userRow('m1', 1000, 'in a'));
-    insertMessage(db, 'wt-2', userRow('m2', 2000, 'in b'));
-
-    expect(
-      getWorktrees(db, '/repo-a').map(({ id, lastMessagesByCli }) => ({ id, lastMessagesByCli }))
-    ).toEqual([{ id: 'wt-1', lastMessagesByCli: { claude: 'in a' } }]);
   });
 });
 
@@ -476,8 +381,6 @@ describe('[#5024] how the worktree list reads the messages', () => {
   let db: Database.Database;
   /** The statements of one `getWorktrees` that name `chat_messages`. */
   let statements: string[];
-  /** Those of them that rank. */
-  let rankings: string[];
 
   beforeEach(() => {
     db = new Database(template);
@@ -489,7 +392,6 @@ describe('[#5024] how the worktree list reads the messages', () => {
     statements = preparedBy(db, () => {
       getWorktrees(db);
     }).filter((sql) => sql.includes('chat_messages'));
-    rankings = statements.filter((sql) => sql.includes('ROW_NUMBER'));
   });
 
   afterEach(() => {
@@ -502,64 +404,11 @@ describe('[#5024] how the worktree list reads the messages', () => {
     expect({ prepared: statements.length > 0, scans }).toEqual({ prepared: true, scans: [] });
   });
 
-  it('the one statement that ranks them finds them by index, and the winners by rowid', () => {
-    expect(rankings.map((sql) => previewPlanDefects(db, sql))).toEqual([[]]);
-  });
-
-  it('the one statement that ranks the messages does not carry their text', () => {
-    // One entry per ranking statement: exactly one, and the text nowhere in its WITH.
-    expect(rankings.map(textBeforeLastSelect)).toEqual([[]]);
-  });
-
-  it('[対照] a ranking that scans, or that carries the text, is told apart from one that does neither', () => {
-    const good = `
-      WITH ranked AS (
-        SELECT worktree_id, cli_tool_id, rowid AS message_rowid,
-               ROW_NUMBER() OVER (
-                 PARTITION BY worktree_id, cli_tool_id ORDER BY timestamp DESC, rowid ASC
-               ) AS rn
-        FROM chat_messages
-        WHERE worktree_id IN (?, ?) AND role = 'user' AND archived = 0
-      )
-      SELECT r.worktree_id, r.cli_tool_id, c.content
-      FROM ranked r JOIN chat_messages c ON c.rowid = r.message_rowid
-      WHERE r.rn = 1
-      ORDER BY r.worktree_id ASC, r.cli_tool_id ASC
-    `;
-    const withoutTheIndexKey = good.replace('WHERE worktree_id IN', 'WHERE +worktree_id IN');
-    const messagesFirst = good.replace('ranked r JOIN chat_messages c', 'chat_messages c CROSS JOIN ranked r');
-    const star = good.replace('SELECT worktree_id, cli_tool_id, rowid', 'SELECT *, rowid');
-    const textOneStepBefore = `
-      WITH texts AS (
-        SELECT rowid AS message_rowid, worktree_id, cli_tool_id, timestamp, content
-        FROM chat_messages
-        WHERE worktree_id IN (?, ?) AND role = 'user' AND archived = 0
-      ), ranked AS (
-        SELECT worktree_id, cli_tool_id, message_rowid,
-               ROW_NUMBER() OVER (
-                 PARTITION BY worktree_id, cli_tool_id ORDER BY timestamp DESC, message_rowid ASC
-               ) AS rn
-        FROM texts
-      )
-      SELECT r.worktree_id, r.cli_tool_id, c.content
-      FROM ranked r JOIN chat_messages c ON c.rowid = r.message_rowid
-      WHERE r.rn = 1
-    `;
-    const scansIn = (sql: string): string[] =>
-      previewPlanDefects(db, sql).filter((defect) => defect.startsWith('SCAN ')).map(readOf);
-
-    expect({
-      good: { plan: previewPlanDefects(db, good), text: textBeforeLastSelect(good) },
-      withoutTheIndexKey: scansIn(withoutTheIndexKey),
-      messagesFirst: scansIn(messagesFirst),
-      star: textBeforeLastSelect(star),
-      textOneStepBefore: textBeforeLastSelect(textOneStepBefore),
-    }).toEqual({
-      good: { plan: [], text: [] },
-      withoutTheIndexKey: ['SCAN chat_messages'],
-      messagesFirst: ['SCAN c'],
-      star: ['SELECT *'],
-      textOneStepBefore: ['content'],
+  // Issue #5050: the list once ranked every user message for an answer nobody read.
+  it('no statement ranks them', () => {
+    expect({ prepared: statements.length > 0, rankings: statements.filter((sql) => /\bOVER\s*\(/i.test(sql)) }).toEqual({
+      prepared: true,
+      rankings: [],
     });
   });
 });
