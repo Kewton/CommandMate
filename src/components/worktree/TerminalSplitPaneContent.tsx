@@ -137,6 +137,7 @@ import { Tooltip } from '@/components/common/Tooltip';
 import { SplitRoleStatus } from '@/components/roles/SplitRoleStatus';
 import { SessionStartingNotice } from '@/components/worktree/SessionStartingNotice';
 import { KeepTailInView, TerminalUnreadableNotice } from '@/components/worktree/TerminalUnreadableNotice';
+import { PaneReadRetryNotice, readRetryKind } from '@/components/worktree/PaneReadRetryNotice';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import {
   beginHandoffPageOperation,
@@ -497,6 +498,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     terminal,
     prompt,
     screenUnreadable,
+    readFailing: screenReadFailing,
     agentSession,
     setAutoScroll,
     setPromptAnswering,
@@ -508,6 +510,11 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     instanceId: resolvedInstanceId,
     enabled: !disabled,
   });
+
+  // Issue #5023: a screen that keeps failing to load no longer says it is
+  // attaching. Only what is handed to the parts: the chat surface keeps reading
+  // `terminal.attaching`, or it would call the session ended.
+  const attaching = terminal.attaching && !screenReadFailing;
 
   // Issue #3179: the agent is still launching. The pane shows "<agent> を起動中…"
   // instead of the half-launched frame, and nothing that drives a dialog is
@@ -593,6 +600,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   const {
     messages: splitMessages,
     isLoading: splitMessagesLoading,
+    readFailing: historyReadFailing,
     refresh: refreshSplitMessages,
   } = useSplitMessages({
     worktreeId,
@@ -889,6 +897,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       worktreeId,
       onFilePathClick: onFilePathClick ?? (() => {}),
       isLoading: splitMessagesLoading,
+      historyReadFailing,
       className: 'h-full',
       showToast,
       onInsertToMessage: onHistoryInsertToMessage,
@@ -912,6 +921,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       worktreeId,
       onFilePathClick,
       splitMessagesLoading,
+      historyReadFailing,
       showToast,
       onHistoryInsertToMessage,
       showArchived,
@@ -942,7 +952,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       <TerminalDisplay
         output={terminal.output}
         isActive={terminal.isRunning}
-        attaching={terminal.attaching}
+        attaching={attaching}
         isThinking={terminal.isThinking}
         autoScroll={terminal.autoScroll}
         onScrollChange={handleAutoScrollChange}
@@ -960,7 +970,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
       cliToolId,
       terminal.output,
       terminal.isRunning,
-      terminal.attaching,
+      attaching,
       terminal.isThinking,
       terminal.autoScroll,
       handleAutoScrollChange,
@@ -1143,6 +1153,14 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     [historyVisible, historyColumnSlot, chatSurfaceSlot, splitIndex],
   );
 
+  // Issue #5023: the history's failure is told only while a history is on screen
+  // (the column, or the chat surface) — it is polled behind a terminal too.
+  const readRetry = readRetryKind({
+    screenUnreadable: Boolean(screenUnreadable),
+    screenFailing: screenReadFailing,
+    historyFailing: historyReadFailing && (historyVisible || isChatSurface),
+  });
+
   // Issue #3514: see `buildComposerTarget`.
   const { text: composerTargetText, aria: composerTargetAria } = buildComposerTarget(
     t,
@@ -1161,6 +1179,8 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
         {screenUnreadable ? (
           <TerminalUnreadableNotice lastReadAt={screenUnreadable.lastReadAt} />
         ) : null}
+        {/* Issue #5023: the same place, and never beside the line above. */}
+        {readRetry ? <PaneReadRetryNotice kind={readRetry} /> : null}
         {/* Issue #3305: the same part the chat surface's card mounts, handed
             the same frame (`terminal.output`, #2809), so the two surfaces
             cannot offer different controls for one selection list. What it
@@ -1466,6 +1486,8 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     [
       // Issue #5036.
       screenUnreadable,
+      // Issue #5023.
+      readRetry,
       showNav,
       showPrompt,
       showEscapeHatch,
@@ -1635,7 +1657,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     <>
       {/* Issue #5036: the last row stays in view as the notice comes and goes. */}
       <KeepTailInView
-        marked={Boolean(screenUnreadable)}
+        marked={screenUnreadable ? 'unreadable' : readRetry}
         boxRef={outputBoxRef}
         followTerminal={terminal.autoScroll && !disableAutoFollow}
       />
@@ -1662,7 +1684,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
         agentUsageDetail={paneAgentUsageDetail}
         roleStatus={roleStatus}
         onFocus={onFocus}
-        attaching={terminal.attaching}
+        attaching={attaching}
         // Issue #2193: the header control's pressed state, and the body it names.
         surfaceMode={surfaceMode}
         onSurfaceModeChange={handleSurfaceModeChange}

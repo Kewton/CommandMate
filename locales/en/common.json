@@ -212,6 +212,11 @@
     "screen": "tmux is not answering. This is the last screen that was read, not the current one.",
     "screenNeverRead": "tmux is not answering. The screen has not been read yet."
   },
+  "readRetry": {
+    "screen": "Can't load the current screen. Retrying automatically.",
+    "history": "Can't load the conversation history. Retrying automatically.",
+    "both": "Can't load the current screen or the conversation history. Retrying automatically."
+  },
   "sort": {
     "options": "Sort options",
     "updatedAt": "Updated",

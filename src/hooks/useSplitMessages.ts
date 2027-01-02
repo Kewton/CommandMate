@@ -28,6 +28,7 @@
  *  - re-fetches once whenever the WS connection flips (connect *and* disconnect),
  *    which is how rows broadcast while the socket was down get picked up
  *  - `refresh()` for an immediate manual re-fetch (e.g. after sending a message)
+ *  - `readFailing` when the reads keep failing or keep not answering (#5023)
  *
  * The backing API + DB already support per-cliToolId message queries
  * (`/api/worktrees/[id]/messages?cliTool=<id>&limit=<n>&includeArchived=<bool>`,
@@ -38,6 +39,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import { useReadRetryMark, type ReadAsk } from '@/hooks/useReadRetryMark';
 import { fetchForHandoffPage } from '@/lib/handoff/page-owner';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { ChatMessage } from '@/types/models';
@@ -115,6 +117,11 @@ export interface UseSplitMessagesOptions {
 export interface UseSplitMessagesReturn {
   messages: ChatMessage[];
   isLoading: boolean;
+  /**
+   * Issue #5023: the reads of this history keep failing. `messages` and
+   * `isLoading` are what they are without it.
+   */
+  readFailing: boolean;
   /** Manually refresh; useful after sending a message in this split. */
   refresh: () => Promise<void>;
 }
@@ -202,6 +209,16 @@ export function useSplitMessages({
   // Issue #4345 1c: the worktree page's registration holder (the PC split's and the phone's
   // own History poll — the pair of the page's messages poll; none in the sessions view).
   const handoffOwner = useHandoffPageOwner();
+  // Issue #5023: counts the reads that end with nothing read. A pushed row is
+  // not a read of the history, so it does not clear the count.
+  const {
+    readFailing,
+    ask: askRead,
+    failed: readFailed,
+    ended: readEnded,
+    read: historyWasRead,
+    reset: resetReadMark,
+  } = useReadRetryMark(enabled);
 
   // Issue #1171: realtime access so a targeted kill (matching scoped stop event)
   // refreshes THIS split's history immediately instead of waiting for the poll.
@@ -259,7 +276,7 @@ export function useSplitMessages({
     };
   }, []);
 
-  const fetchMessages = useCallback(async (): Promise<void> => {
+  const fetchMessages = useCallback(async (readAsk: ReadAsk = askRead()): Promise<void> => {
     const requestedCli = cliToolId;
     const requestedInstance = resolvedInstanceId;
     const requestId = ++requestIdRef.current;
@@ -288,7 +305,10 @@ export function useSplitMessages({
         handoffOwner,
         `/api/worktrees/${worktreeId}/messages?${params.toString()}`,
       );
-      if (!response.ok) return;
+      if (!response.ok) {
+        readFailed(readAsk);
+        return;
+      }
       const data: ChatMessage[] = await response.json();
       if (isStale()) return;
       let next = parseMessageTimestamps(data);
@@ -301,13 +321,28 @@ export function useSplitMessages({
       }
       setMessages(next);
       setIsLoading(false);
+      historyWasRead();
     } catch (err) {
+      readFailed(readAsk);
       if (isStale()) return;
       // Network errors are swallowed; next interval will retry.
       console.error('[useSplitMessages] fetch error:', err);
       setIsLoading(false);
+    } finally {
+      readEnded(readAsk);
     }
-  }, [worktreeId, cliToolId, resolvedInstanceId, limit, includeArchived, handoffOwner]);
+  }, [
+    worktreeId,
+    cliToolId,
+    resolvedInstanceId,
+    limit,
+    includeArchived,
+    handoffOwner,
+    askRead,
+    readFailed,
+    readEnded,
+    historyWasRead,
+  ]);
 
   // When (worktreeId, cliToolId, instanceId) changes, clear stale messages so
   // the new instance starts from an empty state and re-enters the loading phase.
@@ -321,7 +356,8 @@ export function useSplitMessages({
     inFlightPushesRef.current = new Map();
     setMessages([]);
     setIsLoading(true);
-  }, [compositeKey]);
+    resetReadMark();
+  }, [compositeKey, resetReadMark]);
 
   // Initial + interval polling. Pauses when hidden, resumes on visible.
   //
@@ -338,14 +374,24 @@ export function useSplitMessages({
     // constants above, so the worktree screen is unchanged.
     const intervalMs = selectMessagesPollIntervalMs(cadence, { connected });
 
+    // The request of this effect's last poll (or its first kick). The other
+    // reads (`refresh()`, the return to the page, an invalidation) are not polls.
+    let polled: ReadAsk | null = null;
+    const poll = () => {
+      // Still out when the next turn comes: no answer is a failed read too.
+      if (polled) readFailed(polled);
+      polled = askRead();
+      void fetchMessages(polled);
+    };
+
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'hidden') return;
-      void fetchMessages();
+      poll();
     }, intervalMs);
 
     // Kick once immediately if the page is visible.
     if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
-      void fetchMessages();
+      poll();
     }
 
     const onVisibility = () => {
@@ -360,7 +406,7 @@ export function useSplitMessages({
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, cadence, connected, fetchMessages]);
+  }, [enabled, cadence, connected, fetchMessages, askRead, readFailed]);
 
   // Issue #1171: join the worktree room so scoped stop events are delivered
   // (ref-counted, so sharing the room with useTerminalPanePolling is harmless).
@@ -459,5 +505,5 @@ export function useSplitMessages({
 
   const refresh = useCallback(() => fetchMessages(), [fetchMessages]);
 
-  return { messages, isLoading, refresh };
+  return { messages, isLoading, readFailing, refresh };
 }

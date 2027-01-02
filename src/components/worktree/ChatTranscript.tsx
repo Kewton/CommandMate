@@ -453,6 +453,13 @@ export interface ChatTranscriptProps {
    */
   instanceId?: string;
   isLoading?: boolean;
+  /**
+   * Issue #5023: the reads of this history keep failing. No skeleton is drawn,
+   * and an empty column does not say there are no messages. A prop of its own
+   * rather than `isLoading={false}`: that reads as "the history has arrived",
+   * and an ended session would fix its previous rows before there are any.
+   */
+  historyReadFailing?: boolean;
   className?: string;
   onFilePathClick?: (path: string) => void;
   showToast?: ShowToast;
@@ -758,6 +765,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   cliToolId,
   instanceId,
   isLoading = false,
+  historyReadFailing = false,
   className = '',
   onFilePathClick,
   showToast,
@@ -1572,10 +1580,15 @@ export const ChatTranscript = memo(function ChatTranscript({
   const isGeneratingTurn = liveTurn !== null && liveTurn.settling !== true;
 
   const renderContent = () => {
-    if (isLoading) return <ChatTranscriptLoading />;
+    if (isLoading && !historyReadFailing) return <ChatTranscriptLoading />;
     // "No messages yet" under a bubble that is visibly being written is a lie
-    // the reader can see. The live tail below is the content in that case.
-    if (rows.length === 0) return liveTurn ? null : <ChatTranscriptEmpty />;
+    // the reader can see. The live tail below is the content in that case. Nor
+    // can it be said of a history that has not been read (#5023).
+    if (rows.length === 0) {
+      return liveTurn || (historyReadFailing && messages.length === 0) ? null : (
+        <ChatTranscriptEmpty />
+      );
+    }
 
     // [#1123] Zero-measurement fallback. See the file header: without this the
     // transcript is empty on the first paint and in every jsdom test.

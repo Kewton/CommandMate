@@ -14,6 +14,7 @@
  *  - autoScroll (per-pane)
  *  - screenUnreadable: the screen held is not the current one, because tmux does
  *    not answer, and when it was last read (Issue #5036)
+ *  - readFailing: the reads keep failing or keep not answering (Issue #5023)
  *
  * What it intentionally does NOT own:
  *  - Auto-Yes state — globally keyed by activeCliTab (mobile/header level)
@@ -64,6 +65,7 @@ import {
   useScreenUnreadable,
   type ScreenUnreadable,
 } from '@/hooks/useScreenUnreadable';
+import { useReadRetryMark, type ReadAsk } from '@/hooks/useReadRetryMark';
 import {
   DETAIL_PANE_POLLING_CADENCE,
   isGeneratingStatus,
@@ -406,6 +408,12 @@ export interface UseTerminalPanePollingReturn {
    */
   screenUnreadable: PaneScreenUnreadable | null;
   /**
+   * Issue #5023: the reads of this pane keep failing. Nothing else returned here
+   * changes with it — `attaching` in particular stays, because the chat surface
+   * reads `false` as "the server said there is no session".
+   */
+  readFailing: boolean;
+  /**
    * What this pane's agent says about the conversation it is in (Issue #2042).
    *
    * `{ session: null, context: null }` for every tool that publishes none — all
@@ -473,6 +481,15 @@ export function useTerminalPanePolling({
     unreadable: screenNotRead,
     reset: resetScreenMark,
   } = useScreenUnreadable();
+  // Issue #5023: counts the reads that end with nothing read.
+  const {
+    readFailing,
+    ask: askRead,
+    failed: readFailed,
+    ended: readEnded,
+    read: screenWasRead,
+    reset: resetReadMark,
+  } = useReadRetryMark(enabled);
   // The cliToolId active when the in-flight request was started. Even if the
   // requestId race protects against ordering inversions within the same CLI,
   // we also need to drop responses that landed under a different CLI.
@@ -606,6 +623,7 @@ export function useTerminalPanePolling({
     ): void => {
       // Issue #5036: whatever brought it, this is a screen that was read.
       screenApplied();
+      screenWasRead();
 
       const nextOutput = data.fullOutput ?? data.realtimeSnippet ?? '';
       const rawUnclassified = data.isUnclassifiedActive === true
@@ -697,10 +715,10 @@ export function useTerminalPanePolling({
         setPrompt({ visible: false, data: null, messageId: null, answering: false });
       }
     },
-    [screenApplied],
+    [screenApplied, screenWasRead],
   );
 
-  const fetchCurrentOutput = useCallback(async (): Promise<void> => {
+  const fetchCurrentOutput = useCallback(async (readAsk: ReadAsk = askRead()): Promise<void> => {
     const requestedCli = cliToolId;
     const requestedInstance = resolvedInstanceId;
     const requestId = ++requestIdRef.current;
@@ -732,6 +750,9 @@ export function useTerminalPanePolling({
             inFlightInstanceRef.current === requestedInstance
           ) {
             screenNotRead(screenAsk);
+            // The server answered for the screen: it has its own line (#5036).
+            // Passed along: the check above lets another worktree's answer by.
+            screenWasRead(readAsk);
           }
           return;
         }
@@ -740,9 +761,11 @@ export function useTerminalPanePolling({
         // server created (#2865) and shows none of it; returning here left the
         // pane on "Attaching…" for good. It is reported as not running, which
         // is what the worktree routes and the sidebar already say about it.
-        if (response.status === 409 && (await isForeignSessionResponse(response)) && !isStale()) {
-          applySnapshot({ isRunning: false, sessionStatus: 'idle' });
+        if (response.status === 409 && (await isForeignSessionResponse(response))) {
+          if (!isStale()) applySnapshot({ isRunning: false, sessionStatus: 'idle' });
+          return;
         }
+        readFailed(readAsk);
         return;
       }
       const data: CurrentOutputResponse = await response.json();
@@ -776,9 +799,12 @@ export function useTerminalPanePolling({
           : nextAgentSession
       );
     } catch (err) {
+      readFailed(readAsk);
       if (isStale()) return;
       // Network errors are swallowed; next interval will retry.
       console.error('[useTerminalPanePolling] fetch error:', err);
+    } finally {
+      readEnded(readAsk);
     }
   }, [
     worktreeId,
@@ -789,6 +815,10 @@ export function useTerminalPanePolling({
     askScreen,
     screenAnswered,
     screenNotRead,
+    askRead,
+    readFailed,
+    readEnded,
+    screenWasRead,
   ]);
 
   // When (worktreeId, cliToolId) changes, treat it like a fresh attach.
@@ -804,6 +834,7 @@ export function useTerminalPanePolling({
     // Issue #5036: the mark and the time were the previous target's, and so is
     // every request up to here.
     resetScreenMark();
+    resetReadMark();
     // Issue #1120: reset the push version guard so the new session's snapshots
     // (which restart their own version counter) are not rejected as stale.
     lastSnapshotVersionRef.current = 0;
@@ -836,7 +867,7 @@ export function useTerminalPanePolling({
     // never shows the previous instance's cost while its first poll is in
     // flight — the same reason the terminal output above is blanked.
     setAgentSession(EMPTY_AGENT_SESSION);
-  }, [compositeKey, resetScreenMark]);
+  }, [compositeKey, resetScreenMark, resetReadMark]);
 
   // Issue #1120: subscribe to the worktree room so terminal snapshots stream in.
   useEffect(() => {
@@ -956,11 +987,21 @@ export function useTerminalPanePolling({
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
+    // The request of this effect's last poll (or its first kick). `refresh()`
+    // and the return to the page are not polls and are not held here.
+    let polled: ReadAsk | null = null;
+
+    const poll = () => {
+      // Still out when the next turn comes: no answer is a failed read too.
+      if (polled) readFailed(polled);
+      polled = askRead();
+      void fetchCurrentOutput(polled);
+    };
 
     const startInterval = (ms: number) => {
       return setInterval(() => {
         if (document.visibilityState === 'hidden') return;
-        void fetchCurrentOutput();
+        poll();
       }, ms);
     };
 
@@ -986,7 +1027,7 @@ export function useTerminalPanePolling({
 
     // Kick once immediately if the page is visible.
     if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
-      void fetchCurrentOutput();
+      poll();
     }
 
     const onVisibility = () => {
@@ -1026,6 +1067,8 @@ export function useTerminalPanePolling({
     terminal.isUnclassifiedActive,
     prompt.visible,
     fetchCurrentOutput,
+    askRead,
+    readFailed,
   ]);
 
   const setAutoScroll = useCallback((next: boolean) => {
@@ -1046,6 +1089,7 @@ export function useTerminalPanePolling({
     terminal,
     prompt,
     screenUnreadable,
+    readFailing,
     agentSession,
     setAutoScroll,
     setPromptAnswering,

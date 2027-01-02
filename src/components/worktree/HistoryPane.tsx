@@ -97,6 +97,11 @@ export interface HistoryPaneProps {
   worktreePath?: string;
   onFilePathClick: (path: string) => void;
   isLoading?: boolean;
+  /**
+   * Issue #5023: the reads of this history keep failing. No skeleton is drawn,
+   * and an empty list does not say there are no messages.
+   */
+  historyReadFailing?: boolean;
   className?: string;
   showToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
   /** Issue #485: Callback when a message is inserted into message input */
@@ -273,6 +278,7 @@ export const HistoryPane = memo(function HistoryPane({
   worktreePath,
   onFilePathClick,
   isLoading = false,
+  historyReadFailing = false,
   className = '',
   showToast,
   onInsertToMessage,
@@ -679,11 +685,11 @@ export const HistoryPane = memo(function HistoryPane({
   };
 
   const renderContent = () => {
-    if (isLoading) {
+    if (isLoading && !historyReadFailing) {
       return <LoadingIndicator />;
     }
     if (visiblePairs.length === 0) {
-      return <EmptyState />;
+      return historyReadFailing && messages.length === 0 ? null : <EmptyState />;
     }
     // [Issue #1123] Zero-measurement fallback: when the virtualizer has not yet
     // measured a viewport it materializes no rows (first render before the
