@@ -1209,6 +1209,9 @@ export function inheritedBoundary(records, key, sinceFile) {
  * A try that was not started — the wait before it was not answered free (#4934 S1b) — is `held` (its cause and
  * which start of the call it would have been): the tries before it are all `earlier`, and none gives the verdict.
  *
+ * `ctx.taskId` takes the same value as the `--task` in `args`, so use startVerify, which does: without it no
+ * contract is checked and the note wrongly says no task is known (#4891).
+ *
  * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, earlier: object[], held?: { cause: object, attempt: number, head: string } }}
  */
 export function runVerify(ctx, args, logFile) {

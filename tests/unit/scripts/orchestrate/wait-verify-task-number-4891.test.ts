@@ -3,8 +3,9 @@
  * file with the task number it hands to `verify --task`, before every start.
  *
  * One table over the call (`--task` or not), when the task list reads, how the
- * contract and its file stand, and the path that starts `verify`. `main` runs
- * with a fake `run`, `spawnToLog`, `sleep` and clock over a temporary worktree.
+ * contract and its file stand, the path that starts `verify` and how the wait
+ * ended. `main` runs with a fake `run`, `spawnToLog`, `sleep` and clock over a
+ * temporary worktree.
  *
  * @vitest-environment node
  */
@@ -18,10 +19,12 @@ import { readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import {
   CONTRACT_PATH,
+  CURRENT_TASK_CREATED_AT,
   CURRENT_TASK_ID,
   OLD_TASK_ID,
   OTHER_SEAT_TASK_ID,
   type TaskNumberObservation,
+  seatOf,
   waitTaskNumberOracle,
 } from './wait-verify-task-number-4891.oracle';
 
@@ -60,6 +63,8 @@ function runRow(row: TableRow): TaskNumberObservation {
   const list = row.list as string;
   const contract = row.contract as string;
   const startPath = row.path as string;
+  const waitEnd = row.wait as string;
+  const seat = seatOf(waitEnd);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-task-number-4891-'));
   dirs.push(dir);
@@ -78,7 +83,7 @@ function runRow(row: TableRow): TaskNumberObservation {
     );
   if (contract !== 'yaml-missing') writeContractFile(contract === 'differs-before' ? OTHER_SCOPE : BASE_SCOPE);
 
-  const taskOf = (id: string, instance: string, createdMinutes: number) => ({
+  const taskOf = (id: string, instance: string, createdAt: string) => ({
     id,
     cliToolId: instance,
     instanceId: instance,
@@ -86,17 +91,19 @@ function runRow(row: TableRow): TaskNumberObservation {
     goal: GOAL,
     contractPath: CONTRACT_PATH,
     contract: { version: 1, goal: GOAL, scope: BASE_SCOPE, verify: { gates, gateDefinitions: [] } },
-    createdAt: iso(createdMinutes),
+    createdAt,
     status: 'running',
   });
-  const otherSeat = taskOf(OTHER_SEAT_TASK_ID, 'codex', -1);
-  const current = taskOf(CURRENT_TASK_ID, 'claude', -10);
-  const old = taskOf(OLD_TASK_ID, 'claude', -60);
+  const otherSeat = taskOf(OTHER_SEAT_TASK_ID, 'codex', iso(-1));
+  const current = taskOf(CURRENT_TASK_ID, seat, CURRENT_TASK_CREATED_AT);
+  const old = taskOf(OLD_TASK_ID, seat, iso(-60));
   const listed = list === 'no-seat-task' ? [otherSeat] : [otherSeat, current, old];
 
   const stderr: string[] = [];
   const children: string[][] = [];
   const taskShows: string[][] = [];
+  const signalReads: string[][] = [];
+  const unknownCalls: string[][] = [];
   const beforeStarts: string[][] = [];
   const events: string[] = [];
   let clock = T0;
@@ -108,10 +115,17 @@ function runRow(row: TableRow): TaskNumberObservation {
 
   const ok = (stdout: string) => ({ status: 0, stdout, stderr: '' });
   const fail = { status: 1, stdout: '', stderr: 'HTTP 503' };
+  const unknown = (command: string, args: string[]) => {
+    unknownCalls.push([command, ...args]);
+    return fail;
+  };
+  const signalLine = `DONE: #4891 ${HEAD} verify exit 0\n`;
   const listReads = () => {
     if (list === 'never') return false;
-    if (list === 'after-wait') return listCalls > 3;
+    // Three reads at the start and one after the wait fail; with a signal to wait for, that one too.
+    if (list === 'after-wait') return listCalls > (waitEnd === 'signal-seen' ? 4 : 3);
     if (list === 'after-first-spawn') return verifySpawns > 0;
+    if (list === 'start-then-unreadable') return verifySpawns === 0;
     return true;
   };
 
@@ -122,15 +136,15 @@ function runRow(row: TableRow): TaskNumberObservation {
       if (args[0] === 'wait') {
         events.push('wait');
         fs.writeFileSync(logFile, WAIT_LOG);
-        return 0;
+        return waitEnd === 'not-started' ? 21 : 0;
       }
-      beforeStarts.push(events.slice(-2));
+      beforeStarts.push(events.slice(-3));
       events.push('spawn');
       verifySpawns += 1;
-      clock = T0 + verifySpawns * 10 * 60_000;
+      clock = Math.max(clock, T0 + verifySpawns * 10 * 60_000);
       const first = verifySpawns === 1;
       if (first && contract === 'differs-after-first') writeContractFile(OTHER_SCOPE);
-      if (first && startPath === 'after-409') {
+      if (verifySpawns <= 2 && startPath === 'after-409') {
         fs.writeFileSync(logFile, BUSY_LOG);
         return 99;
       }
@@ -152,7 +166,7 @@ function runRow(row: TableRow): TaskNumberObservation {
           // A commit after the verification started: the path that verifies again.
           return ok(`${iso(startPath === 'reverify' && gitLogCalls === 1 ? 6 : 3)}\n`);
         }
-        throw new Error(`unexpected git ${sub.join(' ')}`);
+        return unknown(command, args);
       }
       if (args[0] === 'task' && args[1] === 'list') {
         events.push('task-list');
@@ -168,6 +182,14 @@ function runRow(row: TableRow): TaskNumberObservation {
         return task ? ok(JSON.stringify({ task, lastVerificationRun: null })) : fail;
       }
       events.push(args[0]);
+      if (args[0] === 'reply') {
+        signalReads.push(args);
+        return ok(JSON.stringify({ reply: signalLine }));
+      }
+      if (args[0] === 'capture' && args.includes('--pane')) {
+        signalReads.push(args);
+        return ok(signalLine);
+      }
       if (args[0] === 'capture' && args.includes('--json')) {
         return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
       }
@@ -180,16 +202,21 @@ function runRow(row: TableRow): TaskNumberObservation {
         if (id === 12 && startPath === 'after-mutex') return ok(JSON.stringify({ run: MUTEX_RUN_VIEW }));
         return ok(JSON.stringify({ run: { id, worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) } }));
       }
-      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+      return unknown(command, args);
     },
-    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
-    sleep: () => {
+    resolveTarget: () => ({ instanceId: seat, cliToolId: seat }),
+    // The clock moves with every sleep, so a signal that is never seen ends the wait.
+    sleep: (ms: number) => {
       events.push('sleep');
+      clock += ms;
     },
     now: () => new Date(clock),
     home,
     log: () => {},
-    error: (line: string) => stderr.push(line),
+    error: (line: string) => {
+      stderr.push(line);
+      if (line.includes('task を決められない')) events.push('no-number-note');
+    },
     waitHeavy: () => {
       events.push('heavy');
       heavyCalls += 1;
@@ -209,7 +236,7 @@ function runRow(row: TableRow): TaskNumberObservation {
     exit = waitVerifyMain(
       [
         ...['--run-dir', runDir, '--issues', '4891', '--issue', '4891'],
-        ...['--wt', 'wt-1', '--worktree', worktree, '--instance', 'claude'],
+        ...['--wt', 'wt-1', '--worktree', worktree, '--instance', seat],
         ...(call === 'with-task' ? ['--task', CURRENT_TASK_ID] : []),
       ],
       deps
@@ -218,14 +245,18 @@ function runRow(row: TableRow): TaskNumberObservation {
     spy.mockRestore();
   }
 
+  const records = readRecords(runDir, '4891').records;
   return {
     exit,
     stderr,
     children,
     taskShows,
+    signalReads,
     beforeStarts,
-    records: readRecords(runDir, '4891').records.length,
+    records: records.length,
+    recordTaskIds: records.map((record: { taskId?: string | null }) => record.taskId ?? null),
     autoYesOffs,
+    unknownCalls,
   };
 }
 
@@ -234,12 +265,12 @@ defineTableTest<TaskNumberObservation>({
   axes: {
     call: { values: ['with-task', 'without-task'], neutral: 'with-task' },
     list: {
-      values: ['start', 'after-wait', 'after-first-spawn', 'no-seat-task', 'never'],
+      values: ['start', 'after-wait', 'after-first-spawn', 'no-seat-task', 'never', 'start-then-unreadable'],
       neutral: 'start',
       alike: [
         {
-          value: 'after-wait',
-          reason: '待ちの後に読める一覧でも、番号は 1 つ目の起動の前に決まる — 始めに読めるのと答えが同じ',
+          value: 'start-then-unreadable',
+          reason: '番号は 1 つ目の起動の前に決めて変えない — 後で一覧が読めなくても始めに読めるのと答えが同じ',
         },
       ],
     },
@@ -257,6 +288,7 @@ defineTableTest<TaskNumberObservation>({
       neutral: 'match',
     },
     path: { values: ['once', 'after-409', 'after-mutex', 'reverify'], neutral: 'once' },
+    wait: { values: ['completed', 'not-started', 'signal-seen'], neutral: 'completed' },
   },
   exclude: [
     {

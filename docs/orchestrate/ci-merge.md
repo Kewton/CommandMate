@@ -93,7 +93,7 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 
 - 契約の生成（`scripts/orchestrate/contract.mjs`）は、`gates` に `unit` を含むとき `unitReason: { kind: setup | rename | shared-meaning, why }` を求める。無ければ problems にして生成せず止める（`kind: setup` は scope に `tests/setup.ts`・`tests/helpers/**`（下の path 可）・`vitest.config.ts` のどれかが要る）。理由は goal の決定の節に「【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）」の 1 行で残る
 - `wait-verify.mjs --task` は、verify の前に `task show --json` の task の契約と worktree の `contractPath` の yaml の `verify.gates`・`scope` を照らし、食い違えば verify を出さず exit 2 で「契約のファイルが task の作成の後に変わった。task を作り直して verify」と止める。task の `gates` に `unit` があり goal に「【全体の unit】」が無いときも止める（`contractPath` が無い・読めない・yaml でないときは注 1 行で照らさずに進む）
-- `--task` を付けない `wait-verify.mjs` の呼び出しも、始めの一覧から task を決められた時は、その task（`verify --task` に渡すもの）で上と同じ照らしをする。決められない時だけ、注を 1 行出し、照らさずに検証する（#4891）
+- `--task` を付けない `wait-verify.mjs` の呼び出しも、始めの時点の task を一覧から決められた時は、その task（`verify --task` に渡すもの）で上と同じ照らしをする。決められない時だけ、注を 1 行出し、照らさずに検証する（#4891）
 
 **手元ではテスト全体に切り替えない。全体は CI に任せる（人の承認 2026-11-19、Sprint 7 のレーン V3 で実装）。**
 実測（2026-11-18、run 3374〜3427）: docs・README・`.claude/**`・`scripts/**` を 1 つ変えるだけで `mode=full` になり、ほぼ全 PR が
