@@ -177,8 +177,8 @@ describe('policy constants', () => {
 // on the grounds that they are low-sensitivity metadata. Two findings closed it:
 //
 //  1. They are not low-sensitivity. `/api/worktrees` carries `lastUserMessage`
-//     (the prompt text sent to the agent, 200 chars), `lastMessagesByCli`,
-//     `sessionNotes` and absolute repository paths.
+//     (the prompt text sent to the agent, 200 chars), `sessionNotes` and
+//     absolute repository paths.
 //  2. A cache read in a Service Worker cannot be authenticated. The auth cookie
 //     is `httpOnly`, so the worker cannot see it, the server sends no
 //     `Vary: Cookie`, and there is no per-user identity to key a cache on —

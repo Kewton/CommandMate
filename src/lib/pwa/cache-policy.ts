@@ -34,9 +34,8 @@
  *     `cache.put()` stores a `no-store` response as happily as any other. This
  *     denylist is the only thing standing between an API response and the disk.
  *
- * `GET /api/worktrees` also carries `lastUserMessage` / `lastMessagesByCli` /
- * `sessionNotes`, so "it is only metadata" was not true either. Since Issue
- * #2512 it carries `autoYesByInstance` too — which sessions are answering their
+ * `GET /api/worktrees` also carries `lastUserMessage` / `sessionNotes`, so "it is
+ * only metadata" was not true either. Since Issue #2512 it carries `autoYesByInstance` too — which sessions are answering their
  * own prompts right now, and until when — which a cached copy would keep
  * reporting after the arming it describes has been turned off.
  *

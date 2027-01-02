@@ -19,80 +19,6 @@ import {
 } from './migrations/worktree-id-rename';
 import { inBatches } from './migrations/worktree-archive';
 
-/**
- * Get latest user message per CLI tool for multiple worktrees (batch query)
- * Optimized to avoid N+1 query problem
- *
- * R4-001: SQL IN clause for cli_tool_id removed to eliminate SQL injection risk.
- * All cli_tool_id values are fetched; filtering happens at application layer.
- * Tool count is at most 4-5, so the performance impact is negligible.
- *
- * R2-002: Return type changed to Partial<Record<CLIToolType, string>>
- */
-function getLastMessagesByCliBatch(
-  db: Database.Database,
-  worktreeIds: string[]
-): Map<string, Partial<Record<CLIToolType, string>>> {
-  if (worktreeIds.length === 0) {
-    return new Map();
-  }
-
-  // Single query to get latest user message for each worktree/cli_tool combination
-  // Uses window function to rank messages and filter to only the latest per group.
-  // Issue #5024: the ranking carries rowids only, so that the text of the messages
-  // does not go through the sort. What is read still grows with the number of user
-  // rows and the length of their text: `cli_tool_id` is not in the index, and is
-  // stored after the text in the row. Among equal times the first stored wins, and
-  // the outer ORDER BY is the order of the keys in the API response.
-  const placeholders = worktreeIds.map(() => '?').join(',');
-  const stmt = db.prepare(`
-    WITH ranked_messages AS (
-      SELECT
-        worktree_id,
-        cli_tool_id,
-        rowid AS message_rowid,
-        ROW_NUMBER() OVER (
-          PARTITION BY worktree_id, cli_tool_id
-          ORDER BY timestamp DESC, rowid ASC
-        ) as rn
-      FROM chat_messages
-      WHERE worktree_id IN (${placeholders})
-        AND role = 'user'
-        ${ACTIVE_FILTER}
-    )
-    SELECT r.worktree_id, r.cli_tool_id, c.content
-    FROM ranked_messages r
-    JOIN chat_messages c ON c.rowid = r.message_rowid
-    WHERE r.rn = 1
-    ORDER BY r.worktree_id ASC, r.cli_tool_id ASC
-  `);
-
-  const rows = stmt.all(...worktreeIds) as Array<{
-    worktree_id: string;
-    cli_tool_id: string;
-    content: string;
-  }>;
-
-  // Build result map
-  const result = new Map<string, Partial<Record<CLIToolType, string>>>();
-
-  // Initialize all worktree IDs with empty objects
-  for (const id of worktreeIds) {
-    result.set(id, {});
-  }
-
-  // Populate with query results
-  for (const row of rows) {
-    const existing = result.get(row.worktree_id) || {};
-    // Cut here, not with SQL's SUBSTR: that one counts code points and stops at a NUL.
-    existing[row.cli_tool_id as CLIToolType] = row.content.substring(0, 50);
-    result.set(row.worktree_id, existing);
-  }
-
-  return result;
-}
-
-
 /** Shared empty set, so the common "no repository declares anything" path allocates nothing. */
 const EMPTY_ID_SET: ReadonlySet<string> = new Set<string>();
 
@@ -190,10 +116,6 @@ export function getWorktrees(
     last_assistant_message_at: number | null;
   }>;
 
-  // Batch fetch last messages for all worktrees (N+1 optimization)
-  const worktreeIds = rows.map(row => row.id);
-  const lastMessagesByCliMap = getLastMessagesByCliBatch(db, worktreeIds);
-
   // Issue #2065: read the server-wide default ONCE. `upsertWorktree` never
   // writes `selected_agents`, so on a scan/sync-populated install every row
   // below takes the fallback path — resolving it per row would turn one point
@@ -242,8 +164,6 @@ export function getWorktrees(
   };
 
   return rows.map((row) => {
-    const lastMessagesByCli = lastMessagesByCliMap.get(row.id) || {};
-
     return {
       id: row.id,
       name: row.name,
@@ -256,7 +176,6 @@ export function getWorktrees(
       lastUserMessage: row.last_user_message || undefined,
       lastUserMessageAt: row.last_user_message_at ? new Date(row.last_user_message_at) : undefined,
       lastMessageSummary: row.last_message_summary || undefined,
-      lastMessagesByCli,
       updatedAt: row.updated_at ? new Date(row.updated_at) : undefined,
       lastViewedAt: row.last_viewed_at ? new Date(row.last_viewed_at) : undefined,
       lastAssistantMessageAt: row.last_assistant_message_at ? new Date(row.last_assistant_message_at) : undefined,

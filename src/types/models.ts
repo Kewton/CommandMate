@@ -236,8 +236,6 @@ export interface Worktree {
   lastUserMessageAt?: Date;
   /** Summary of last message (for list view) - DEPRECATED: use lastUserMessage instead */
   lastMessageSummary?: string;
-  /** Latest messages per CLI tool (truncated to 50 chars each) */
-  lastMessagesByCli?: Partial<Record<CLIToolType, string>>;
   /** Last updated timestamp */
   updatedAt?: Date;
   /** Timestamp when user last viewed this worktree (for unread tracking) */

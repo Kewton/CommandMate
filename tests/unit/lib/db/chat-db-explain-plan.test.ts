@@ -4,10 +4,9 @@
  * Verifies that role/archived/timestamp queries use the new composite index
  * idx_messages_worktree_role_archived_time after Migration #32.
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { runMigrations } from '../../../../src/lib/db/db-migrations';
-import { getWorktrees, upsertWorktree } from '../../../../src/lib/db/worktree-db';
 
 interface ExplainRow {
   id: number;
@@ -66,27 +65,6 @@ describe('chat-db EXPLAIN QUERY PLAN (Issue #708)', () => {
       LIMIT 1
     `;
     const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('test-id') as ExplainRow[];
-    expect(explainContainsIndex(rows, TARGET_INDEX)).toBe(true);
-  });
-
-  it('getLastMessagesByCliBatch ROW_NUMBER subquery uses idx_messages_worktree_role_archived_time', () => {
-    // Issue #5024: the statement the product prepares, not a copy of it.
-    upsertWorktree(db, {
-      id: 'test-id',
-      name: 'test-id',
-      path: '/path/test-id',
-      repositoryPath: '/repo',
-      repositoryName: 'Repo',
-    });
-    const prepare = vi.spyOn(db, 'prepare');
-    getWorktrees(db);
-    const ranking = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('ROW_NUMBER'));
-    prepare.mockRestore();
-
-    const rows = ranking.flatMap((sql) => {
-      const params = Array.from({ length: sql.split('?').length - 1 }, () => 'test-id');
-      return db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as ExplainRow[];
-    });
     expect(explainContainsIndex(rows, TARGET_INDEX)).toBe(true);
   });
 });
