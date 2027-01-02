@@ -175,8 +175,9 @@ tmux が時間内に答えない間は、**最後に確かめた状態を最長 
 - 時計が大きく戻った時は、実際より新しい時刻が付く事が在ります。
 - スマホのヘッダーは、道具ごとの一番古い時刻を出します。同じ道具の別名のエージェントが在ると、タブの読み上げと違う事が
   在ります。
-- `commandmate ls`・`commandmate peers` の表には印が出ません。`commandmate ls --json` の `heldSince` で見分けます。
-  `commandmate peers` は `--json` にも出ません。「不明」は、どちらの表でも `ready` と出ます。`commandmate ls` は理由の欄に、
+- `commandmate ls`・`commandmate peers` にも、確かめた時刻が出ます（`HELD_SINCE` の列と `held since:`。`--json` では
+  `heldSince`）。表の時刻は、コマンドを打った機械の時間帯です。
+  「不明」は、どちらの表でも `ready` と出ます。`commandmate ls` は理由の欄に、
   `default (no evidence)` のように、`(no evidence)` の付いた理由が出ます（同じ道具のエージェントが 2 つ以上在ると `-`）。
   `commandmate peers` には理由の欄が在りません。
 - Sessions の一覧の「+N」には、畳まれた中の一番古い時刻だけが出ます。
