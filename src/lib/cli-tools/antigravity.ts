@@ -21,6 +21,7 @@ import {
   capturePane,
 } from '../tmux/tmux';
 import { sendMessageWithSubmitVerification } from './submit-verified-sender';
+import { readLaunchModel, recordLaunchModel } from '../tmux/launch-model';
 import { invalidateCache } from '../tmux/tmux-capture-cache';
 import {
   ANTIGRAVITY_SELECTION_LIST_PATTERN,
@@ -415,7 +416,8 @@ export class AntigravityTool extends BaseCLITool {
    * @param model - Issue #989: Model to launch with (`agy --model <model>`).
    *   agy has no in-session model-switch command, so this only takes effect
    *   when starting a brand-new session; the caller must not pass a model
-   *   for a session that is already running.
+   *   for a session that is already running. A relaunch in the pane of an agy
+   *   that exited passes none and keeps the model of that launch (Issue #4506).
    */
   protected async launchSession(worktreeId: string, worktreePath: string, instanceId?: string, model?: string): Promise<void> {
     // Issue #4452: the user aimed at antigravity, so its version may be read from now on.
@@ -478,7 +480,8 @@ export class AntigravityTool extends BaseCLITool {
         executablePath,
         worktreePath,
       });
-      const launchCommand = model ? `${base} --model ${shellSingleQuote(model)}` : base;
+      const launchModel = model ?? (exists ? await readLaunchModel(sessionName) : undefined);
+      const launchCommand = launchModel ? `${base} --model ${shellSingleQuote(launchModel)}` : base;
 
       // Issue #3360: the plan above is built BEFORE the tmux session, because
       // under UAT isolation it throws instead of launching — and a refused
@@ -494,6 +497,7 @@ export class AntigravityTool extends BaseCLITool {
         // (Issue #1624) — do not re-hardcode it here.
         await this.createLaunchPane(sessionName, worktreePath);
       }
+      if (model) await recordLaunchModel(sessionName, model);
 
       // Issue #3757: from the launch line to the end of `waitForReady`, a trust
       // screen is this window's to confirm; the poller records nothing for it.

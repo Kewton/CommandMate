@@ -91,6 +91,12 @@ export const CM_UPDATED_OPTION = '@cm_updated';
  * saving a scraped reply off a terminal-sized frame.
  */
 export const CM_DELEGATED_OPTION = '@cm_delegated';
+/**
+ * User option carrying the `--model` the session's agent was launched with
+ * (Issue #4506). Not in {@link CM_SESSION_OPTIONS}: a relaunch reads it, so
+ * `CM_TMUX_STATUS=off` must not remove it.
+ */
+export const CM_LAUNCH_MODEL_OPTION = '@cm_launch_model';
 
 /**
  * Every `@cm_*` option this feature writes, in the order they are removed.

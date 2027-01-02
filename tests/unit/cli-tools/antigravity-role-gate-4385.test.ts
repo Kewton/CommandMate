@@ -127,6 +127,11 @@ vi.mock('@/lib/tmux/tmux', () => {
   }
 });
 vi.mock('@/lib/tmux/tmux-capture-cache', () => ({ invalidateCache: vi.fn() }));
+// Issue #4506: the model is kept on a tmux session, and there is none here.
+vi.mock('@/lib/tmux/launch-model', () => ({
+  recordLaunchModel: vi.fn(async () => undefined),
+  readLaunchModel: vi.fn(async () => undefined),
+}));
 vi.mock('@/lib/tmux/session-ownership', () => ({
   assertSessionNotForeign: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
 }));

@@ -25,6 +25,12 @@ import type { CLIToolType } from '@/lib/cli-tools/types';
 import { stripAnsi } from '@/lib/detection/cli-patterns';
 import { detectSessionStatus } from '@/lib/detection/status-detector';
 
+// Issue #4506: the model is kept on a tmux session, and there is none here.
+vi.mock('@/lib/tmux/launch-model', () => ({
+  recordLaunchModel: vi.fn(async () => undefined),
+  readLaunchModel: vi.fn(async () => undefined),
+}));
+
 // Mock tmux functions
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: vi.fn().mockResolvedValue(false),

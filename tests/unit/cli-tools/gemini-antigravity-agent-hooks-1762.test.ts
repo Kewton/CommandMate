@@ -37,6 +37,12 @@ import { GeminiTool } from '@/lib/cli-tools/gemini';
 import { getAgentEventGenerationStartedAt } from '@/lib/session/agent-event-state';
 import { LAUNCH_SCREEN_CLEAR_PREFIX, withLaunchScreenCleared } from '@/lib/session/launch-screen';
 
+// Issue #4506: the model is kept on a tmux session, and there is none here.
+vi.mock('@/lib/tmux/launch-model', () => ({
+  recordLaunchModel: vi.fn(async () => undefined),
+  readLaunchModel: vi.fn(async () => undefined),
+}));
+
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: vi.fn().mockResolvedValue(false),
   createSession: vi.fn().mockResolvedValue(undefined),

@@ -319,9 +319,9 @@ export function staleReadyCandidate(
  *
  * The merge above prefers the agent's own account to the screen, and until this
  * Issue the only exception was a scraper `waiting` (#1708). That is correct for
- * every tool that can say when a turn BEGINS — claude, codex, copilot, gemini
- * and antigravity all post a turn-opening event, so a live turn replaces the
- * previous turn's `stop` before the first generating frame is ever read.
+ * every tool that can say when a turn BEGINS — claude, codex, copilot and gemini
+ * all post a turn-opening event, so a live turn replaces the previous turn's
+ * `stop` before the first generating frame is ever read.
  *
  * Command Code can post neither: no `UserPromptSubmit`, and no `PreToolUse` /
  * `PostToolUse` on a turn that calls no tool. The previous turn's `ready /
