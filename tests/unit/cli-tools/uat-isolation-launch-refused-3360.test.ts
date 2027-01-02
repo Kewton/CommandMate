@@ -20,6 +20,12 @@ vi.mock('@/lib/tmux/session-ownership', () => ({
   assertSessionNotForeign: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
 }));
 
+// Issue #4506: the model is kept on a tmux session, and there is none here.
+vi.mock('@/lib/tmux/launch-model', () => ({
+  recordLaunchModel: vi.fn(async () => undefined),
+  readLaunchModel: vi.fn(async () => undefined),
+}));
+
 const sessions = new Set<string>();
 vi.mock('@/lib/tmux/tmux', () => ({
   hasSession: vi.fn(async (name: string) => sessions.has(name)),
