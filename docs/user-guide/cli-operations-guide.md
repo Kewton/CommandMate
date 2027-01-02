@@ -177,7 +177,7 @@ commandmate ls --json \
 | `sessionStatusByCli.<tool>.statusEvidence` | `'positive'`（何かが肯定的に確認した）／`'none'`（肯定的な裏付けが無い。読めなかった場合を含む） |
 | `sessionStatusByCli.<tool>.sessionStatusReason` | スクレイパーの理由コード。作業中かどうか（`isProcessing`）にはエージェント自身の hook（`Stop` など）も `capture --json` と同じ規則で反映されるため、`Stop` の直後は作業中の行が画面に残っていても `isProcessing: false` になり、理由は `thinking_indicator` のままのことがあります（Issue #3377） |
 | `sessionStatusByCli.<tool>.lastKnownStatus` / `lastKnownStatusAt` | 最後に**肯定的に確認できた**状態とその時刻。サーバーのメモリ上に保持（TTL 30 分、再起動でクリア、セッション停止で破棄） |
-| `sessionStatusByCli.<tool>.heldSince` | tmux が答えない間に持ち越した状態の、確かめた時刻（epoch ms）。普段は付かない。`ls` の表には印が出ない（Issue #5027） |
+| `sessionStatusByCli.<tool>.heldSince` | tmux が答えない間に持ち越した状態の、確かめた時刻（epoch ms）。普段は付かない。instance ごとの値は `sessionStatusByInstance.<instanceId>.heldSince`。表では、`idle` でないセッションの中で一番古い物が [HELD_SINCE 列](#held_since列の意味issue-5036) に出る（Issue #5027） |
 
 ### AUTO_YES列の意味（Issue #2575）
 
@@ -228,6 +228,35 @@ commandmate ls | awk -F'  +' '$3 == "waiting" && $6 ~ /^off/'
 
 > `$NF` ではなく `$6` を見ています。`off (codex-2)` の括弧は**空白 1 個**で繋がっているため、
 > `$NF` だと `(codex-2)` を拾ってしまい、多エージェントの行だけが漏れます。
+
+### HELD_SINCE列の意味（Issue #5036）
+
+tmux が一時的に答えない間、サーバーは最後に確かめた状態を最長 60 秒残します。HELD_SINCE は、その状態を**確かめた時刻**です
+（`ls` を打った機械の時間帯で `HH:MM:SS`。日付は付きません）。時刻の付いた行には、いま読めたのでない状態のセッションが
+在ります。セッションが複数の時は、STATUS を決めた物とは限りません。
+
+```
+ID           NAME     STATUS   REASON              DEFAULT  AUTO_YES  HELD_SINCE
+-----------  -------  -------  ------------------  -------  --------  ----------
+commandmate  develop  running  thinking_indicator  claude   1:05:33   10:21:33
+localllm     main     idle     -                   claude   off       -
+```
+
+- この列は、**表に時刻の付く行が 1 つでも在る時だけ**、AUTO_YES の後ろに出ます。ふだんの表は 6 列のままです。時刻の無い行は `-` です。
+- 1 つの worktree に複数のセッションが在る時は、`idle` でない物の中で**一番古い時刻**です。どのセッションの時刻かは、
+  `--json` の `sessionStatusByInstance.<instanceId>.heldSince`（epoch ms）で見ます。打ったセッションと同じリポジトリの、
+  名簿に在る物なら、`commandmate peers` にも出ます。
+- 1 つのセッションに時刻が付くのは、最後の確認から最長 60 秒です。その後も tmux が答えなければ、時刻は無くなり、その
+  セッションの状態はサーバーに分かる範囲の物になります。tmux にセッションの一覧を聞けない時は `idle`、エージェントが
+  居るかを聞けない時は `ready`（理由は `default (no evidence)`。同じ道具のインスタンスが 2 つ以上在ると `-`）、画面だけが
+  読めない時は `running` か `ready` です。
+- **時刻が無いことは「いま読めた」という意味ではありません**（`-` も、列が無いことも）。ほかに、最後の確認から 60 秒を過ぎた、
+  確かめた状態がまだ無い（サーバーの起動の直後など）、サーバーが v0.66.0 より古い（時刻を送らない）、などの事も在ります。
+  CLI はどれなのかを見分けられません。
+- 送信や停止は、この時刻では決めません。その場で tmux に聞きます。
+
+> **列の数が時で変わるので、台本は `--json` か `--quiet` を使ってください。** この列が出ても 1〜6 列目の順と始まりの位置は変わりませんが、
+> 最後の列を読む書き方（`$NF`）は、時刻が出ている間だけ別の列を読みます。
 
 ---
 
@@ -1214,6 +1243,22 @@ commandmate-issue-102 / codex
 `status`（`waiting` / `running` / `ready` / `idle`。語は `ls` と同じ）は**その行のセッション自身**の状態です（Issue #4346）。
 同じ worktree の別のセッションが動いていても、起動していないセッションの行は `idle` です。各セッションの状態を返さない古い
 サーバーでは、従来どおり worktree 全体の状態を出します。
+
+tmux が一時的に答えず、`status` が最後に確かめた状態の時は、その後ろに確かめた時刻が付きます（Issue #5036）。
+
+```text
+commandmate-issue-102 / codex
+  alias: Codex   tool: codex   status: ready   held since: 10:21:33
+  commandmate ask commandmate-issue-102 --instance codex "<request>"
+```
+
+`--json` では、時刻の付く行にだけ `heldSince`（epoch ms の数）が付きます。付かない行には、鍵そのものが在りません（`null` ではありません）。
+時刻は `status` を決めたのと同じ記録から取り、`idle` の行には付きません。付くのは、最後の確認から最長 60 秒です。
+
+**時刻が無いことは「いま読めた」という意味ではありません。** ほかに、最後の確認から 60 秒を過ぎた、確かめた状態がまだ無い
+（サーバーの起動の直後など）、サーバーが v0.66.0 より古い（時刻を送らない）、などの事も在ります。CLI はどれなのかを
+見分けられません。60 秒を過ぎた後の状態の出方は [`ls` の HELD_SINCE 列](#held_since列の意味issue-5036) と同じですが、`peers` には
+理由の欄が在りません。送信や停止は、この時刻では決めません。
 
 ### 終了コード
 
@@ -3620,6 +3665,7 @@ commandmate instances <worktree-id> set-role <instance-id> --role reviewer  # �
 
 `kill` は止めたインスタンスの Auto-Yes も無効にします（止めていない別インスタンスの Auto-Yes は残ります）。
 `instances <worktree-id> kill <instance-id>` は成功すると stderr に、そのインスタンスの Auto-Yes も解除したことと、再開のコマンド（`commandmate auto-yes <worktree-id> --instance <instance-id> --enable`。`--duration` の既定は 1h）を 1 行で出します（以前 ON だったかは照会しません。stdout と終了コードは変わりません）。
+対象のインスタンスが動いていないときは何も止めず、そのことを stderr に出して exit 30（`NO_ACTIVE_SESSIONS`）で終わります（Issue #4765。worktree が見つからないときは従来どおり exit 99）。`remove --kill` は動いていなくても名簿から削除して exit 0 です。
 `kill`（`remove --kill` も）が成功すると、どの worktree・インスタンスの、どの tmux セッション（サーバーの
 応答の `killedSessions`）を、どこ（cwd と tmux セッション）から止めたかを
 `~/.commandmate/session-kills/<UTC 日付>.jsonl` に 1 行記録します（30 日で削除）。
@@ -5158,7 +5204,7 @@ commandmate ls --token your-token
 | 5 | UPDATE_FAILED | 更新に失敗（`update`: registry照会 / `npm install -g` / バージョン検証、`agents update`: エージェント CLI の更新コマンド） |
 | 10 | PROMPT_DETECTED | wait中にプロンプトを検出 |
 | 11 | UPSTREAM_FAULT | ターン終了時に画面に上流障害があった（`wait --fail-on-upstream-fault`。`ask` は常時）。stderr / `--json` に `id=...`。`id=context-limit` は `instances <wt> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別の instance・別のモデルへ送る（#3936） |
-| 30 | NO_ACTIVE_SESSIONS | interruptの対象となる稼働中セッションが無い |
+| 30 | NO_ACTIVE_SESSIONS | `interrupt` / `instances <wt> kill` の対象となる稼働中セッションが無い |
 | 31 | ROLE CONFLICT | ロールや名簿の競合（`name_conflict` / `name_changed` / `version_conflict` / `role_in_use` / `instance_exists` / `roster_changed`）。何も変更・送信していない。ロールを付けない `instances add` / `remove` / `alias` でも出る。例外: `remove --kill` はセッションが停止済みのことがある |
 | 32 | ROLE NOT_SENT | ロールの条件を満たさない、またはロールのために起動を拒否。本文は入力していない（`send` / `ask`） |
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |

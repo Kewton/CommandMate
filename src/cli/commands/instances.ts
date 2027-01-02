@@ -12,7 +12,7 @@
 
 import { noteAntigravityNotice } from '../utils/antigravity-notice';
 import { Command } from 'commander';
-import { ExitCode, getErrorMessage, RoleExitCode } from '../types';
+import { ExitCode, getErrorMessage, InterruptExitCode, RoleExitCode } from '../types';
 import type { InstancesOptions } from '../types';
 import type { AgentInstance } from '../types/api-responses';
 import { ApiClient, ApiError, isValidWorktreeId, isValidInstanceId, rethrowIfDeadlineExceeded } from '../utils/api-client';
@@ -906,6 +906,17 @@ function recordSessionKill(worktreeId: string, instanceId: string, response: unk
 }
 
 /**
+ * Issue #4765: the kill-session route answers 404 both for an unknown worktree and
+ * for an instance that is not running, and sends no code, so its message tells them
+ * apart (as `interrupt` does). A reworded message falls back to the generic 404.
+ */
+function isNotRunningError(error: unknown): boolean {
+  return error instanceof ApiError
+    && error.statusCode === 404
+    && error.payload?.error?.startsWith('No active sessions found') === true;
+}
+
+/**
  * Remove action: drop an instance from the roster. Kills the session first
  * (when --kill) so the server can still resolve its CLI tool from the roster.
  */
@@ -938,7 +949,9 @@ async function removeInstance(
       recordSessionKill(worktreeId, instanceId, killResponse);
       console.error(`Session killed: ${instanceId}`);
     } catch (killError) {
-      console.error(`Warning: could not kill session for ${instanceId}: ${getErrorMessage(killError)}`);
+      console.error(isNotRunningError(killError)
+        ? `Instance '${instanceId}' is not running, so there was no session to stop.`
+        : `Warning: could not kill session for ${instanceId}: ${getErrorMessage(killError)}`);
     }
   }
 
@@ -998,7 +1011,15 @@ async function killInstance(
     process.exit(ExitCode.CONFIG_ERROR);
   }
 
-  const killResponse = await client.post<unknown>(`/api/worktrees/${worktreeId}/kill-session?instance=${encodeURIComponent(instanceId)}`);
+  let killResponse: unknown;
+  try {
+    killResponse = await client.post<unknown>(`/api/worktrees/${worktreeId}/kill-session?instance=${encodeURIComponent(instanceId)}`);
+  } catch (error) {
+    if (!isNotRunningError(error)) throw error;
+    console.error(`Error: instance '${instanceId}' is not running in worktree '${worktreeId}'. Nothing was stopped.`);
+    process.exit(InterruptExitCode.NO_ACTIVE_SESSIONS);
+    return;
+  }
   recordSessionKill(worktreeId, instanceId, killResponse);
   console.error(`Session killed: ${instanceId}`);
   // Issue #4313: the server turns this instance's Auto-Yes off on kill (by design); say so, and how to resume.
@@ -1059,6 +1080,8 @@ if the roster changed meanwhile. Without them the instance follows the defaults.
 add, remove and alias without those flags build their change again on a fresh read when
 the roster moved. If it kept changing through every attempt: exit 31 (roster_changed) and
 nothing was saved to it. What came before the save stands (remove --kill stopped the session).
+
+kill of an instance that is not running stops nothing and exits 30 (NO_ACTIVE_SESSIONS).
 
 --json, list: every row carries role when the server has roles:
   role: { stored, effectiveNext: { kind, source, role?, injectionFingerprint }, launched,

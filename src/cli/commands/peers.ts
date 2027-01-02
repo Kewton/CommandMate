@@ -29,6 +29,7 @@ import type { AgentInstance, WorktreeItem, WorktreeListResponse } from '../types
 import { ApiClient } from '../utils/api-client';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { resolveCommandMateBinary } from '../../lib/cli/command-reference';
+import { formatConfirmedTime, isConfirmedTime } from '../../lib/utils/confirmed-time';
 import {
   NOT_IN_SESSION_MESSAGE,
   detectServerMismatch,
@@ -58,11 +59,16 @@ interface PeerWorktreeItem extends WorktreeItem {
   sessionStatusByInstance?: Partial<Record<string, PeerStatusEntry>>;
 }
 
-/** The three booleans of one status entry, per instance or per tool. */
+/** What this command reads of one status entry, per instance or per tool. */
 interface PeerStatusEntry {
   isRunning: boolean;
   isWaitingForResponse: boolean;
   isProcessing: boolean;
+  /**
+   * Issue #5036: tmux does not answer, and the entry is the last confirmed status
+   * rather than a reading — epoch ms of that confirmation. Absent otherwise.
+   */
+  heldSince?: number;
 }
 
 /** One session in the listing. */
@@ -76,6 +82,12 @@ interface PeerRow {
    * (Issue #4346: no longer the worktree's aggregate — see {@link instanceStatus}).
    */
   status: string;
+  /**
+   * When {@link status} was confirmed (epoch ms), while tmux does not answer
+   * (Issue #5036). The key is absent otherwise, and on an `idle` row. Absent does
+   * not say that the status was just read.
+   */
+  heldSince?: number;
   /** True for the session running this command. */
   isSelf: boolean;
   /** The line to paste, or null for the caller's own row. */
@@ -102,7 +114,8 @@ function deriveStatus(wt: WorktreeItem): string {
 }
 
 /**
- * The status word of one instance of `wt` (Issue #4346).
+ * The status of one instance of `wt` (Issue #4346), and when it was confirmed if
+ * the server says so (Issue #5036).
  *
  * Every row used to print the worktree's aggregate, so once any session in the
  * worktree was up, a codex / antigravity that was not running at all read
@@ -111,15 +124,22 @@ function deriveStatus(wt: WorktreeItem): string {
  * {@link deriveStatus}: its `sessionStatusByInstance` entry, else its tool's
  * `sessionStatusByCli` entry (a map that lacks the alias), else — a row with
  * neither map — the worktree's aggregate, as before.
+ *
+ * The time comes from that same entry and is never looked up on its own: an
+ * instance that was just read must not get the time of another session of its
+ * tool. Where the tool's entry decides, the status is the fold of its sessions
+ * and the time is the oldest of theirs. The worktree's aggregate has none, and
+ * `idle` shows none, as on the screens.
  */
-function instanceStatus(wt: PeerWorktreeItem, inst: AgentInstance): string {
+function instanceStatus(wt: PeerWorktreeItem, inst: AgentInstance): Pick<PeerRow, 'status' | 'heldSince'> {
   const entry: PeerStatusEntry | undefined =
     wt.sessionStatusByInstance?.[inst.id] ?? wt.sessionStatusByCli?.[inst.cliTool];
-  if (!entry) return deriveStatus(wt);
-  if (entry.isWaitingForResponse) return 'waiting';
-  if (entry.isProcessing) return 'running';
-  if (entry.isRunning) return 'ready';
-  return 'idle';
+  if (!entry) return { status: deriveStatus(wt) };
+  const held = isConfirmedTime(entry.heldSince) ? { heldSince: entry.heldSince } : {};
+  if (entry.isWaitingForResponse) return { status: 'waiting', ...held };
+  if (entry.isProcessing) return { status: 'running', ...held };
+  if (entry.isRunning) return { status: 'ready', ...held };
+  return { status: 'idle' };
 }
 
 /**
@@ -194,14 +214,13 @@ export function buildPeerRows(
   const rows: PeerRow[] = [];
   for (const wt of scoped) {
     for (const inst of rosterOf(wt)) {
-      const status = instanceStatus(wt, inst);
       const isSelf = wt.id === identity.worktreeId && inst.id === identity.instanceId;
       rows.push({
         worktreeId: wt.id,
         instanceId: inst.id,
         cliTool: inst.cliTool,
         alias: inst.alias,
-        status,
+        ...instanceStatus(wt, inst),
         isSelf,
         ask: isSelf
           ? null
@@ -220,9 +239,10 @@ function formatPeers(rows: PeerRow[]): string {
     .map((row) => {
       const head = `${row.worktreeId} / ${row.instanceId}`;
       const marker = row.isSelf ? '  (you)' : '';
+      const held = row.heldSince === undefined ? '' : `   held since: ${formatConfirmedTime(row.heldSince)}`;
       const lines = [
         `${head}${marker}`,
-        `  alias: ${row.alias}   tool: ${row.cliTool}   status: ${row.status}`,
+        `  alias: ${row.alias}   tool: ${row.cliTool}   status: ${row.status}${held}`,
       ];
       if (row.ask) lines.push(`  ${row.ask}`);
       return lines.join('\n');
