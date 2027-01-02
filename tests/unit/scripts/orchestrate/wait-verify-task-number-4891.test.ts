@@ -125,7 +125,7 @@ function runRow(row: TableRow): TaskNumberObservation {
     // Three reads at the start and one after the wait fail; with a signal to wait for, that one too.
     if (list === 'after-wait') return listCalls > (waitEnd === 'signal-seen' ? 4 : 3);
     if (list === 'after-first-spawn') return verifySpawns > 0;
-    if (list === 'start-then-unreadable') return verifySpawns === 0;
+    if (list === 'start-then-unreadable') return listCalls <= 1;
     return true;
   };
 
