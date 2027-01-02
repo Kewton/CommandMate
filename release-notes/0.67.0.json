@@ -1,0 +1,126 @@
+{
+  "version": "0.67.0",
+  "date": "2027-01-02",
+  "highlight": {
+    "ja": "OpenCode V2 の返事を中断できるようになりました。Auto-Yes は打つ直前に画面を読み直し、同じ質問があるときだけ答えます。tmux が答えない間は、いまの画面ではないことを表示します。",
+    "en": "You can now interrupt OpenCode V2 while it is replying. Auto-Yes reads the screen again just before it types and answers only if the same question is still there. While tmux does not answer, CommandMate says that the screen is not current."
+  },
+  "added": [
+    {
+      "ja": "サーバーの環境変数 CM_AUTOYES_DIALOG_GATE に「道具の名前=stop」と書いて再起動すると、その道具に Auto-Yes が答えなくなります。commandmate ls に stopped と出ることを確かめてください。起動の間の信頼の確認と、道具そのものの「確認なしで動かす」設定は止まりません。",
+      "en": "You can now stop Auto-Yes for one tool: write tool=stop in the server's CM_AUTOYES_DIALOG_GATE environment variable, restart, and check that commandmate ls shows stopped. It does not stop trust prompts during startup or a tool's own setting to run without asking."
+    },
+    {
+      "ja": "tmux が答えない間、開いている端末とチャットに、いまの画面ではないことが出るようになりました。一度でも読めていれば、その時刻も出ます。",
+      "en": "While tmux does not answer, an open terminal or chat now says that it is not the current screen. If it has been read before, the time is shown too."
+    },
+    {
+      "ja": "最後に確かめた状態の時刻が、コマンドパレット・Review・リポジトリのタブと、commandmate ls・peers にも出るようになりました。",
+      "en": "The time a status was last confirmed now also appears in the command palette, Review, repository tabs, and commandmate ls and peers."
+    }
+  ],
+  "improved": [
+    {
+      "ja": "同じ機械で CommandMate を 2 つ以上動かし、OpenCode V2 を使っているなら、全部を新しいバージョンに上げてください。古いバージョンは、起動するときに、動いている OpenCode V2 の接続用ファイルを消すことがあります。",
+      "en": "If you run more than one CommandMate on a machine and use OpenCode V2, update all of them. An older version may delete the connection files of running OpenCode V2 sessions when it starts."
+    },
+    {
+      "ja": "Gemini と Vibe Local には Auto-Yes が答えなくなり、「非対応」と表示します。Gemini の確認には画面か commandmate respond で答えてください。Vibe Local は確認なしで動きます。",
+      "en": "Auto-Yes no longer answers Gemini and Vibe Local, and shows Not supported. Answer Gemini on the screen or with commandmate respond. Vibe Local runs without asking."
+    },
+    {
+      "ja": "CM_AUTOYES_DIALOG_GATE の legacy を廃止しました。書いていた場合は、CLI 操作ガイドで、変わることを確かめてください。",
+      "en": "Removed the legacy value of CM_AUTOYES_DIALOG_GATE. If you used it, see the CLI operations guide for what changes."
+    },
+    {
+      "ja": "一部のゲートだけの検証では、タスクの状態が変わらなくなりました。ゲートを指定せずに検証し、全部に合格すれば閉じます。",
+      "en": "Verifying only some of the gates no longer changes the task's status. A task closes when you verify it without choosing gates and every gate passes."
+    },
+    {
+      "ja": "動いていないエージェントへの commandmate instances kill は、終了コード 99 でなく 30 で終わり、動いていないと知らせるようになりました。",
+      "en": "commandmate instances kill now exits with code 30 instead of 99 when the agent is not running, and says so."
+    },
+    {
+      "ja": "commandmate ls の表は、tmux が答えない間だけ列が 1 つ増えます。スクリプトでは --json か --quiet を使ってください。",
+      "en": "The commandmate ls table has one more column only while tmux does not answer. Use --json or --quiet in scripts."
+    },
+    {
+      "ja": "OpenCode V2 の選び画面が開いている間は、送信を断るようになりました。閉じてから送ってください。",
+      "en": "Sending to OpenCode V2 is now refused while one of its selection dialogs is open. Close it before sending."
+    },
+    {
+      "ja": "既知の制限: OpenCode V2 へ送った後に入力欄が空になり、何も出ないときは、読み直す前に［履歴］か［チャット］を開き、「送信に失敗しました」の行の［破棄］を押すと本文が戻ります。選び画面を閉じて送り直してください。ほかのエージェントでも起こることがあります。",
+      "en": "Known limitation: if the input box goes empty and nothing appears after you send to OpenCode V2, open History or Chat before you reload, and press Discard on the \"Failed to send\" row to get your text back. Close the dialog and send again. Other agents may be affected too."
+    },
+    {
+      "ja": "既知の制限: CommandMate を 2 つ以上動かすとき、同じ名前のフォルダーの同じ OpenCode V2 を両方で起動しないでください。接続用ファイルを上書きし合います。",
+      "en": "Known limitation: if you run more than one CommandMate, do not start the same OpenCode V2 instance in folders with the same name from both. They overwrite each other's connection files."
+    },
+    {
+      "ja": "既知の制限: 登録したパスとセッションのパスが違う OpenCode V2 は、再起動の後、画面を開くか送信するまでつながらず、承認待ちの通知も届かないことがあります。",
+      "en": "Known limitation: if the registered path and the session path differ, OpenCode V2 may stay disconnected after a restart, with no approval notifications, until you open it or send a message."
+    },
+    {
+      "ja": "既知の制限: PC のチャットで上へ動かして読んでいる時に、発言が短い間隔で続くと、一番下へ戻されることがあります。もう一度上へ動かしてください。発言は失われません（前のバージョンも同じ）。",
+      "en": "Known limitation: when you scroll up to read in Chat on desktop and messages keep arriving in quick succession, the view may jump back to the bottom. Scroll up again; no messages are lost (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: 送信と wait は、最長 5 秒前の画面で質問の有無を決めることがあります。画面が変わった直後は、送信が断られたり、wait が早く完了と言ったりすることがあります（前のバージョンも同じ）。",
+      "en": "Known limitation: sending and wait may judge whether a question is open from a screen up to 5 seconds old. Right after a change, sending may be refused or wait may report completion too early (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: エージェントのセッションの中で打った commandmate peers が終わらないときは、Ctrl+C で止めてください。tmux がまったく答えないと待ち続けます。tmux の外のふつうの端末では起きません（前のバージョンも同じ）。",
+      "en": "Known limitation: if commandmate peers does not finish inside an agent's session, press Ctrl+C. It keeps waiting when tmux does not answer at all. This does not happen in a normal terminal outside tmux (same as the previous version)."
+    },
+    {
+      "ja": "既知の制限: 狭い画面の OpenCode V2 では、送信が断られたり、終わった返事が「実行中」のまま残ったりすることがあります。",
+      "en": "Known limitation: on a narrow screen, sending to OpenCode V2 may be refused, or a finished reply may stay shown as running."
+    },
+    {
+      "ja": "前のバージョンは stop を読みません。戻した後に、止めていた道具の Auto-Yes を ON にしないでください。自動で答えます。",
+      "en": "The previous version does not read stop. After going back, do not turn Auto-Yes on for the tools you stopped, or it will answer for them."
+    }
+  ],
+  "fixed": [
+    {
+      "ja": "OpenCode V2 の返事中に中断しても止まらない問題を直しました。裏で走っている会話も止まり、待っている許可は断られます。",
+      "en": "Fixed OpenCode V2 not stopping when interrupted during a reply. Conversations running in the background also stop, and waiting permissions are rejected."
+    },
+    {
+      "ja": "Auto-Yes が、もう消えた確認や別の確認に替わった画面へキーを打つことがある問題を直しました。",
+      "en": "Fixed Auto-Yes sometimes typing into a screen where the confirmation was already gone or had been replaced by another."
+    },
+    {
+      "ja": "CommandMate を起動すると、同じ機械の別の CommandMate の OpenCode V2 の接続用ファイルが消える問題を直しました。",
+      "en": "Fixed starting CommandMate deleting the OpenCode V2 connection files of another CommandMate on the same machine."
+    },
+    {
+      "ja": "狭い画面で、動いている OpenCode V2 を「落ちた」と読むことがある問題を直しました。",
+      "en": "Fixed a running OpenCode V2 sometimes being read as stopped on a narrow screen."
+    },
+    {
+      "ja": "OpenCode V2 で、別のブランチの設定やモデルの一覧を読むことがある問題を直しました。",
+      "en": "Fixed OpenCode V2 settings or model lists sometimes being read from another branch."
+    },
+    {
+      "ja": "OpenCode V2 で、本文の終わりに改行や空白のあるロールが、効いたか不明と出る問題を直しました。",
+      "en": "Fixed a role whose text ends with a line break or space being shown as unknown in OpenCode V2."
+    },
+    {
+      "ja": "tmux が画面の読み取りにだけ答えないとき、動いている Claude に「セッションを起動できませんでした」の通知が届く問題を直しました。",
+      "en": "Fixed a \"Could not start the session\" notification for a running Claude when tmux failed to answer only the screen read."
+    },
+    {
+      "ja": "マウスをサイドバーの一覧に置いている間、未読の点や応答待ちの表示が変わらない問題を直しました。",
+      "en": "Fixed unread dots and waiting states not updating while the mouse is over the sidebar list."
+    },
+    {
+      "ja": "狭い枠で検索を開くと、入力欄の左側が隠れる問題を直しました。",
+      "en": "Fixed the left side of the search box being hidden in a narrow pane."
+    },
+    {
+      "ja": "「再接続中」の表示が、見出しの時刻に重なる問題を直しました。",
+      "en": "Fixed the reconnecting label covering the time in the header."
+    }
+  ]
+}
